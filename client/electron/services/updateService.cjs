@@ -14,7 +14,8 @@ const GITHUB_PROVIDER_OPTIONS = {
 const CLOUDFLARE_RELEASE_BASE_URL = 'https://openbidkit-oss.agnet.top/release';
 const CLOUDFLARE_LATEST_JSON_URL = `${CLOUDFLARE_RELEASE_BASE_URL}/latest.json`;
 const ATOMGIT_REPOSITORY_URL = 'https://atomgit.com/FB208/OpenBidKit_Yibiao';
-const ATOMGIT_RELEASE_API_BASE_URL = 'https://api.atomgit.com/api/v5/repos/FB208/OpenBidKit_Yibiao/releases';
+const ATOMGIT_LATEST_JSON_URL = 'https://raw.atomgit.com/FB208/OpenBidKit_Yibiao/raw/release-meta/latest.json';
+const ATOMGIT_RELEASE_DOWNLOAD_BASE_URL = `${ATOMGIT_REPOSITORY_URL}/releases/download`;
 
 let autoUpdaterInstance = null;
 let downloadedUpdateVersion = '';
@@ -237,35 +238,24 @@ async function fetchCloudflareLatestRelease() {
   };
 }
 
-// 创建无需客户端令牌的 AtomGit Release 附件下载地址。
+// 创建不走 OpenAPI 的 AtomGit Release 附件下载地址。
 function createAtomGitAssetDownloadUrl(tagName, fileName) {
-  return `${ATOMGIT_RELEASE_API_BASE_URL}/${encodeURIComponent(tagName)}/attach_files/${encodeURIComponent(fileName)}/download`;
+  return `${ATOMGIT_RELEASE_DOWNLOAD_BASE_URL}/${encodeURIComponent(tagName)}/${encodeURIComponent(fileName)}`;
 }
 
-// 遍历 AtomGit Release 分页，按版本号选择最新正式版及其附件。
+// 从 release-meta 分支的静态 latest.json 读取 AtomGit 最新正式版及附件。
 async function fetchAtomGitLatestRelease() {
-  let release = null;
-  const pageSize = 100;
-  for (let page = 1; ; page += 1) {
-    const releases = await requestJson(`${ATOMGIT_RELEASE_API_BASE_URL}?page=${page}&per_page=${pageSize}`, 'AtomGit API ');
-    for (const candidate of releases) {
-      if (isStableRelease(candidate) && (!release || compareVersions(candidate.tag_name, release.tag_name) > 0)) {
-        release = candidate;
-      }
-    }
-    if (releases.length < pageSize) break;
-  }
-  if (!release) return null;
-  const tagName = String(release.tag_name || '');
-  const files = Array.isArray(release.assets)
-    ? release.assets.map((asset) => {
-      const name = String(asset.name || '');
+  const release = await requestJson(ATOMGIT_LATEST_JSON_URL, 'AtomGit 更新源 ');
+  if (!isStableRelease(release)) return null;
+  const rawVersion = String(release.version || '').trim();
+  const tagName = /^v/i.test(rawVersion) ? rawVersion : `v${rawVersion}`;
+  const files = Array.isArray(release.files)
+    ? release.files.map((file) => {
+      const name = String(file.name || '');
       return {
         name,
-        url: tagName && name
-          ? createAtomGitAssetDownloadUrl(tagName, name)
-          : String(asset.browser_download_url || ''),
-        size: Number(asset.size || 0),
+        url: createAtomGitAssetDownloadUrl(tagName, name),
+        size: Number(file.size || 0),
       };
     })
     : [];
@@ -275,7 +265,7 @@ async function fetchAtomGitLatestRelease() {
     version: tagName.replace(/^v/i, ''),
     name: release.name || tagName,
     body: release.body || '',
-    published_at: release.created_at || '',
+    published_at: release.released_at || '',
     html_url: ATOMGIT_REPOSITORY_URL,
     download_url: downloadFile?.url || ATOMGIT_REPOSITORY_URL,
     files,

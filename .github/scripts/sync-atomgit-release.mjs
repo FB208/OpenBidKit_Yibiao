@@ -5,6 +5,12 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
 const ATOMGIT_API_BASE_URL = 'https://api.atomgit.com/api/v5';
+const GITHUB_API_BASE_URL = 'https://api.github.com';
+const RELEASE_META_BRANCH = 'release-meta';
+const RELEASE_META_FILE = 'latest.json';
+const MIRROR_SYNC_WORKFLOW = 'sync-mirrors.yml';
+const INSTALLER_ASSET_PATTERN = /\.(?:exe|msi|dmg|zip)$/i;
+const STABLE_TAG_PATTERN = /^v?\d+\.\d+\.\d+$/i;
 const ASSET_CONTENT_TYPES = {
   '.exe': 'application/vnd.microsoft.portable-executable',
   '.zip': 'application/zip',
@@ -259,7 +265,85 @@ async function uploadAsset(atomGit, filePath) {
   }
 }
 
-/** 确认完整附件已经到账后，同步发布状态与 Actions 摘要。 */
+/** 比较两个三段式正式版版本号大小。 */
+function compareStableVersions(a, b) {
+  const partsA = String(a || '').trim().replace(/^v/i, '').split('.').map(Number);
+  const partsB = String(b || '').trim().replace(/^v/i, '').split('.').map(Number);
+  for (let i = 0; i < Math.max(partsA.length, partsB.length); i += 1) {
+    const diff = (partsA[i] || 0) - (partsB[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+/** 调用 GitHub REST API 并统一处理 JSON 或空响应。 */
+async function githubRequest(apiPath, { method = 'GET', body = null } = {}) {
+  const repoPath = requireEnv('GITHUB_REPOSITORY').split('/').map(encodePathSegment).join('/');
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    Authorization: `Bearer ${requireEnv('GITHUB_TOKEN')}`,
+    'User-Agent': 'yibiao-release-sync',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  const options = { method, headers };
+  if (body) {
+    headers['Content-Type'] = 'application/json; charset=utf-8';
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(`${GITHUB_API_BASE_URL}/repos/${repoPath}${apiPath}`, options);
+  const text = await response.text();
+  if (!response.ok) {
+    throw new Error(`GitHub API ${method} ${apiPath} failed: HTTP ${response.status} ${text || response.statusText}`);
+  }
+  return text ? JSON.parse(text) : null;
+}
+
+/** 正式版发布后更新 release-meta 分支的 latest.json，并派发镜像同步到 AtomGit。 */
+async function syncLatestManifest(tagName, githubRelease, atomGitRelease) {
+  const files = (atomGitRelease.assets || [])
+    .filter((asset) => asset.type !== 'source' && INSTALLER_ASSET_PATTERN.test(asset.name))
+    .map((asset) => ({ name: asset.name, size: Number(asset.size) }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const nextText = `${JSON.stringify({
+    version: tagName,
+    name: githubRelease.name,
+    body: githubRelease.body,
+    released_at: atomGitRelease.created_at || new Date().toISOString(),
+    files,
+  }, null, 2)}\n`;
+
+  const currentFile = await githubRequest(`/contents/${RELEASE_META_FILE}?ref=${encodePathSegment(RELEASE_META_BRANCH)}`);
+  const currentText = Buffer.from(currentFile.content, 'base64').toString('utf8');
+  const currentManifest = JSON.parse(currentText);
+  if (compareStableVersions(tagName, currentManifest.version) < 0) {
+    console.log(`Skipped ${RELEASE_META_BRANCH}/${RELEASE_META_FILE}: ${tagName} is older than ${currentManifest.version}.`);
+    return;
+  }
+  if (currentText === nextText) {
+    console.log(`${RELEASE_META_BRANCH}/${RELEASE_META_FILE} is already up to date for ${tagName}.`);
+    return;
+  }
+
+  await githubRequest(`/contents/${RELEASE_META_FILE}`, {
+    method: 'PUT',
+    body: {
+      message: `chore: sync ${RELEASE_META_FILE} from release ${tagName}`,
+      content: Buffer.from(nextText, 'utf8').toString('base64'),
+      sha: currentFile.sha,
+      branch: RELEASE_META_BRANCH,
+    },
+  });
+  console.log(`Updated ${RELEASE_META_BRANCH}/${RELEASE_META_FILE} to ${tagName}.`);
+
+  const defaultBranch = String(process.env.DEFAULT_BRANCH || 'main').trim();
+  await githubRequest(`/actions/workflows/${MIRROR_SYNC_WORKFLOW}/dispatches`, {
+    method: 'POST',
+    body: { ref: defaultBranch },
+  });
+  console.log(`Dispatched ${MIRROR_SYNC_WORKFLOW} on ${defaultBranch}.`);
+}
+
+/** 确认完整附件已经到账后，同步发布状态、更新 latest.json 与 Actions 摘要。 */
 async function finalizeRelease(atomGit, releaseJsonPath) {
   const githubRelease = JSON.parse(await fs.readFile(releaseJsonPath, 'utf-8'));
   if (githubRelease.tagName !== atomGit.tagName) {
@@ -277,6 +361,9 @@ async function finalizeRelease(atomGit, releaseJsonPath) {
     body: githubRelease.body,
     releaseStatus: githubRelease.isPrerelease ? 'pre' : 'latest',
   });
+  if (!githubRelease.isPrerelease && STABLE_TAG_PATTERN.test(atomGit.tagName)) {
+    await syncLatestManifest(atomGit.tagName, githubRelease, release);
+  }
   const releaseUrl = `https://atomgit.com/${encodePathSegment(atomGit.owner)}/${encodePathSegment(atomGit.repo)}/releases/${encodePathSegment(atomGit.tagName)}`;
   const summary = `AtomGit Release published: ${atomGit.tagName}; assets=${githubRelease.assets.length}`;
   console.log(summary);
