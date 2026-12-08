@@ -68,3 +68,32 @@ test('downloadPlugin: 正常下载写出文件并返回路径', async () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('downloadPlugin: 写入失败时中止仍在进行的 HTTP 传输', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'yibiao-plugin-test-'));
+  const realGet = https.get;
+  let response;
+  https.get = (url, cb) => {
+    const req = new PassThrough();
+    process.nextTick(() => {
+      response = new PassThrough();
+      response.statusCode = 200;
+      cb(response);
+      // 不调用 end()：模拟大文件仍在传输
+      response.write('partial');
+    });
+    return req;
+  };
+  try {
+    pluginService.app = { getPath: () => tmp };
+    fs.mkdirSync(path.join(tmp, 'yibiao-plugins', 'plugin.zip'), { recursive: true });
+    await assert.rejects(
+      pluginService.downloadPlugin('https://example.com/releases/plugin.zip'),
+      (err) => err.code === 'EISDIR',
+    );
+    assert.equal(response.destroyed, true);
+  } finally {
+    https.get = realGet;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

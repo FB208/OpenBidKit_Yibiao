@@ -325,7 +325,10 @@ class PluginService {
           // 文件可能根本没建出来，清理失败不应覆盖原始错误
         }
       };
+      let activeResponse = null;
       const fail = (err) => {
+        // 写入失败后 pipe() 只会 unpipe 并暂停响应，不会关闭连接；这里主动销毁以中止传输
+        if (activeResponse && !activeResponse.destroyed) activeResponse.destroy();
         file.destroy();
         removePartial();
         reject(err);
@@ -334,6 +337,7 @@ class PluginService {
       file.on('error', fail);
 
       const save = (res) => {
+        activeResponse = res;
         res.on('error', fail);
         res.pipe(file);
         file.on('finish', () => {
