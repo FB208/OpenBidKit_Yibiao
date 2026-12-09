@@ -1,0 +1,12 @@
+{
+  "baseUrls": {
+    "minimax": "https://api.minimax.io/v1",
+    "minimax-cn": "https://api.minimax.cn/v1"
+  },
+  "modelDefaults": {
+    "model_name": "MiniMax-M4",
+    "multimodal_enabled": true,
+    "context_length_limit": 1000000,
+    "output_token_limit": 262144
+  }
+}

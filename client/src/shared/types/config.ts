@@ -1,4 +1,4 @@
-export type TextModelProvider = 'official' | 'jinlong' | 'volcengine' | 'deepseek' | 'agnes' | 'custom';
+export type TextModelProvider = 'official' | 'jinlong' | 'volcengine' | 'deepseek' | 'minimax' | 'minimax-cn' | 'agnes' | 'custom';
 export type AiRequestMode = 'normal' | 'stream';
 export type UpdateChannel = 'github' | 'cloudflare' | 'atomgit';
 

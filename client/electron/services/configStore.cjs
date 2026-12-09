@@ -1,13 +1,14 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const jevDefaults = require('../shared/jevDefaults.json');
+const minimaxText = require('../shared/minimaxText.json');
 const { getConfigFilePath } = require('../utils/paths.cjs');
 const { createAnalyticsClientId } = require('../utils/machineIdentity.cjs');
 const { defaultExportFormat, normalizeExportFormat } = require('./exportFormatDefaults.cjs');
 const { DEFAULT_EXPORT_TEMPLATE_ID } = require('./systemExportTemplates.cjs');
 const { DEFAULT_OFFICIAL_MODEL_BASE_URL, resolveOfficialApiEndpoints } = require('./officialApiEndpoints.cjs');
 
-const textModelProviders = ['official', 'jinlong', 'volcengine', 'deepseek', 'agnes', 'custom'];
+const textModelProviders = ['official', 'jinlong', 'volcengine', 'deepseek', 'minimax-cn', 'minimax', 'agnes', 'custom'];
 const imageModelProviders = ['official', 'jinlong', 'volcengine', 'google-ai-studio', 'agnes', 'custom', 'comfyui'];
 const aiRequestModes = ['normal', 'stream'];
 const updateChannels = ['github', 'cloudflare', 'atomgit'];
@@ -31,6 +32,16 @@ const textProviderBaseUrls = {
   deepseek: 'https://api.deepseek.com',
   agnes: 'https://apihub.agnes-ai.com/v1',
   custom: '',
+};
+
+const minimaxProfile = {
+  ...minimaxText.modelDefaults,
+  api_key: '',
+  reasoning_effort: '',
+  concurrency_limit: DEFAULT_TEXT_CONCURRENCY_LIMIT,
+  temperature_enabled: false,
+  temperature: DEFAULT_TEXT_TEMPERATURE,
+  request_mode: 'stream',
 };
 
 const defaultTextModelProfiles = {
@@ -86,6 +97,8 @@ const defaultTextModelProfiles = {
     temperature: DEFAULT_TEXT_TEMPERATURE,
     request_mode: 'stream',
   },
+  'minimax-cn': { ...minimaxProfile, base_url: minimaxText.baseUrls['minimax-cn'] },
+  minimax: { ...minimaxProfile, base_url: minimaxText.baseUrls.minimax },
   agnes: {
     api_key: '',
     base_url: textProviderBaseUrls.agnes,
