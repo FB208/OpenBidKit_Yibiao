@@ -1,8 +1,15 @@
 import { assertReady, getSelectedProjectName, requestJson, saveSettings } from '../api.js';
-import { escapeHtml, formatNumber, setNoticeStatus } from '../render.js';
+import { bindFormDrawer, closeFormDrawer, createListPager, escapeHtml, formatNumber, openFormDrawer, setNoticeStatus } from '../render.js';
 import { appState, state } from '../state.js';
 
 let markdownRenderer;
+let noticesPager;
+
+// 显示公告抽屉内的状态提示。
+function setNoticeDrawerStatus(message, type = '') {
+  state.noticeDrawerStatus.className = type ? `notice-status ${type}` : 'notice-status';
+  state.noticeDrawerStatus.textContent = message || '';
+}
 
 // 仅接受管理员明确提供的 HTTP(S) 媒体或跳转地址。
 function isHttpUrl(value) {
@@ -119,15 +126,16 @@ function readNoticeMedia() {
   return { kind, url, linkUrl, closeDelaySeconds, openLinkOnClose };
 }
 
-// 渲染公告历史列表。
+// 渲染公告历史列表（按页切片）。
 function renderNoticesTable() {
   const notices = appState.notices || [];
-  if (!notices.length) {
+  const pageItems = noticesPager ? noticesPager.paginate(notices) : notices;
+  if (!pageItems.length) {
     state.noticesTable.innerHTML = '<div class="empty">当前项目暂无已保存公告。</div>';
     return;
   }
 
-  const rows = notices.map((notice) => `
+  const rows = pageItems.map((notice) => `
     <tr>
       <td class="notice-title-cell">
         <strong>${escapeHtml(notice.title)}</strong>
@@ -177,7 +185,7 @@ export function resetNoticeForm() {
   state.noticeForm.reset();
   fillNoticeForm(null);
   setNoticeContentMode('edit');
-  setNoticeStatus('已清空表单，可新增公告。', 'ok');
+  setNoticeDrawerStatus('');
 }
 
 // 从 D1 加载当前项目的公告历史。
@@ -186,14 +194,10 @@ export async function loadNotices(options = {}) {
     assertReady();
     saveSettings();
     const projectName = getSelectedProjectName();
-    const selectedId = options.selectedId ?? state.noticeId.value;
     const data = await requestJson(`/api/notice?projectName=${encodeURIComponent(projectName)}`);
     appState.notices = data.notices || [];
+    if (options.resetPage) noticesPager?.reset();
     renderNoticesTable();
-
-    const selected = appState.notices.find((notice) => notice.id === selectedId);
-    if (selected) fillNoticeForm(selected);
-    else if (selectedId) fillNoticeForm(null);
 
     if (!options.quiet) setNoticeStatus(`已读取 ${appState.notices.length} 条公告。`, 'ok');
   } catch (error) {
@@ -205,7 +209,7 @@ export async function loadNotices(options = {}) {
 // 保存公告到 D1，并将该版本设为客户端 KV 当前公告。
 async function saveNotice(event) {
   event.preventDefault();
-  setNoticeStatus('');
+  setNoticeDrawerStatus('');
   try {
     assertReady();
     const title = state.noticeTitle.value.trim();
@@ -216,7 +220,7 @@ async function saveNotice(event) {
     const media = noticeType === 'image' ? readNoticeMedia() : null;
 
     state.saveNoticeButton.disabled = true;
-    const data = await requestJson('/api/notice', {
+    await requestJson('/api/notice', {
       method: 'POST',
       body: {
         id: state.noticeId.value.trim(),
@@ -228,10 +232,11 @@ async function saveNotice(event) {
         enabled: state.noticeEnabled.value !== 'false',
       },
     });
-    await loadNotices({ quiet: true, selectedId: data.notice.id });
+    await loadNotices({ quiet: true, resetPage: true });
+    closeFormDrawer(state.noticeDrawer);
     setNoticeStatus('公告已保存并同步到 KV，送达用户数已重置为 0。', 'ok');
   } catch (error) {
-    setNoticeStatus(error?.message || String(error), 'error');
+    setNoticeDrawerStatus(error?.message || String(error), 'error');
   } finally {
     state.saveNoticeButton.disabled = false;
   }
@@ -243,24 +248,43 @@ async function deleteNotice(id) {
   if (!notice || !window.confirm(`确认永久删除公告“${notice.title}”？${notice.current ? '客户端当前公告也会被清空。' : ''}`)) return;
 
   setNoticeStatus('');
+  setNoticeDrawerStatus('');
   try {
     const projectName = getSelectedProjectName();
     await requestJson(`/api/notice?projectName=${encodeURIComponent(projectName)}&id=${encodeURIComponent(id)}`, { method: 'DELETE' });
-    if (state.noticeId.value === id) fillNoticeForm(null);
+    if (state.noticeId.value === id) {
+      fillNoticeForm(null);
+      closeFormDrawer(state.noticeDrawer);
+    }
     await loadNotices({ quiet: true });
     setNoticeStatus('公告已删除。', 'ok');
   } catch (error) {
-    setNoticeStatus(error?.message || String(error), 'error');
+    const message = error?.message || String(error);
+    if (state.noticeDrawer.open) setNoticeDrawerStatus(message, 'error');
+    else setNoticeStatus(message, 'error');
   }
 }
 
 // 绑定公告页面交互事件。
 export function bindNoticeEvents() {
+  noticesPager = createListPager(state.noticesPager, {
+    pageSize: 10,
+    onChange: renderNoticesTable,
+  });
+
+  bindFormDrawer(state.noticeDrawer, state.closeNoticeDrawer, () => {
+    stopNoticePreview();
+    setNoticeDrawerStatus('');
+  });
+
   updateNoticeFields();
   state.noticeType.addEventListener('change', updateNoticeFields);
   state.noticeMediaKind.addEventListener('change', updateNoticeFields);
-  state.loadNoticeButton.addEventListener('click', () => loadNotices().catch(() => undefined));
-  state.newNoticeButton.addEventListener('click', resetNoticeForm);
+  state.loadNoticeButton.addEventListener('click', () => loadNotices({ resetPage: true }).catch(() => undefined));
+  state.newNoticeButton.addEventListener('click', () => {
+    resetNoticeForm();
+    openFormDrawer(state.noticeDrawer, state.noticeDrawerTitle, '新增公告');
+  });
   state.noticeForm.addEventListener('submit', saveNotice);
   state.deleteNoticeButton.addEventListener('click', () => void deleteNotice(state.noticeId.value));
   state.noticeEditorTab.addEventListener('click', () => setNoticeContentMode('edit'));
@@ -270,8 +294,14 @@ export function bindNoticeEvents() {
     if (!button) return;
     const notice = appState.notices.find((item) => item.id === button.dataset.noticeId);
     if (button.dataset.noticeAction === 'edit') {
-      fillNoticeForm(notice || null);
-      setNoticeStatus(notice ? '已载入公告，保存后将作为最新版本同步到 KV。' : '未找到公告。', notice ? 'ok' : 'error');
+      if (!notice) {
+        setNoticeStatus('未找到公告。', 'error');
+        return;
+      }
+      fillNoticeForm(notice);
+      setNoticeContentMode('edit');
+      setNoticeDrawerStatus('');
+      openFormDrawer(state.noticeDrawer, state.noticeDrawerTitle, '编辑公告');
     }
     if (button.dataset.noticeAction === 'delete' && notice) void deleteNotice(notice.id);
   });

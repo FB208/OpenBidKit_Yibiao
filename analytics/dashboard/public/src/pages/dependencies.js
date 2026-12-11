@@ -1,6 +1,8 @@
 import { assertAdminToken, requestJson, saveSettings } from '../api.js';
-import { escapeHtml, formatNumber } from '../render.js';
+import { bindFormDrawer, closeFormDrawer, createListPager, escapeHtml, formatNumber, openFormDrawer } from '../render.js';
 import { appState, state } from '../state.js';
+
+let dependenciesPager;
 
 const PLATFORM_LABELS = {
   all: '通用',
@@ -12,6 +14,12 @@ const PLATFORM_LABELS = {
 function setDependenciesStatus(message, type = '') {
   state.dependenciesStatus.className = type ? `notice-status ${type}` : 'notice-status';
   state.dependenciesStatus.textContent = message || '';
+}
+
+// 显示依赖抽屉内的状态提示。
+function setDependencyDrawerStatus(message, type = '') {
+  state.dependencyDrawerStatus.className = type ? `notice-status ${type}` : 'notice-status';
+  state.dependencyDrawerStatus.textContent = message || '';
 }
 
 function formatSize(bytes) {
@@ -27,12 +35,13 @@ function findDependency(id, platform) {
 
 function renderDependenciesTable() {
   const dependencies = appState.dependencies || [];
-  if (!dependencies.length) {
+  const pageItems = dependenciesPager ? dependenciesPager.paginate(dependencies) : dependencies;
+  if (!pageItems.length) {
     state.dependenciesTable.innerHTML = '<div class="empty">暂无依赖，请先登记一个安装包。</div>';
     return;
   }
 
-  const rows = dependencies.map((dependency) => `
+  const rows = pageItems.map((dependency) => `
     <tr>
       <td class="plugin-name-cell">
         <strong>${escapeHtml(dependency.name)}</strong><br />
@@ -75,7 +84,7 @@ function resetDependencyForm() {
   state.dependencyForm.reset();
   state.dependencyPlatform.value = 'all';
   state.dependencyEnabled.value = 'true';
-  setDependenciesStatus('已清空表单，可登记新的安装包。', 'ok');
+  setDependencyDrawerStatus('');
 }
 
 function fillDependencyForm(dependency) {
@@ -94,6 +103,7 @@ export async function loadDependencies(options = {}) {
     saveSettings();
     const data = await requestJson('/api/dependencies');
     appState.dependencies = data.dependencies || [];
+    if (options.resetPage) dependenciesPager?.reset();
     renderDependenciesTable();
     if (!options.quiet) {
       setDependenciesStatus(`已读取 ${appState.dependencies.length} 个安装包。`, 'ok');
@@ -108,6 +118,7 @@ export async function loadDependencies(options = {}) {
 
 async function saveDependency(event) {
   event?.preventDefault?.();
+  setDependencyDrawerStatus('');
   try {
     assertAdminToken();
     saveSettings();
@@ -122,14 +133,15 @@ async function saveDependency(event) {
       downloadUrl: state.dependencyDownloadUrl.value.trim(),
     };
 
+    const isNew = !findDependency(body.id, body.platform);
     state.saveDependencyButton.disabled = true;
-    setDependenciesStatus('正在检查下载链接并保存...', '');
+    setDependencyDrawerStatus('正在检查下载链接并保存...', '');
     const data = await requestJson('/api/dependencies', { method: 'POST', body });
-    await loadDependencies({ quiet: true });
-    fillDependencyForm(data.dependency);
+    await loadDependencies({ quiet: true, resetPage: isNew });
+    closeFormDrawer(state.dependencyDrawer);
     setDependenciesStatus(`「${data.dependency.name}」已保存，安装包大小 ${formatSize(data.dependency.size)}。`, 'ok');
   } catch (error) {
-    setDependenciesStatus(error?.message || String(error), 'error');
+    setDependencyDrawerStatus(error?.message || String(error), 'error');
   } finally {
     state.saveDependencyButton.disabled = false;
   }
@@ -153,6 +165,21 @@ async function deleteDependency(id, platform) {
 }
 
 export function setupDependenciesPage() {
+  dependenciesPager = createListPager(state.dependenciesPager, {
+    pageSize: 10,
+    onChange: renderDependenciesTable,
+  });
+
+  bindFormDrawer(state.dependencyDrawer, state.closeDependencyDrawer, () => {
+    setDependencyDrawerStatus('');
+  });
+
+  state.loadDependenciesButton.addEventListener('click', () => loadDependencies({ resetPage: true }).catch(() => undefined));
+  state.newDependencyButton.addEventListener('click', () => {
+    resetDependencyForm();
+    openFormDrawer(state.dependencyDrawer, state.dependencyDrawerTitle, '新增依赖');
+  });
+
   state.dependenciesTable.addEventListener('click', (event) => {
     const button = event.target.closest('[data-dependency-action]');
     if (!button) return;
@@ -162,7 +189,8 @@ export function setupDependenciesPage() {
       const dependency = findDependency(dependencyId, dependencyPlatform);
       if (dependency) {
         fillDependencyForm(dependency);
-        setDependenciesStatus('', '');
+        setDependencyDrawerStatus('');
+        openFormDrawer(state.dependencyDrawer, state.dependencyDrawerTitle, `编辑依赖：${dependency.name}`);
       }
     } else if (dependencyAction === 'delete') {
       void deleteDependency(dependencyId, dependencyPlatform);
@@ -170,5 +198,8 @@ export function setupDependenciesPage() {
   });
 
   state.dependencyForm.addEventListener('submit', saveDependency);
-  state.resetDependencyButton.addEventListener('click', resetDependencyForm);
+  state.resetDependencyButton.addEventListener('click', () => {
+    resetDependencyForm();
+    setDependencyDrawerStatus('已清空表单。', 'ok');
+  });
 }

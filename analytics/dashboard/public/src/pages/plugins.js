@@ -1,10 +1,18 @@
 import { assertAdminToken, getEncodedProjectAndDays, requestJson, saveSettings } from '../api.js';
-import { escapeHtml, formatNumber } from '../render.js';
+import { bindFormDrawer, closeFormDrawer, createListPager, escapeHtml, formatNumber, openFormDrawer } from '../render.js';
 import { appState, state } from '../state.js';
+
+let pluginsPager;
 
 function setPluginsStatus(message, type = '') {
   state.pluginsStatus.className = type ? `notice-status ${type}` : 'notice-status';
   state.pluginsStatus.textContent = message || '';
+}
+
+// 显示插件抽屉内的状态提示。
+function setPluginDrawerStatus(message, type = '') {
+  state.pluginDrawerStatus.className = type ? `notice-status ${type}` : 'notice-status';
+  state.pluginDrawerStatus.textContent = message || '';
 }
 
 function truncate(value, maxLength = 80) {
@@ -50,12 +58,13 @@ function splitTags(value) {
 
 function renderPluginsTable() {
   const plugins = appState.plugins || [];
-  if (!plugins.length) {
+  const pageItems = pluginsPager ? pluginsPager.paginate(plugins) : plugins;
+  if (!pageItems.length) {
     state.pluginsTable.innerHTML = '<div class="empty">暂无插件，请先新增一个插件。</div>';
     return;
   }
 
-  const rows = plugins.map((plugin) => `
+  const rows = pageItems.map((plugin) => `
     <tr>
       <td class="plugin-icon-cell">${renderPluginIcon(plugin)}</td>
       <td class="plugin-name-cell">
@@ -100,7 +109,7 @@ export function resetPluginForm() {
   state.pluginId.value = '';
   state.pluginEnabled.value = 'true';
   state.pluginSortOrder.value = String(getNextPluginSortOrder());
-  setPluginsStatus('已清空表单，可新增插件。', 'ok');
+  setPluginDrawerStatus('');
 }
 
 function fillPluginForm(plugin) {
@@ -117,6 +126,7 @@ export async function loadPlugins(options = {}) {
     const { projectName } = getEncodedProjectAndDays();
     const data = await requestJson(`/api/plugins?projectName=${projectName}`);
     appState.plugins = data.plugins || [];
+    if (options.resetPage) pluginsPager?.reset();
     renderPluginsTable();
     if (isBlankNewPluginForm()) {
       state.pluginSortOrder.value = String(getNextPluginSortOrder());
@@ -180,16 +190,18 @@ export async function syncPlugins() {
 
 export async function savePlugin(event) {
   event?.preventDefault?.();
+  setPluginDrawerStatus('');
   try {
     assertAdminToken();
     saveSettings();
 
     const repository = state.pluginRepository.value.trim();
     if (!repository) {
-      setPluginsStatus('请填写 GitHub 仓库地址。', 'error');
+      setPluginDrawerStatus('请填写 GitHub 仓库地址。', 'error');
       return;
     }
 
+    const isNew = !state.pluginId.value.trim();
     const body = {
       id: state.pluginId.value.trim(),
       repository,
@@ -197,17 +209,20 @@ export async function savePlugin(event) {
       sortOrder: Number(state.pluginSortOrder.value || 0),
     };
 
-    setPluginsStatus('正在读取 manifest.json 和最新正式 Release...', '');
+    state.savePluginButton.disabled = true;
+    setPluginDrawerStatus('正在读取 manifest.json 和最新正式 Release...', '');
     const data = await requestJson('/api/plugins', {
       method: 'POST',
       body,
     });
 
-    await loadPlugins({ quiet: true });
-    fillPluginForm(data.plugin);
+    await loadPlugins({ quiet: true, resetPage: isNew });
+    closeFormDrawer(state.pluginDrawer);
     setPluginsStatus(`插件「${data.plugin.name}」已同步并保存。`, 'ok');
   } catch (error) {
-    setPluginsStatus(error?.message || String(error), 'error');
+    setPluginDrawerStatus(error?.message || String(error), 'error');
+  } finally {
+    state.savePluginButton.disabled = false;
   }
 }
 
@@ -224,6 +239,7 @@ export async function deletePlugin(pluginId) {
     await loadPlugins({ quiet: true });
     if (!isBlankNewPluginForm() && state.pluginId.value === pluginId) {
       resetPluginForm();
+      closeFormDrawer(state.pluginDrawer);
     }
     setPluginsStatus('插件已删除。', 'ok');
   } catch (error) {
@@ -232,6 +248,21 @@ export async function deletePlugin(pluginId) {
 }
 
 export function setupPluginsPage() {
+  pluginsPager = createListPager(state.pluginsPager, {
+    pageSize: 10,
+    onChange: renderPluginsTable,
+  });
+
+  bindFormDrawer(state.pluginDrawer, state.closePluginDrawer, () => {
+    setPluginDrawerStatus('');
+  });
+
+  state.loadPluginsButton.addEventListener('click', () => loadPlugins({ resetPage: true }).catch(() => undefined));
+  state.newPluginButton.addEventListener('click', () => {
+    resetPluginForm();
+    openFormDrawer(state.pluginDrawer, state.pluginDrawerTitle, '新增插件');
+  });
+
   state.pluginsTable.addEventListener('click', (event) => {
     const button = event.target.closest('[data-plugin-action]');
     if (!button) return;
@@ -243,7 +274,8 @@ export function setupPluginsPage() {
       const plugin = appState.plugins?.find((item) => item.id === pluginId);
       if (plugin) {
         fillPluginForm(plugin);
-        setPluginsStatus('', '');
+        setPluginDrawerStatus('');
+        openFormDrawer(state.pluginDrawer, state.pluginDrawerTitle, `编辑插件：${plugin.name}`);
       }
     } else if (action === 'delete') {
       deletePlugin(pluginId);
@@ -252,5 +284,8 @@ export function setupPluginsPage() {
 
   state.syncPluginsButton.addEventListener('click', syncPlugins);
   state.pluginForm.addEventListener('submit', savePlugin);
-  state.resetPluginButton.addEventListener('click', resetPluginForm);
+  state.resetPluginButton.addEventListener('click', () => {
+    resetPluginForm();
+    setPluginDrawerStatus('已清空表单。', 'ok');
+  });
 }

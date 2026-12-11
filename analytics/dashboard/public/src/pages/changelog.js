@@ -1,14 +1,21 @@
 import { assertReady, getSelectedProjectName, requestJson, saveSettings } from '../api.js';
-import { escapeHtml } from '../render.js';
+import { bindFormDrawer, closeFormDrawer, createListPager, escapeHtml, openFormDrawer } from '../render.js';
 import { appState, state } from '../state.js';
 
 const versionPattern = /^\d+\.\d+\.\d+$/;
 const summaryMaxLength = 60;
 let markdownRenderer;
+let changelogsPager;
 
 function setChangelogStatus(message, type = '') {
   state.changelogStatus.className = type ? `notice-status ${type}` : 'notice-status';
   state.changelogStatus.textContent = message || '';
+}
+
+// 显示更新日志抽屉内的状态提示。
+function setChangelogDrawerStatus(message, type = '') {
+  state.changelogDrawerStatus.className = type ? `notice-status ${type}` : 'notice-status';
+  state.changelogDrawerStatus.textContent = message || '';
 }
 
 // 去掉开头的 v，与 Worker 的版本号规范化保持一致。
@@ -59,22 +66,24 @@ function setChangelogContentMode(mode) {
   state.changelogPreviewPanel.hidden = !previewing;
 }
 
-// 按版本号筛选后渲染日志列表，列表已由 Worker 按版本号倒序。
+// 按版本号筛选后分页渲染日志列表，列表已由 Worker 按版本号倒序。
 function renderChangelogsTable() {
   const changelogs = appState.changelogs || [];
   if (!changelogs.length) {
+    changelogsPager?.paginate([]);
     state.changelogsTable.innerHTML = '<div class="empty">当前项目暂无更新日志。</div>';
     return;
   }
 
   const keyword = normalizeVersionInput(state.changelogFilter.value);
   const visible = keyword ? changelogs.filter((changelog) => changelog.version.includes(keyword)) : changelogs;
-  if (!visible.length) {
+  const pageItems = changelogsPager ? changelogsPager.paginate(visible) : visible;
+  if (!pageItems.length) {
     state.changelogsTable.innerHTML = '<div class="empty">没有匹配的版本。</div>';
     return;
   }
 
-  const rows = visible.map((changelog) => `
+  const rows = pageItems.map((changelog) => `
     <tr>
       <td><strong>v${escapeHtml(changelog.version)}</strong></td>
       <td class="changelog-summary-cell" title="${escapeHtml(summarizeContent(changelog.content))}">${escapeHtml(summarizeContent(changelog.content) || '-')}</td>
@@ -112,7 +121,7 @@ function resetChangelogForm() {
   state.changelogForm.reset();
   fillChangelogForm(null);
   setChangelogContentMode('edit');
-  setChangelogStatus('已清空表单，可新增日志。', 'ok');
+  setChangelogDrawerStatus('');
 }
 
 // 从 D1 加载当前项目的全部更新日志。
@@ -121,14 +130,10 @@ export async function loadChangelogs(options = {}) {
     assertReady();
     saveSettings();
     const projectName = getSelectedProjectName();
-    const selectedId = options.selectedId ?? state.changelogId.value;
     const data = await requestJson(`/api/changelogs?projectName=${encodeURIComponent(projectName)}`);
     appState.changelogs = data.changelogs || [];
+    if (options.resetPage) changelogsPager?.reset();
     renderChangelogsTable();
-
-    const selected = appState.changelogs.find((changelog) => changelog.id === selectedId);
-    if (selected) fillChangelogForm(selected);
-    else if (selectedId) fillChangelogForm(null);
 
     if (!options.quiet) setChangelogStatus(`已读取 ${appState.changelogs.length} 条更新日志。`, 'ok');
   } catch (error) {
@@ -140,7 +145,7 @@ export async function loadChangelogs(options = {}) {
 // 保存日志；新增会触发客户端红点，修改保留发布时间。
 async function saveChangelog(event) {
   event.preventDefault();
-  setChangelogStatus('');
+  setChangelogDrawerStatus('');
   const id = state.changelogId.value.trim();
   const version = normalizeVersionInput(state.changelogVersion.value);
   try {
@@ -153,7 +158,7 @@ async function saveChangelog(event) {
     }
 
     state.saveChangelogButton.disabled = true;
-    const data = await requestJson('/api/changelogs', {
+    await requestJson('/api/changelogs', {
       method: 'POST',
       body: {
         id,
@@ -162,11 +167,12 @@ async function saveChangelog(event) {
         content,
       },
     });
-    await loadChangelogs({ quiet: true, selectedId: data.changelog.id });
+    await loadChangelogs({ quiet: true, resetPage: !id });
+    closeFormDrawer(state.changelogDrawer);
     setChangelogStatus(id ? '更新日志已保存，客户端不会再次显示红点。' : '更新日志已发布，客户端将显示红点提醒。', 'ok');
   } catch (error) {
     const message = error?.message || String(error);
-    setChangelogStatus(message === 'version already exists' ? `版本号 v${version} 已存在` : message, 'error');
+    setChangelogDrawerStatus(message === 'version already exists' ? `版本号 v${version} 已存在` : message, 'error');
   } finally {
     state.saveChangelogButton.disabled = false;
   }
@@ -178,33 +184,60 @@ async function deleteChangelog(id) {
   if (!changelog || !window.confirm(`确认永久删除 v${changelog.version} 的更新日志？`)) return;
 
   setChangelogStatus('');
+  setChangelogDrawerStatus('');
   try {
     const projectName = getSelectedProjectName();
     await requestJson(`/api/changelogs?projectName=${encodeURIComponent(projectName)}&id=${encodeURIComponent(id)}`, { method: 'DELETE' });
-    if (state.changelogId.value === id) fillChangelogForm(null);
+    if (state.changelogId.value === id) {
+      fillChangelogForm(null);
+      closeFormDrawer(state.changelogDrawer);
+    }
     await loadChangelogs({ quiet: true });
     setChangelogStatus('更新日志已删除。', 'ok');
   } catch (error) {
-    setChangelogStatus(error?.message || String(error), 'error');
+    const message = error?.message || String(error);
+    if (state.changelogDrawer.open) setChangelogDrawerStatus(message, 'error');
+    else setChangelogStatus(message, 'error');
   }
 }
 
 // 绑定更新日志页面交互事件。
 export function bindChangelogEvents() {
-  state.loadChangelogButton.addEventListener('click', () => loadChangelogs().catch(() => undefined));
-  state.newChangelogButton.addEventListener('click', resetChangelogForm);
+  changelogsPager = createListPager(state.changelogsPager, {
+    pageSize: 10,
+    onChange: renderChangelogsTable,
+  });
+
+  bindFormDrawer(state.changelogDrawer, state.closeChangelogDrawer, () => {
+    setChangelogDrawerStatus('');
+  });
+
+  state.loadChangelogButton.addEventListener('click', () => loadChangelogs({ resetPage: true }).catch(() => undefined));
+  state.newChangelogButton.addEventListener('click', () => {
+    resetChangelogForm();
+    openFormDrawer(state.changelogDrawer, state.changelogDrawerTitle, '新增日志');
+  });
   state.changelogForm.addEventListener('submit', saveChangelog);
   state.deleteChangelogButton.addEventListener('click', () => void deleteChangelog(state.changelogId.value));
   state.changelogEditorTab.addEventListener('click', () => setChangelogContentMode('edit'));
   state.changelogPreviewTab.addEventListener('click', () => setChangelogContentMode('preview'));
-  state.changelogFilter.addEventListener('input', renderChangelogsTable);
+  state.changelogFilter.addEventListener('input', () => {
+    changelogsPager.reset();
+    renderChangelogsTable();
+  });
   state.changelogsTable.addEventListener('click', (event) => {
     const button = event.target instanceof Element ? event.target.closest('[data-changelog-action]') : null;
     if (!button) return;
     const changelog = appState.changelogs.find((item) => item.id === button.dataset.changelogId);
     if (button.dataset.changelogAction === 'edit') {
-      fillChangelogForm(changelog || null);
-      setChangelogStatus(changelog ? `已载入 v${changelog.version}，修改后点击保存。` : '未找到更新日志。', changelog ? 'ok' : 'error');
+      if (!changelog) {
+        setChangelogStatus('未找到更新日志。', 'error');
+        return;
+      }
+      fillChangelogForm(changelog);
+      setChangelogContentMode('edit');
+      setChangelogDrawerStatus('');
+      openFormDrawer(state.changelogDrawer, state.changelogDrawerTitle, `编辑日志 v${changelog.version}`);
     }
     if (button.dataset.changelogAction === 'delete' && changelog) void deleteChangelog(changelog.id);
   });

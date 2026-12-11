@@ -1,10 +1,18 @@
 import { assertAdminToken, requestFormData, requestJson, saveSettings } from '../api.js';
-import { escapeHtml, formatNumber } from '../render.js';
+import { bindFormDrawer, closeFormDrawer, createListPager, escapeHtml, formatNumber, openFormDrawer } from '../render.js';
 import { appState, state } from '../state.js';
+
+let adsPager;
 
 function setAdsStatus(message, type = '') {
   state.adsStatus.className = type ? `notice-status ${type}` : 'notice-status';
   state.adsStatus.textContent = message || '';
+}
+
+// 显示广告抽屉内的状态提示。
+function setAdDrawerStatus(message, type = '') {
+  state.adDrawerStatus.className = type ? `notice-status ${type}` : 'notice-status';
+  state.adDrawerStatus.textContent = message || '';
 }
 
 function truncate(value, maxLength = 80) {
@@ -35,12 +43,13 @@ function isBlankNewAdForm() {
 // 渲染广告列表，突出每条广告的启停状态。
 function renderAdsTable() {
   const ads = appState.ads || [];
-  if (!ads.length) {
+  const pageItems = adsPager ? adsPager.paginate(ads) : ads;
+  if (!pageItems.length) {
     state.adsTable.innerHTML = '<div class="empty">暂无广告，请先新增一条广告。</div>';
     return;
   }
 
-  const rows = ads.map((ad) => `
+  const rows = pageItems.map((ad) => `
     <tr>
       <td class="resource-image-cell">${renderAdImage(ad)}</td>
       <td class="resource-title-cell">
@@ -96,7 +105,7 @@ export function resetAdForm() {
   state.adEnabled.value = 'true';
   state.adSortOrder.value = String(getNextAdSortOrder());
   updateImagePreview(null);
-  setAdsStatus('已清空表单，可新增广告。', 'ok');
+  setAdDrawerStatus('');
 }
 
 function fillAdForm(ad) {
@@ -114,6 +123,7 @@ export async function loadAds(options = {}) {
     saveSettings();
     const data = await requestJson('/api/ads');
     appState.ads = data.ads || [];
+    if (options.resetPage) adsPager?.reset();
     renderAdsTable();
     if (isBlankNewAdForm()) {
       state.adSortOrder.value = String(getNextAdSortOrder());
@@ -131,7 +141,7 @@ export async function loadAds(options = {}) {
 
 export async function saveAd(event) {
   event.preventDefault();
-  setAdsStatus('');
+  setAdDrawerStatus('');
   try {
     assertAdminToken();
     const linkUrl = state.adLinkUrl.value.trim();
@@ -155,12 +165,12 @@ export async function saveAd(event) {
       formData.append('image', file);
     }
 
-    const data = await requestFormData('/api/ads', formData);
-    await loadAds({ quiet: true });
-    fillAdForm(data.ad || null);
+    await requestFormData('/api/ads', formData);
+    await loadAds({ quiet: true, resetPage: isNew });
+    closeFormDrawer(state.adDrawer);
     setAdsStatus('广告已保存。', 'ok');
   } catch (error) {
-    setAdsStatus(error?.message || String(error), 'error');
+    setAdDrawerStatus(error?.message || String(error), 'error');
   } finally {
     state.saveAdButton.disabled = false;
   }
@@ -178,6 +188,7 @@ async function deleteAd(id) {
     await requestJson(`/api/ads?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
     if (state.adId.value === id) {
       resetAdForm();
+      closeFormDrawer(state.adDrawer);
     }
     await loadAds({ quiet: true });
     setAdsStatus('广告已删除。', 'ok');
@@ -187,9 +198,24 @@ async function deleteAd(id) {
 }
 
 export function bindAdEvents() {
-  state.loadAdsButton.addEventListener('click', () => loadAds().catch(() => undefined));
-  state.newAdButton.addEventListener('click', resetAdForm);
-  state.resetAdButton.addEventListener('click', resetAdForm);
+  adsPager = createListPager(state.adsPager, {
+    pageSize: 10,
+    onChange: renderAdsTable,
+  });
+
+  bindFormDrawer(state.adDrawer, state.closeAdDrawer, () => {
+    setAdDrawerStatus('');
+  });
+
+  state.loadAdsButton.addEventListener('click', () => loadAds({ resetPage: true }).catch(() => undefined));
+  state.newAdButton.addEventListener('click', () => {
+    resetAdForm();
+    openFormDrawer(state.adDrawer, state.adDrawerTitle, '新增广告');
+  });
+  state.resetAdButton.addEventListener('click', () => {
+    resetAdForm();
+    setAdDrawerStatus('已清空表单。', 'ok');
+  });
   state.adForm.addEventListener('submit', saveAd);
   state.adImage.addEventListener('change', () => updateImagePreview(null));
   state.adsTable.addEventListener('click', (event) => {
@@ -203,8 +229,13 @@ export function bindAdEvents() {
     const id = button.dataset.adId;
     if (action === 'edit') {
       const ad = (appState.ads || []).find((item) => item.id === id);
-      fillAdForm(ad || null);
-      setAdsStatus(ad ? '已载入广告，可编辑后保存。' : '未找到广告。', ad ? 'ok' : 'error');
+      if (!ad) {
+        setAdsStatus('未找到广告。', 'error');
+        return;
+      }
+      fillAdForm(ad);
+      setAdDrawerStatus('');
+      openFormDrawer(state.adDrawer, state.adDrawerTitle, '编辑广告');
     }
     if (action === 'delete' && id) {
       void deleteAd(id);

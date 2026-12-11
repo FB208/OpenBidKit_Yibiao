@@ -430,21 +430,14 @@
                 <h2>IP 封禁</h2>
                 <p>全局封禁精确的 IPv4 或 IPv6 地址。命中后客户端公开读取和上传请求都会被直接丢弃。</p>
               </div>
-              <button id="loadIpBlocksButton" type="button">读取封禁列表</button>
-            </div>
-            <div class="notice-form ip-block-form">
-              <label>
-                IP 地址
-                <input id="ipBlockInput" maxlength="80" placeholder="例如：124.193.61.30" />
-              </label>
-              <label>
-                封禁原因（可选）
-                <input id="ipBlockReason" maxlength="500" placeholder="例如：异常批量埋点" />
-              </label>
-              <button id="addIpBlockButton" type="button">添加封禁</button>
+              <div class="section-actions">
+                <button id="newIpBlockButton" class="secondary-button" type="button">新增 IP 封禁</button>
+                <button id="loadIpBlocksButton" type="button">读取封禁列表</button>
+              </div>
             </div>
             <div id="ipBlockStatus" class="notice-status"></div>
             <div id="ipBlockTable" class="ip-block-table"></div>
+            <div id="ipBlockPager" class="list-pager-bar" hidden></div>
           </section>
 
           <section class="panel section notice-panel">
@@ -453,27 +446,78 @@
                 <h2>版本号封禁</h2>
                 <p>所有项目已统一要求版本号必须是 <code>2.x.x</code> 格式，不符合格式（含空版本号）的上报会被静默丢弃，不写入统计、不清理历史数据。下面这份名单用于按项目额外精确封禁某个格式合法但有问题的具体版本号（或空版本号）：命中后 <code>/track</code> 上报会被静默丢弃，不会写入统计，也不会导致客户端自行退出，封禁生效后还会清理当天尚未被凌晨定时任务汇总的实时客户端数据。</p>
               </div>
-            </div>
-            <label class="agent-error-version-field">
-              版本号
-              <div class="agent-error-version-input">
-                <input id="versionBlockInput" maxlength="50" placeholder="例如 2.8.0，回车逐个添加" />
-                <button id="addVersionBlockButton" class="secondary-button" type="button">添加</button>
+              <div class="section-actions">
+                <button id="newVersionBlockButton" class="secondary-button" type="button">新增版本封禁</button>
               </div>
-            </label>
-            <div class="notice-form ip-block-form">
-              <label>
-                封禁原因（可选）
-                <input id="versionBlockReason" maxlength="500" placeholder="例如：异常灰度版本" />
-              </label>
-              <label class="agent-error-switch">
-                <input id="versionBlockEmptyCheckbox" type="checkbox" />
-                <span>封禁空版本号（未上报版本号的埋点）</span>
-              </label>
             </div>
-            <div id="versionBlockTags" class="agent-error-versions"></div>
             <div id="versionBlockStatus" class="notice-status"></div>
+            <div id="versionBlockTags" class="agent-error-versions"></div>
+            <div id="versionBlockPager" class="list-pager-bar" hidden></div>
           </section>
+
+          <dialog id="ipBlockDrawer" class="form-drawer">
+            <div class="form-drawer-head">
+              <div>
+                <h2 id="ipBlockDrawerTitle">新增 IP 封禁</h2>
+                <p>封禁后将删除当前项目中对应的客户端明细。</p>
+              </div>
+              <button id="closeIpBlockDrawer" class="secondary-button" type="button">关闭</button>
+            </div>
+            <form id="ipBlockForm" class="form-drawer-form" novalidate>
+              <div class="form-drawer-body">
+                <div class="notice-form">
+                  <label class="notice-field-wide">
+                    IP 地址
+                    <input id="ipBlockInput" maxlength="80" placeholder="例如：124.193.61.30" />
+                  </label>
+                  <label class="notice-field-wide">
+                    封禁原因（可选）
+                    <input id="ipBlockReason" maxlength="500" placeholder="例如：异常批量埋点" />
+                  </label>
+                </div>
+              </div>
+              <div class="form-drawer-foot">
+                <div id="ipBlockDrawerStatus" class="notice-status"></div>
+                <div class="form-drawer-actions">
+                  <button id="addIpBlockButton" type="submit">添加封禁</button>
+                </div>
+              </div>
+            </form>
+          </dialog>
+
+          <dialog id="versionBlockDrawer" class="form-drawer">
+            <div class="form-drawer-head">
+              <div>
+                <h2 id="versionBlockDrawerTitle">新增版本封禁</h2>
+                <p>按项目精确封禁具体版本号或空版本号。</p>
+              </div>
+              <button id="closeVersionBlockDrawer" class="secondary-button" type="button">关闭</button>
+            </div>
+            <form id="versionBlockForm" class="form-drawer-form" novalidate>
+              <div class="form-drawer-body">
+                <div class="notice-form">
+                  <label class="notice-field-wide">
+                    版本号
+                    <input id="versionBlockInput" maxlength="50" placeholder="例如 2.8.0" />
+                  </label>
+                  <label class="notice-field-wide">
+                    封禁原因（可选）
+                    <input id="versionBlockReason" maxlength="500" placeholder="例如：异常灰度版本" />
+                  </label>
+                  <label class="agent-error-switch notice-field-wide">
+                    <input id="versionBlockEmptyCheckbox" type="checkbox" />
+                    <span>封禁空版本号（未上报版本号的埋点）</span>
+                  </label>
+                </div>
+              </div>
+              <div class="form-drawer-foot">
+                <div id="versionBlockDrawerStatus" class="notice-status"></div>
+                <div class="form-drawer-actions">
+                  <button id="addVersionBlockButton" type="submit">添加版本封禁</button>
+                </div>
+              </div>
+            </form>
+          </dialog>
         </section>
 
         <!-- 公告管理 -->
@@ -489,81 +533,96 @@
                 <button id="loadNoticeButton" type="button">刷新列表</button>
               </div>
             </div>
+            <div id="noticeStatus" class="notice-status"></div>
             <div id="noticesTable" class="notice-table-wrap"></div>
-            <form id="noticeForm" novalidate>
-              <input id="noticeId" type="hidden" />
-              <div id="noticeMeta" class="notice-meta">新增公告，保存后将同步到客户端 KV。</div>
-              <div class="notice-form">
-                <label>
-                  公告标题
-                  <input id="noticeTitle" maxlength="120" placeholder="例如：开源许可证提醒" />
-                </label>
-                <label>
-                  状态
-                  <select id="noticeEnabled">
-                    <option value="true" selected>启用</option>
-                    <option value="false">保存但不展示</option>
-                  </select>
-                </label>
-                <label class="notice-field-wide">
-                  公告类型
-                  <select id="noticeType">
-                    <option value="text" selected>文字公告</option>
-                    <option value="image">图片公告</option>
-                  </select>
-                </label>
-                <div class="notice-field-wide notice-markdown-field">
-                  <span id="noticeContentLabel" class="notice-field-label">Markdown 内容</span>
-                  <div class="notice-editor-shell">
-                    <div class="notice-editor-tabs" role="tablist" aria-label="公告内容模式">
-                      <button id="noticeEditorTab" class="notice-editor-tab active" type="button" role="tab" aria-selected="true" aria-controls="noticeEditorPanel">编辑</button>
-                      <button id="noticePreviewTab" class="notice-editor-tab" type="button" role="tab" aria-selected="false" aria-controls="noticePreviewPanel">预览</button>
-                    </div>
-                    <div id="noticeEditorPanel" role="tabpanel" aria-labelledby="noticeEditorTab">
-                      <div id="noticeMediaFields" class="notice-media-fields" hidden>
-                        <label>
-                          媒体类型
-                          <select id="noticeMediaKind">
-                            <option value="image" selected>图片</option>
-                            <option value="video">视频</option>
-                          </select>
-                        </label>
-                        <label>
-                          <span id="noticeMediaUrlLabel">图片地址</span>
-                          <input id="noticeMediaUrl" type="url" placeholder="必填，HTTP(S) 媒体直链" />
-                        </label>
-                        <label>
-                          点击跳转链接
-                          <input id="noticeMediaLinkUrl" type="url" placeholder="可空，HTTP(S) 链接" />
-                        </label>
-                        <label>
-                          关闭倒计时（秒）
-                          <input id="noticeCloseDelaySeconds" type="number" min="0" max="9007199254740991" step="1" value="0" />
-                          <small>0 表示随时可关闭</small>
-                        </label>
-                        <label>
-                          关闭时强制跳转
-                          <select id="noticeOpenLinkOnClose">
-                            <option value="false" selected>否</option>
-                            <option value="true">是（须填写点击跳转链接）</option>
-                          </select>
-                        </label>
+            <div id="noticesPager" class="list-pager-bar" hidden></div>
+          </section>
+
+          <dialog id="noticeDrawer" class="form-drawer form-drawer--wide">
+            <div class="form-drawer-head">
+              <div>
+                <h2 id="noticeDrawerTitle">新增公告</h2>
+              </div>
+              <button id="closeNoticeDrawer" class="secondary-button" type="button">关闭</button>
+            </div>
+            <form id="noticeForm" class="form-drawer-form" novalidate>
+              <div class="form-drawer-body">
+                <input id="noticeId" type="hidden" />
+                <div id="noticeMeta" class="notice-meta">新增公告，保存后将同步到客户端 KV。</div>
+                <div class="notice-form">
+                  <label>
+                    公告标题
+                    <input id="noticeTitle" maxlength="120" placeholder="例如：开源许可证提醒" />
+                  </label>
+                  <label>
+                    状态
+                    <select id="noticeEnabled">
+                      <option value="true" selected>启用</option>
+                      <option value="false">保存但不展示</option>
+                    </select>
+                  </label>
+                  <label class="notice-field-wide">
+                    公告类型
+                    <select id="noticeType">
+                      <option value="text" selected>文字公告</option>
+                      <option value="image">图片公告</option>
+                    </select>
+                  </label>
+                  <div class="notice-field-wide notice-markdown-field">
+                    <span id="noticeContentLabel" class="notice-field-label">Markdown 内容</span>
+                    <div class="notice-editor-shell">
+                      <div class="notice-editor-tabs" role="tablist" aria-label="公告内容模式">
+                        <button id="noticeEditorTab" class="notice-editor-tab active" type="button" role="tab" aria-selected="true" aria-controls="noticeEditorPanel">编辑</button>
+                        <button id="noticePreviewTab" class="notice-editor-tab" type="button" role="tab" aria-selected="false" aria-controls="noticePreviewPanel">预览</button>
                       </div>
-                      <textarea id="noticeContent" maxlength="20000" aria-labelledby="noticeContentLabel" placeholder="输入 Markdown 公告内容。支持标题、列表、链接、加粗等语法。"></textarea>
-                    </div>
-                    <div id="noticePreviewPanel" class="notice-preview-panel" role="tabpanel" aria-labelledby="noticePreviewTab" hidden>
-                      <div id="noticePreviewContent" class="notice-preview-content"></div>
+                      <div id="noticeEditorPanel" role="tabpanel" aria-labelledby="noticeEditorTab">
+                        <div id="noticeMediaFields" class="notice-media-fields" hidden>
+                          <label>
+                            媒体类型
+                            <select id="noticeMediaKind">
+                              <option value="image" selected>图片</option>
+                              <option value="video">视频</option>
+                            </select>
+                          </label>
+                          <label>
+                            <span id="noticeMediaUrlLabel">图片地址</span>
+                            <input id="noticeMediaUrl" type="url" placeholder="必填，HTTP(S) 媒体直链" />
+                          </label>
+                          <label>
+                            点击跳转链接
+                            <input id="noticeMediaLinkUrl" type="url" placeholder="可空，HTTP(S) 链接" />
+                          </label>
+                          <label>
+                            关闭倒计时（秒）
+                            <input id="noticeCloseDelaySeconds" type="number" min="0" max="9007199254740991" step="1" value="0" />
+                            <small>0 表示随时可关闭</small>
+                          </label>
+                          <label>
+                            关闭时强制跳转
+                            <select id="noticeOpenLinkOnClose">
+                              <option value="false" selected>否</option>
+                              <option value="true">是（须填写点击跳转链接）</option>
+                            </select>
+                          </label>
+                        </div>
+                        <textarea id="noticeContent" maxlength="20000" aria-labelledby="noticeContentLabel" placeholder="输入 Markdown 公告内容。支持标题、列表、链接、加粗等语法。"></textarea>
+                      </div>
+                      <div id="noticePreviewPanel" class="notice-preview-panel" role="tabpanel" aria-labelledby="noticePreviewTab" hidden>
+                        <div id="noticePreviewContent" class="notice-preview-content"></div>
+                      </div>
                     </div>
                   </div>
                 </div>
               </div>
-              <div class="notice-actions">
-                <button id="deleteNoticeButton" class="danger-button" type="button" disabled>删除公告</button>
-                <button id="saveNoticeButton" type="submit">保存并发布</button>
+              <div class="form-drawer-foot">
+                <div id="noticeDrawerStatus" class="notice-status"></div>
+                <div class="form-drawer-actions">
+                  <button id="deleteNoticeButton" class="danger-button" type="button" disabled>删除公告</button>
+                  <button id="saveNoticeButton" type="submit">保存并发布</button>
+                </div>
               </div>
             </form>
-            <div id="noticeStatus" class="notice-status"></div>
-          </section>
+          </dialog>
         </section>
 
         <!-- 更新日志管理 -->
@@ -580,38 +639,53 @@
                 <button id="loadChangelogButton" type="button">刷新列表</button>
               </div>
             </div>
+            <div id="changelogStatus" class="notice-status"></div>
             <div id="changelogsTable" class="notice-table-wrap"></div>
-            <form id="changelogForm">
-              <input id="changelogId" type="hidden" />
-              <div id="changelogMeta" class="notice-meta">新增日志，保存后客户端立即可见并显示红点。</div>
-              <div class="notice-form">
-                <label>
-                  版本号
-                  <input id="changelogVersion" maxlength="40" placeholder="例如：2.30.16" />
-                </label>
-                <div class="notice-field-wide notice-markdown-field">
-                  <span id="changelogContentLabel" class="notice-field-label">Markdown 内容</span>
-                  <div class="notice-editor-shell">
-                    <div class="notice-editor-tabs" role="tablist" aria-label="更新日志内容模式">
-                      <button id="changelogEditorTab" class="notice-editor-tab active" type="button" role="tab" aria-selected="true" aria-controls="changelogEditorPanel">编辑</button>
-                      <button id="changelogPreviewTab" class="notice-editor-tab" type="button" role="tab" aria-selected="false" aria-controls="changelogPreviewPanel">预览</button>
-                    </div>
-                    <div id="changelogEditorPanel" role="tabpanel" aria-labelledby="changelogEditorTab">
-                      <textarea id="changelogContent" maxlength="20000" aria-labelledby="changelogContentLabel" placeholder="输入 Markdown 更新内容。支持标题、列表、链接、加粗、图片等语法，不支持原始 HTML。"></textarea>
-                    </div>
-                    <div id="changelogPreviewPanel" class="notice-preview-panel" role="tabpanel" aria-labelledby="changelogPreviewTab" hidden>
-                      <div id="changelogPreviewContent" class="notice-preview-content"></div>
+            <div id="changelogsPager" class="list-pager-bar" hidden></div>
+          </section>
+
+          <dialog id="changelogDrawer" class="form-drawer form-drawer--wide">
+            <div class="form-drawer-head">
+              <div>
+                <h2 id="changelogDrawerTitle">新增日志</h2>
+              </div>
+              <button id="closeChangelogDrawer" class="secondary-button" type="button">关闭</button>
+            </div>
+            <form id="changelogForm" class="form-drawer-form">
+              <div class="form-drawer-body">
+                <input id="changelogId" type="hidden" />
+                <div id="changelogMeta" class="notice-meta">新增日志，保存后客户端立即可见并显示红点。</div>
+                <div class="notice-form">
+                  <label>
+                    版本号
+                    <input id="changelogVersion" maxlength="40" placeholder="例如：2.30.16" />
+                  </label>
+                  <div class="notice-field-wide notice-markdown-field">
+                    <span id="changelogContentLabel" class="notice-field-label">Markdown 内容</span>
+                    <div class="notice-editor-shell">
+                      <div class="notice-editor-tabs" role="tablist" aria-label="更新日志内容模式">
+                        <button id="changelogEditorTab" class="notice-editor-tab active" type="button" role="tab" aria-selected="true" aria-controls="changelogEditorPanel">编辑</button>
+                        <button id="changelogPreviewTab" class="notice-editor-tab" type="button" role="tab" aria-selected="false" aria-controls="changelogPreviewPanel">预览</button>
+                      </div>
+                      <div id="changelogEditorPanel" role="tabpanel" aria-labelledby="changelogEditorTab">
+                        <textarea id="changelogContent" maxlength="20000" aria-labelledby="changelogContentLabel" placeholder="输入 Markdown 更新内容。支持标题、列表、链接、加粗、图片等语法，不支持原始 HTML。"></textarea>
+                      </div>
+                      <div id="changelogPreviewPanel" class="notice-preview-panel" role="tabpanel" aria-labelledby="changelogPreviewTab" hidden>
+                        <div id="changelogPreviewContent" class="notice-preview-content"></div>
+                      </div>
                     </div>
                   </div>
                 </div>
               </div>
-              <div class="notice-actions">
-                <button id="deleteChangelogButton" class="danger-button" type="button" disabled>删除日志</button>
-                <button id="saveChangelogButton" type="submit">保存</button>
+              <div class="form-drawer-foot">
+                <div id="changelogDrawerStatus" class="notice-status"></div>
+                <div class="form-drawer-actions">
+                  <button id="deleteChangelogButton" class="danger-button" type="button" disabled>删除日志</button>
+                  <button id="saveChangelogButton" type="submit">保存</button>
+                </div>
               </div>
             </form>
-            <div id="changelogStatus" class="notice-status"></div>
-          </section>
+          </dialog>
         </section>
 
         <!-- 授权管理 -->
@@ -727,60 +801,75 @@
                 <h2>资源管理</h2>
               </div>
               <div class="resource-head-actions">
+                <button id="newResourceButton" class="secondary-button" type="button">新增资源</button>
                 <button id="loadResourcesButton" type="button">读取资源</button>
-                <button id="newResourceButton" type="button">新增资源</button>
               </div>
             </div>
 
-            <form id="resourceForm" class="resource-form">
-              <input id="resourceId" type="hidden" />
-              <div class="resource-image-editor">
-                <span>图片</span>
-                <div id="resourceImagePreview" class="resource-image-preview">无图片</div>
-                <input id="resourceImage" type="file" accept="image/png,image/jpeg,image/webp,image/gif" />
-                <label class="resource-checkbox-row">
-                  <input id="resourceRemoveImage" type="checkbox" />
-                  清空已有图片
-                </label>
-              </div>
-
-              <label>
-                标题
-                <input id="resourceTitle" maxlength="160" placeholder="例如：投标文件结构拆解模板" />
-              </label>
-              <label>
-                标签
-                <input id="resourceTags" maxlength="500" placeholder="多个标签用逗号分隔" />
-              </label>
-              <label>
-                状态
-                <select id="resourceEnabled">
-                  <option value="true" selected>启用</option>
-                  <option value="false">停用</option>
-                </select>
-              </label>
-              <label>
-                排序
-                <input id="resourceSortOrder" type="number" value="1" />
-              </label>
-              <label class="resource-field-wide">
-                介绍
-                <textarea id="resourceDescription" maxlength="1200" placeholder="客户端资源卡片上展示的简短介绍。"></textarea>
-              </label>
-              <label class="resource-field-wide">
-                弹窗内容 Markdown
-                <textarea id="resourceModalContent" maxlength="50000" placeholder="可填写下载链接、下载方式和使用说明等。客户端会按 Markdown 渲染。"></textarea>
-              </label>
-
-              <div class="resource-actions">
-                <button id="resetResourceButton" class="secondary-button" type="button">清空表单</button>
-                <button id="saveResourceButton" type="submit">保存资源</button>
-              </div>
-            </form>
-
             <div id="resourcesStatus" class="notice-status"></div>
             <div id="resourcesTable" class="resource-table-wrap"></div>
+            <div id="resourcesPager" class="list-pager-bar" hidden></div>
           </section>
+
+          <dialog id="resourceDrawer" class="form-drawer form-drawer--wide">
+            <div class="form-drawer-head">
+              <div>
+                <h2 id="resourceDrawerTitle">新增资源</h2>
+              </div>
+              <button id="closeResourceDrawer" class="secondary-button" type="button">关闭</button>
+            </div>
+            <form id="resourceForm" class="form-drawer-form">
+              <div class="form-drawer-body">
+                <input id="resourceId" type="hidden" />
+                <div class="resource-form">
+                  <div class="resource-image-editor">
+                    <span>图片</span>
+                    <div id="resourceImagePreview" class="resource-image-preview">无图片</div>
+                    <input id="resourceImage" type="file" accept="image/png,image/jpeg,image/webp,image/gif" />
+                    <label class="resource-checkbox-row">
+                      <input id="resourceRemoveImage" type="checkbox" />
+                      清空已有图片
+                    </label>
+                  </div>
+
+                  <label>
+                    标题
+                    <input id="resourceTitle" maxlength="160" placeholder="例如：投标文件结构拆解模板" />
+                  </label>
+                  <label>
+                    标签
+                    <input id="resourceTags" maxlength="500" placeholder="多个标签用逗号分隔" />
+                  </label>
+                  <label>
+                    状态
+                    <select id="resourceEnabled">
+                      <option value="true" selected>启用</option>
+                      <option value="false">停用</option>
+                    </select>
+                  </label>
+                  <label>
+                    排序
+                    <input id="resourceSortOrder" type="number" value="1" />
+                  </label>
+                  <label class="resource-field-wide">
+                    介绍
+                    <textarea id="resourceDescription" maxlength="1200" placeholder="客户端资源卡片上展示的简短介绍。"></textarea>
+                  </label>
+                  <label class="resource-field-wide">
+                    弹窗内容 Markdown
+                    <textarea id="resourceModalContent" maxlength="50000" placeholder="可填写下载链接、下载方式和使用说明等。客户端会按 Markdown 渲染。"></textarea>
+                  </label>
+                </div>
+              </div>
+              <div class="form-drawer-foot">
+                <div id="resourceDrawerStatus" class="notice-status"></div>
+                <div class="form-drawer-actions">
+                  <button id="resetResourceButton" class="secondary-button" type="button">清空表单</button>
+                  <button id="saveResourceButton" type="submit">保存资源</button>
+                </div>
+              </div>
+            </form>
+          </dialog>
         </section>
 
         <!-- 广告管理 -->
@@ -792,44 +881,59 @@
                 <p>配置客户端侧边栏轮播广告，每条包含一张图片和一个跳转链接。客户端固定显示 250×120，建议上传 2:1 比例图片。</p>
               </div>
               <div class="resource-head-actions">
+                <button id="newAdButton" class="secondary-button" type="button">新增广告</button>
                 <button id="loadAdsButton" type="button">读取广告</button>
-                <button id="newAdButton" type="button">新增广告</button>
               </div>
             </div>
 
-            <form id="adForm" class="resource-form">
-              <input id="adId" type="hidden" />
-              <div class="resource-image-editor">
-                <span>图片</span>
-                <div id="adImagePreview" class="resource-image-preview">无图片</div>
-                <input id="adImage" type="file" accept="image/png,image/jpeg,image/webp,image/gif" />
-              </div>
-
-              <label class="resource-field-wide">
-                跳转链接
-                <input id="adLinkUrl" maxlength="500" placeholder="https://…" />
-              </label>
-              <label>
-                状态
-                <select id="adEnabled">
-                  <option value="true" selected>启用</option>
-                  <option value="false">停用</option>
-                </select>
-              </label>
-              <label>
-                排序
-                <input id="adSortOrder" type="number" value="1" />
-              </label>
-
-              <div class="resource-actions">
-                <button id="resetAdButton" class="secondary-button" type="button">清空表单</button>
-                <button id="saveAdButton" type="submit">保存广告</button>
-              </div>
-            </form>
-
             <div id="adsStatus" class="notice-status"></div>
             <div id="adsTable" class="resource-table-wrap"></div>
+            <div id="adsPager" class="list-pager-bar" hidden></div>
           </section>
+
+          <dialog id="adDrawer" class="form-drawer">
+            <div class="form-drawer-head">
+              <div>
+                <h2 id="adDrawerTitle">新增广告</h2>
+              </div>
+              <button id="closeAdDrawer" class="secondary-button" type="button">关闭</button>
+            </div>
+            <form id="adForm" class="form-drawer-form">
+              <div class="form-drawer-body">
+                <input id="adId" type="hidden" />
+                <div class="resource-form">
+                  <div class="resource-image-editor">
+                    <span>图片</span>
+                    <div id="adImagePreview" class="resource-image-preview">无图片</div>
+                    <input id="adImage" type="file" accept="image/png,image/jpeg,image/webp,image/gif" />
+                  </div>
+
+                  <label class="resource-field-wide">
+                    跳转链接
+                    <input id="adLinkUrl" maxlength="500" placeholder="https://…" />
+                  </label>
+                  <label>
+                    状态
+                    <select id="adEnabled">
+                      <option value="true" selected>启用</option>
+                      <option value="false">停用</option>
+                    </select>
+                  </label>
+                  <label>
+                    排序
+                    <input id="adSortOrder" type="number" value="1" />
+                  </label>
+                </div>
+              </div>
+              <div class="form-drawer-foot">
+                <div id="adDrawerStatus" class="notice-status"></div>
+                <div class="form-drawer-actions">
+                  <button id="resetAdButton" class="secondary-button" type="button">清空表单</button>
+                  <button id="saveAdButton" type="submit">保存广告</button>
+                </div>
+              </div>
+            </form>
+          </dialog>
         </section>
 
         <!-- 插件管理 -->
@@ -838,40 +942,55 @@
             <div class="section-head">
               <h2>插件管理</h2>
               <div class="section-actions">
-                <button id="loadPluginsButton" class="secondary-button" type="button" onclick="window.location.reload()">刷新插件列表</button>
+                <button id="newPluginButton" class="secondary-button" type="button">新增插件</button>
                 <button id="syncPluginsButton" type="button">同步所有插件最新版本</button>
-                <button id="newPluginButton" class="secondary-button" type="button" onclick="document.getElementById('pluginForm').scrollIntoView({ behavior: 'smooth' })">新增插件</button>
+                <button id="loadPluginsButton" class="secondary-button" type="button">刷新插件列表</button>
               </div>
             </div>
 
-            <form id="pluginForm" class="plugin-form" autocomplete="off">
-              <input id="pluginId" type="hidden" />
-              <label class="plugin-field-wide">
-                GitHub 仓库地址 *
-                <input id="pluginRepository" maxlength="300" placeholder="例如：https://github.com/FB208/OpenBidKit-plugin-pet" required />
-                <small>自动读取 Tag 对应的 manifest.json、最新正式 Release 和安装包地址。</small>
-              </label>
-              <label>
-                状态
-                <select id="pluginEnabled">
-                  <option value="true" selected>启用</option>
-                  <option value="false">停用</option>
-                </select>
-              </label>
-              <label>
-                排序
-                <input id="pluginSortOrder" type="number" value="1" />
-              </label>
-
-              <div class="plugin-actions">
-                <button id="resetPluginButton" class="secondary-button" type="button">清空表单</button>
-                <button id="savePluginButton" type="submit">保存并同步</button>
-              </div>
-            </form>
-
             <div id="pluginsStatus" class="notice-status"></div>
             <div id="pluginsTable" class="plugin-table-wrap"></div>
+            <div id="pluginsPager" class="list-pager-bar" hidden></div>
           </section>
+
+          <dialog id="pluginDrawer" class="form-drawer">
+            <div class="form-drawer-head">
+              <div>
+                <h2 id="pluginDrawerTitle">新增插件</h2>
+              </div>
+              <button id="closePluginDrawer" class="secondary-button" type="button">关闭</button>
+            </div>
+            <form id="pluginForm" class="form-drawer-form" autocomplete="off">
+              <div class="form-drawer-body">
+                <input id="pluginId" type="hidden" />
+                <div class="plugin-form">
+                  <label class="plugin-field-wide">
+                    GitHub 仓库地址 *
+                    <input id="pluginRepository" maxlength="300" placeholder="例如：https://github.com/FB208/OpenBidKit-plugin-pet" required />
+                    <small>自动读取 Tag 对应的 manifest.json、最新正式 Release 和安装包地址。</small>
+                  </label>
+                  <label>
+                    状态
+                    <select id="pluginEnabled">
+                      <option value="true" selected>启用</option>
+                      <option value="false">停用</option>
+                    </select>
+                  </label>
+                  <label>
+                    排序
+                    <input id="pluginSortOrder" type="number" value="1" />
+                  </label>
+                </div>
+              </div>
+              <div class="form-drawer-foot">
+                <div id="pluginDrawerStatus" class="notice-status"></div>
+                <div class="form-drawer-actions">
+                  <button id="resetPluginButton" class="secondary-button" type="button">清空表单</button>
+                  <button id="savePluginButton" type="submit">保存并同步</button>
+                </div>
+              </div>
+            </form>
+          </dialog>
         </section>
 
         <!-- 依赖管理 -->
@@ -882,56 +1001,75 @@
                 <h2>依赖管理</h2>
                 <p>客户端按需下载的功能组件。安装包请上传到 R2 的 dependencies/ 目录，不要放在 plugins/ 下（会被插件同步清理）。</p>
               </div>
-            </div>
-
-            <form id="dependencyForm" class="plugin-form" autocomplete="off">
-              <label>
-                依赖 ID *
-                <input id="dependencyId" maxlength="80" placeholder="例如：ocr-v1" required />
-              </label>
-              <label>
-                适用平台
-                <select id="dependencyPlatform">
-                  <option value="all" selected>通用</option>
-                  <option value="win32-x64">Windows x64</option>
-                  <option value="darwin-x64">macOS Intel</option>
-                  <option value="darwin-arm64">macOS Apple 芯片</option>
-                </select>
-              </label>
-              <label>
-                状态
-                <select id="dependencyEnabled">
-                  <option value="true" selected>启用</option>
-                  <option value="false">停用</option>
-                </select>
-              </label>
-              <label>
-                名称 *
-                <input id="dependencyName" maxlength="120" placeholder="例如：文字识别组件" required />
-              </label>
-              <label>
-                版本 *
-                <input id="dependencyVersion" maxlength="40" placeholder="例如：1.0.0" required />
-              </label>
-              <label class="plugin-field-wide">
-                说明
-                <input id="dependencyDescription" maxlength="500" placeholder="客户端询问是否下载时显示" />
-              </label>
-              <label class="plugin-field-wide">
-                下载链接 *
-                <input id="dependencyDownloadUrl" maxlength="500" placeholder="例如：https://openbidkit-oss.agnet.top/dependencies/ocr-v1/ocr-v1-1.0.0.zip" required />
-                <small>保存时自动读取文件大小；同一依赖 ID 和平台只保留一条，再次保存即更新。</small>
-              </label>
-
-              <div class="plugin-actions">
-                <button id="resetDependencyButton" class="secondary-button" type="button">清空表单</button>
-                <button id="saveDependencyButton" type="submit">保存</button>
+              <div class="section-actions">
+                <button id="newDependencyButton" class="secondary-button" type="button">新增依赖</button>
+                <button id="loadDependenciesButton" type="button">刷新列表</button>
               </div>
-            </form>
+            </div>
 
             <div id="dependenciesStatus" class="notice-status"></div>
             <div id="dependenciesTable" class="plugin-table-wrap"></div>
+            <div id="dependenciesPager" class="list-pager-bar" hidden></div>
           </section>
+
+          <dialog id="dependencyDrawer" class="form-drawer">
+            <div class="form-drawer-head">
+              <div>
+                <h2 id="dependencyDrawerTitle">新增依赖</h2>
+              </div>
+              <button id="closeDependencyDrawer" class="secondary-button" type="button">关闭</button>
+            </div>
+            <form id="dependencyForm" class="form-drawer-form" autocomplete="off">
+              <div class="form-drawer-body">
+                <div class="plugin-form">
+                  <label>
+                    依赖 ID *
+                    <input id="dependencyId" maxlength="80" placeholder="例如：ocr-v1" required />
+                  </label>
+                  <label>
+                    适用平台
+                    <select id="dependencyPlatform">
+                      <option value="all" selected>通用</option>
+                      <option value="win32-x64">Windows x64</option>
+                      <option value="darwin-x64">macOS Intel</option>
+                      <option value="darwin-arm64">macOS Apple 芯片</option>
+                    </select>
+                  </label>
+                  <label>
+                    状态
+                    <select id="dependencyEnabled">
+                      <option value="true" selected>启用</option>
+                      <option value="false">停用</option>
+                    </select>
+                  </label>
+                  <label>
+                    名称 *
+                    <input id="dependencyName" maxlength="120" placeholder="例如：文字识别组件" required />
+                  </label>
+                  <label>
+                    版本 *
+                    <input id="dependencyVersion" maxlength="40" placeholder="例如：1.0.0" required />
+                  </label>
+                  <label class="plugin-field-wide">
+                    说明
+                    <input id="dependencyDescription" maxlength="500" placeholder="客户端询问是否下载时显示" />
+                  </label>
+                  <label class="plugin-field-wide">
+                    下载链接 *
+                    <input id="dependencyDownloadUrl" maxlength="500" placeholder="例如：https://openbidkit-oss.agnet.top/dependencies/ocr-v1/ocr-v1-1.0.0.zip" required />
+                    <small>保存时自动读取文件大小；同一依赖 ID 和平台只保留一条，再次保存即更新。</small>
+                  </label>
+                </div>
+              </div>
+              <div class="form-drawer-foot">
+                <div id="dependencyDrawerStatus" class="notice-status"></div>
+                <div class="form-drawer-actions">
+                  <button id="resetDependencyButton" class="secondary-button" type="button">清空表单</button>
+                  <button id="saveDependencyButton" type="submit">保存</button>
+                </div>
+              </div>
+            </form>
+          </dialog>
         </section>
 
         <!-- 模型信息缓存 -->

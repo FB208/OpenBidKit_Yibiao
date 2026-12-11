@@ -1,10 +1,18 @@
 import { assertAdminToken, getEncodedProjectAndDays, requestFormData, requestJson, saveSettings } from '../api.js';
-import { escapeHtml, formatNumber } from '../render.js';
+import { bindFormDrawer, closeFormDrawer, createListPager, escapeHtml, formatNumber, openFormDrawer } from '../render.js';
 import { appState, state } from '../state.js';
+
+let resourcesPager;
 
 function setResourcesStatus(message, type = '') {
   state.resourcesStatus.className = type ? `notice-status ${type}` : 'notice-status';
   state.resourcesStatus.textContent = message || '';
+}
+
+// 显示资源抽屉内的状态提示。
+function setResourceDrawerStatus(message, type = '') {
+  state.resourceDrawerStatus.className = type ? `notice-status ${type}` : 'notice-status';
+  state.resourceDrawerStatus.textContent = message || '';
 }
 
 function truncate(value, maxLength = 80) {
@@ -50,12 +58,13 @@ function splitTags(value) {
 
 function renderResourcesTable() {
   const resources = appState.resources || [];
-  if (!resources.length) {
+  const pageItems = resourcesPager ? resourcesPager.paginate(resources) : resources;
+  if (!pageItems.length) {
     state.resourcesTable.innerHTML = '<div class="empty">暂无资源，请先新增一条资源。</div>';
     return;
   }
 
-  const rows = resources.map((resource) => `
+  const rows = pageItems.map((resource) => `
     <tr>
       <td class="resource-image-cell">${renderResourceImage(resource)}</td>
       <td class="resource-title-cell"><strong>${escapeHtml(resource.title)}</strong><br /><small>${escapeHtml(resource.enabled ? '启用' : '停用')} · 排序 ${escapeHtml(resource.sortOrder)}</small></td>
@@ -110,7 +119,7 @@ export function resetResourceForm() {
   state.resourceSortOrder.value = String(getNextResourceSortOrder());
   state.resourceRemoveImage.checked = false;
   updateImagePreview(null);
-  setResourcesStatus('已清空表单，可新增资源。', 'ok');
+  setResourceDrawerStatus('');
 }
 
 function fillResourceForm(resource) {
@@ -133,6 +142,7 @@ export async function loadResources(options = {}) {
     const { projectName } = getEncodedProjectAndDays();
     const data = await requestJson(`/api/resources?projectName=${projectName}`);
     appState.resources = data.resources || [];
+    if (options.resetPage) resourcesPager?.reset();
     renderResourcesTable();
     if (isBlankNewResourceForm()) {
       state.resourceSortOrder.value = String(getNextResourceSortOrder());
@@ -150,7 +160,7 @@ export async function loadResources(options = {}) {
 
 export async function saveResource(event) {
   event.preventDefault();
-  setResourcesStatus('');
+  setResourceDrawerStatus('');
   try {
     assertAdminToken();
     const title = state.resourceTitle.value.trim();
@@ -159,6 +169,7 @@ export async function saveResource(event) {
     }
 
     state.saveResourceButton.disabled = true;
+    const isNew = !state.resourceId.value.trim();
     const formData = new FormData();
     formData.append('id', state.resourceId.value.trim());
     formData.append('title', title);
@@ -174,12 +185,12 @@ export async function saveResource(event) {
       formData.append('image', file);
     }
 
-    const data = await requestFormData('/api/resources', formData);
-    await loadResources({ quiet: true });
-    fillResourceForm(data.resource || null);
+    await requestFormData('/api/resources', formData);
+    await loadResources({ quiet: true, resetPage: isNew });
+    closeFormDrawer(state.resourceDrawer);
     setResourcesStatus('资源已保存。', 'ok');
   } catch (error) {
-    setResourcesStatus(error?.message || String(error), 'error');
+    setResourceDrawerStatus(error?.message || String(error), 'error');
   } finally {
     state.saveResourceButton.disabled = false;
   }
@@ -197,6 +208,7 @@ async function deleteResource(id) {
     await requestJson(`/api/resources?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
     if (state.resourceId.value === id) {
       resetResourceForm();
+      closeFormDrawer(state.resourceDrawer);
     }
     await loadResources({ quiet: true });
     setResourcesStatus('资源已删除。', 'ok');
@@ -206,9 +218,24 @@ async function deleteResource(id) {
 }
 
 export function bindResourceEvents() {
-  state.loadResourcesButton.addEventListener('click', () => loadResources().catch(() => undefined));
-  state.newResourceButton.addEventListener('click', resetResourceForm);
-  state.resetResourceButton.addEventListener('click', resetResourceForm);
+  resourcesPager = createListPager(state.resourcesPager, {
+    pageSize: 10,
+    onChange: renderResourcesTable,
+  });
+
+  bindFormDrawer(state.resourceDrawer, state.closeResourceDrawer, () => {
+    setResourceDrawerStatus('');
+  });
+
+  state.loadResourcesButton.addEventListener('click', () => loadResources({ resetPage: true }).catch(() => undefined));
+  state.newResourceButton.addEventListener('click', () => {
+    resetResourceForm();
+    openFormDrawer(state.resourceDrawer, state.resourceDrawerTitle, '新增资源');
+  });
+  state.resetResourceButton.addEventListener('click', () => {
+    resetResourceForm();
+    setResourceDrawerStatus('已清空表单。', 'ok');
+  });
   state.resourceForm.addEventListener('submit', saveResource);
   state.resourceImage.addEventListener('change', () => updateImagePreview(null));
   state.resourcesTable.addEventListener('click', (event) => {
@@ -222,8 +249,13 @@ export function bindResourceEvents() {
     const id = button.dataset.resourceId;
     if (action === 'edit') {
       const resource = (appState.resources || []).find((item) => item.id === id);
-      fillResourceForm(resource || null);
-      setResourcesStatus(resource ? '已载入资源，可编辑后保存。' : '未找到资源。', resource ? 'ok' : 'error');
+      if (!resource) {
+        setResourcesStatus('未找到资源。', 'error');
+        return;
+      }
+      fillResourceForm(resource);
+      setResourceDrawerStatus('');
+      openFormDrawer(state.resourceDrawer, state.resourceDrawerTitle, '编辑资源');
     }
     if (action === 'delete' && id) {
       void deleteResource(id);
