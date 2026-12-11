@@ -209,8 +209,22 @@
   padding-right: 0;
 }
 
-.blind-check-preset-editor .content-generation-config-row select {
+.blind-check-preset-editor .content-generation-config-row select,
+.blind-check-preset-editor .content-generation-config-row .font-picker {
   width: 168px;
+}
+
+.blind-check-preset-editor .content-generation-config-row .font-picker-input {
+  padding: 10px 12px;
+  color: var(--yb-text);
+  background: #ffffff;
+  border: 1px solid var(--yb-border);
+  border-radius: var(--yb-radius-md);
+}
+
+.blind-check-preset-editor .content-generation-config-row .font-picker-input:disabled {
+  color: var(--yb-text-muted);
+  background: rgba(248, 250, 253, 0.9);
 }
 
 .blind-check-number-control {

@@ -212,68 +212,6 @@ fieldset.settings-list {
   opacity: 0.7;
 }
 
-.font-picker-input {
-  font-family: inherit;
-}
-
-.font-picker {
-  position: relative;
-  width: 100%;
-}
-
-.font-picker-menu {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  left: 0;
-  z-index: 80;
-  display: grid;
-  max-height: 280px;
-  overflow: auto;
-  padding: 6px;
-  background: #ffffff;
-  border: 1px solid #ccd6e3;
-  border-radius: var(--yb-radius-md);
-  box-shadow: 0 18px 44px rgba(23, 32, 51, 0.1);
-}
-
-.font-picker-summary {
-  position: sticky;
-  top: -6px;
-  z-index: 1;
-  padding: 8px 10px;
-  color: var(--yb-text-soft);
-  font-size: 12px;
-  background: #ffffff;
-  border-bottom: 1px solid var(--yb-border-soft);
-}
-
-.font-picker-option {
-  width: 100%;
-  min-height: 34px;
-  padding: 8px 10px;
-  color: var(--yb-text);
-  font: inherit;
-  text-align: left;
-  background: transparent;
-  border: 0;
-  border-radius: var(--yb-radius-md);
-  cursor: pointer;
-  transition: background var(--yb-duration-fast) ease, border-color var(--yb-duration-fast) ease, box-shadow var(--yb-duration-fast) ease, color var(--yb-duration-fast) ease, transform var(--yb-duration-fast) ease;
-}
-
-.font-picker-option:hover,
-.font-picker-option.is-selected {
-  color: var(--yb-primary-deep);
-  background: rgba(33, 116, 253, 0.1);
-}
-
-.font-picker-empty {
-  padding: 12px 10px;
-  color: var(--yb-text-soft);
-  font-size: 13px;
-}
-
 .export-bullet-library {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 44px));

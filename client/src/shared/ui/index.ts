@@ -4,6 +4,8 @@ export { default as AppSwitch } from './AppSwitch';
 export type { AppSwitchProps } from './AppSwitch';
 export { default as EmptyState } from './EmptyState';
 export type { EmptyStateProps } from './EmptyState';
+export { default as FontPicker, mergeFontOptions, useSystemFonts } from './FontPicker';
+export type { FontPickerProps } from './FontPicker';
 export { default as InlineSpinner } from './InlineSpinner';
 export { default as OptionCardList } from './OptionCardList';
 export type { OptionCardItem, OptionCardListProps } from './OptionCardList';

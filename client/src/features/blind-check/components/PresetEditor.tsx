@@ -1,5 +1,5 @@
-import { useEffect, useState, type KeyboardEvent } from 'react';
-import { AppSwitch, useToast } from '../../../shared/ui';
+import { useEffect, useMemo, useState, type KeyboardEvent } from 'react';
+import { AppSwitch, FontPicker, mergeFontOptions, useSystemFonts, useToast } from '../../../shared/ui';
 import { fieldSourceNote, FONT_CHOICES, presetSections, readProfileValue, SIZE_CHOICES, sizeLabel, writeProfileValue } from '../presetFields';
 import type { PresetField } from '../presetFields';
 import type { BlindCheckCredentialWord, BlindCheckPresetSource, BlindCheckPresetTab, BlindCheckProfile } from '../types';
@@ -114,7 +114,20 @@ function WordsField({ field, value, disabled, onCommit }: { field: PresetField; 
   );
 }
 
-function FieldControl({ field, profile, disabled, onChange }: { field: PresetField; profile: BlindCheckProfile; disabled: boolean; onChange: (value: unknown) => void }) {
+/** 收集暗标预设中当前已填的字体名称，确保非常用字体也在下拉选项中可见。 */
+function collectProfileFonts(profile: BlindCheckProfile): string[] {
+  return [
+    profile.body.font_cn,
+    profile.body.font_en,
+    profile.headings['1'].font_cn,
+    profile.headings['2'].font_cn,
+    profile.headings['3'].font_cn,
+    profile.headings['4'].font_cn,
+    profile.table.font_cn,
+  ].filter((font): font is string => Boolean(font));
+}
+
+function FieldControl({ field, profile, disabled, fontOptions, onChange }: { field: PresetField; profile: BlindCheckProfile; disabled: boolean; fontOptions: readonly string[]; onChange: (value: unknown) => void }) {
   const value = readProfileValue(profile, field.path);
   if (field.kind === 'switch') {
     return <AppSwitch checked={value === true} disabled={disabled} onCheckedChange={onChange} aria-label={field.label} />;
@@ -154,11 +167,15 @@ function FieldControl({ field, profile, disabled, onChange }: { field: PresetFie
   if (field.kind === 'font') {
     const font = (value as string | null) ?? '';
     return (
-      <select value={font} disabled={disabled} onChange={(event) => onChange(event.target.value || null)} aria-label={field.label}>
-        {field.nullLabel && <option value="">{field.nullLabel}</option>}
-        {font && !FONT_CHOICES.includes(font) && <option value={font}>{font}</option>}
-        {FONT_CHOICES.map((item) => <option value={item} key={item}>{item}</option>)}
-      </select>
+      <FontPicker
+        value={font}
+        options={fontOptions}
+        commitOnBlur
+        emptyLabel={field.nullLabel}
+        disabled={disabled}
+        ariaLabel={field.label}
+        onChange={(nextFont) => onChange(nextFont || null)}
+      />
     );
   }
   return (
@@ -198,9 +215,14 @@ function CredentialWords({ enabled, words, busy, onToggle }: CredentialWordsProp
   );
 }
 
-/** 预设编辑：选择和开关立即提交，数字与词表失焦提交；内置预设只读。 */
+/** 预设编辑：选择和开关立即提交，数字、字体输入与词表失焦提交；内置预设只读。 */
 export default function PresetEditor({ tab, profile, readOnly, onCommit, credential, source }: PresetEditorProps) {
   const sections = presetSections[tab];
+  const systemFonts = useSystemFonts();
+  const fontOptions = useMemo(
+    () => mergeFontOptions(FONT_CHOICES, collectProfileFonts(profile), systemFonts),
+    [profile, systemFonts],
+  );
   return (
     <div className="blind-check-preset-editor">
       {tab === 'privacy' && <CredentialWords {...credential} />}
@@ -240,6 +262,7 @@ export default function PresetEditor({ tab, profile, readOnly, onCommit, credent
                       field={field}
                       profile={profile}
                       disabled={readOnly}
+                      fontOptions={fontOptions}
                       onChange={(value) => onCommit(writeProfileValue(profile, field.path, value))}
                     />
                   </div>

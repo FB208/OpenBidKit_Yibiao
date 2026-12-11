@@ -8,7 +8,7 @@ import {
   HEADER_CHROME_HEIGHT_RANGE_CM, FOOTER_CHROME_HEIGHT_RANGE_CM, resolveChromeGeometryDefaults,
 } from '../../../../electron/shared/chrome/index.mjs';
 import { trackPageView } from '../../../shared/analytics/analytics';
-import { AppDialog, AppSwitch, FloatingToolbar, ProgressBar, useToast } from '../../../shared/ui';
+import { AppDialog, AppSwitch, FloatingToolbar, FontPicker, mergeFontOptions, ProgressBar, useSystemFonts, useToast } from '../../../shared/ui';
 import type { FloatingToolbarGroup } from '../../../shared/ui';
 import type {
   BodyTextStyleConfig,
@@ -120,22 +120,6 @@ function hasGeneratedContent(items: OutlineItem[], sections: Record<string, { st
     : String(item.content || '').trim());
 }
 
-function mergeFontOptions(...groups: Array<readonly string[]>): string[] {
-  const seen = new Set<string>();
-  const merged: string[] = [];
-
-  groups.forEach((group) => {
-    group.forEach((font) => {
-      const name = String(font || '').trim();
-      if (!name || seen.has(name)) return;
-      seen.add(name);
-      merged.push(name);
-    });
-  });
-
-  return merged;
-}
-
 function collectConfigFonts(config: ExportFormatConfig): string[] {
   return [
     config.page.header_font,
@@ -148,79 +132,6 @@ function collectConfigFonts(config: ExportFormatConfig): string[] {
     config.table.caption_font,
     config.image.caption_font,
   ].filter(Boolean);
-}
-
-interface FontPickerProps {
-  value: string;
-  options: string[];
-  onChange: (value: string) => void;
-}
-
-function FontPicker({ value, options, onChange }: FontPickerProps) {
-  const [open, setOpen] = useState(false);
-  const [searchDirty, setSearchDirty] = useState(false);
-  const filteredOptions = useMemo(() => {
-    const query = value.trim().toLowerCase();
-    if (!searchDirty || !query) return options;
-    return options.filter((font) => font.toLowerCase().includes(query));
-  }, [options, searchDirty, value]);
-
-  const pickFont = (font: string) => {
-    onChange(font);
-    setSearchDirty(false);
-    setOpen(false);
-  };
-
-  return (
-    <div className="font-picker" onBlur={(event) => {
-      const nextFocus = event.relatedTarget;
-      if (!(nextFocus instanceof Node) || !event.currentTarget.contains(nextFocus)) {
-        setOpen(false);
-        setSearchDirty(false);
-      }
-    }}>
-      <input
-        className="font-picker-input"
-        type="text"
-        value={value}
-        onFocus={() => {
-          setOpen(true);
-          setSearchDirty(false);
-        }}
-        onChange={(event) => {
-          onChange(event.target.value);
-          setOpen(true);
-          setSearchDirty(true);
-        }}
-        placeholder="输入或选择字体"
-        spellCheck={false}
-        role="combobox"
-        aria-expanded={open}
-      />
-      {open && (
-        <div className="font-picker-menu" role="listbox">
-          <div className="font-picker-summary">
-            {searchDirty ? `匹配 ${filteredOptions.length} 个字体` : `共 ${options.length} 个字体，输入可搜索`}
-          </div>
-          {filteredOptions.length > 0 ? filteredOptions.map((font) => (
-            <button
-              key={font}
-              type="button"
-              className={`font-picker-option${font === value ? ' is-selected' : ''}`}
-              onMouseDown={(event) => {
-                event.preventDefault();
-                pickFont(font);
-              }}
-              role="option"
-              aria-selected={font === value}
-            >
-              {font}
-            </button>
-          )) : <div className="font-picker-empty">没有匹配字体</div>}
-        </div>
-      )}
-    </div>
-  );
 }
 
 function headingNumberExample(index: number, heading: HeadingStyleConfig): string {
@@ -333,28 +244,13 @@ function ExportFormatPage({
   const [exportSourceOpen, setExportSourceOpen] = useState(false);
   const [exportSource, setExportSource] = useState<'template' | 'bid'>('template');
   const [previewFullscreenOpen, setPreviewFullscreenOpen] = useState(false);
-  const [systemFonts, setSystemFonts] = useState<string[]>([]);
+  const systemFonts = useSystemFonts();
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   /** 系统预设模板以只读模式打开：控件全禁用，不给保存入口，但预览和分类切换照常。 */
   const readOnly = mode === 'view';
   const templatePreview = useTemplatePreview(config, loaded && !loadError);
   const exitPreviewFullscreen = useCallback(() => setPreviewFullscreenOpen(false), []);
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const fonts = await window.yibiao?.systemFonts?.list?.();
-        if (!cancelled && Array.isArray(fonts)) {
-          setSystemFonts(fonts);
-        }
-      } catch (error) {
-        console.warn('[export-format] 系统字体读取失败', error);
-      }
-    })();
-    return () => { cancelled = true; };
-  }, []);
 
   useEffect(() => {
     trackPageView(mode === 'create' ? 'new-template' : mode === 'view' ? 'my-templates/view' : 'my-templates/edit');
