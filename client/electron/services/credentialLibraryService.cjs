@@ -2,6 +2,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { getCredentialLibraryDir } = require('../utils/paths.cjs');
+const { copyFileToWorkspaceSync, removeWorkspaceEntrySync } = require('../utils/workspaceFile.cjs');
 
 const PROFILE_ID = '1';
 const TEST_IMPORT_FILE_NAME = 'credential-library.json';
@@ -462,7 +463,7 @@ function createCredentialLibraryService({ app, db }) {
     const failures = [];
     for (const row of rows) {
       try {
-        fs.rmSync(resolveStoredPath(row.relative_path), { force: true });
+        removeWorkspaceEntrySync(resolveStoredPath(row.relative_path));
       } catch (error) {
         failures.push(row.original_name || row.relative_path);
         console.warn('[credential-library] 删除原图失败', row.relative_path, error?.message || String(error));
@@ -498,7 +499,7 @@ function createCredentialLibraryService({ app, db }) {
           FROM credential_library_images
           WHERE owner_type = ? AND owner_id = ? AND field_key = ?
         `).get(ownerType, ownerId, fieldKey)?.next_order || 0) + copied.filter((item) => item.field_key === fieldKey).length;
-        fs.copyFileSync(filePath, path.join(imagesDir, storedName));
+        copyFileToWorkspaceSync(filePath, path.join(imagesDir, storedName));
         copied.push({
           image_id: imageId,
           owner_type: ownerType,

@@ -19,6 +19,7 @@ const {
 const { deleteImportedImageBatches } = require('../utils/importedImages.cjs');
 const { compactLogError, createDeveloperLogger } = require('../utils/developerLog.cjs');
 const { forceRemoveSync, isFileLockError } = require('../utils/forceRemove.cjs');
+const { copyFileToWorkspaceSync } = require('../utils/workspaceFile.cjs');
 const {
   OUTLINE_AGENT_TASK_KEY,
   TEMPLATE_EXTRACTION_AGENT_TASK_KEY,
@@ -1006,7 +1007,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     if (filePathKey(sourcePath) !== filePathKey(destPath)) {
       tenderOriginalLogger.write('tender-original.copy.started', { phase: 'state-rebuild', source_path: sourcePath, dest_path: destPath });
       try {
-        fs.copyFileSync(sourcePath, destPath);
+        copyFileToWorkspaceSync(sourcePath, destPath);
         tenderOriginalLogger.write('tender-original.copy.completed', { phase: 'state-rebuild', source_path: sourcePath, dest_path: destPath });
       } catch (error) {
         tenderOriginalLogger.write('tender-original.copy.failed', {
@@ -2955,7 +2956,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
         .filter((item) => item && fs.existsSync(resolveMarkdownPath(item)))
         .map((relativePath) => {
           const fileName = path.basename(relativePath);
-          fs.copyFileSync(resolveMarkdownPath(relativePath), path.join(targetDir, fileName));
+          copyFileToWorkspaceSync(resolveMarkdownPath(relativePath), path.join(targetDir, fileName));
           return fileName;
         });
     },

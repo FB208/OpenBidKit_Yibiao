@@ -402,6 +402,7 @@ function cleanupTrashDirSync(trashDir, { onEvent } = {}) {
 
 module.exports = {
   cleanupTrashDirSync,
+  clearReadonlyDeep,
   forceRemoveSync,
   isFileLockError,
   removeTemporaryDir,

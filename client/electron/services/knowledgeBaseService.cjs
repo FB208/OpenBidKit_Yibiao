@@ -9,6 +9,7 @@ const { enqueueDailyJsonLine, enqueueLogRemoval, getDailyLogPath } = require('..
 const { splitUserTextByContextLimit } = require('../utils/userTextSplitter.cjs');
 const { warmPromptPrefix } = require('../utils/promptPrefixCache.cjs');
 const { parseDocumentWithConfig } = require('./fileService.cjs');
+const { copyFileToWorkspace, removeWorkspaceEntrySync } = require('../utils/workspaceFile.cjs');
 
 const supportedExtensions = new Set(['.doc', '.docx', '.wps', '.pdf', '.md', '.markdown', '.xls', '.xlsx']);
 const oversizedBlockChars = 8000;
@@ -1203,7 +1204,7 @@ function createKnowledgeBaseService({ app, aiService, configStore, knowledgeBase
         await runDocumentStep(documentId, 'copy_source', async () => {
           ensureDir(documentDir);
           if (!isSamePath(sourceFilePath, sourcePath)) {
-            await fsp.copyFile(sourceFilePath, sourcePath);
+            await copyFileToWorkspace(sourceFilePath, sourcePath);
           }
           debugLog(documentId, 'prepare:copied-source', { source_path: sourcePath });
           return { source_path: document.source_path };
@@ -2112,9 +2113,9 @@ function createKnowledgeBaseService({ app, aiService, configStore, knowledgeBase
 
       for (const document of documentsToDelete) {
         deleteImportedImageBatches(app, `knowledge-${document.id}`);
-        fs.rmSync(fromRelative(baseDir, document.document_dir), { recursive: true, force: true });
+        removeWorkspaceEntrySync(fromRelative(baseDir, document.document_dir));
       }
-      fs.rmSync(fromRelative(baseDir, path.join('folders', folderId)), { recursive: true, force: true });
+      removeWorkspaceEntrySync(fromRelative(baseDir, path.join('folders', folderId)));
       knowledgeBaseStore.deleteFolder(folderId);
       if (documentsToDelete.length) void removeDocumentLogs(app, documentsToDelete.map((document) => document.id));
       return { success: true, message: `已删除文件夹“${folder.name}”及 ${documentsToDelete.length} 个文档` };
@@ -2127,7 +2128,7 @@ function createKnowledgeBaseService({ app, aiService, configStore, knowledgeBase
       }
 
       deleteImportedImageBatches(app, `knowledge-${documentId}`);
-      fs.rmSync(fromRelative(baseDir, document.document_dir), { recursive: true, force: true });
+      removeWorkspaceEntrySync(fromRelative(baseDir, document.document_dir));
       knowledgeBaseStore.deleteDocument(documentId);
       void removeDocumentLogs(app, [documentId]);
       return { success: true, message: `已删除文档“${document.file_name}”` };

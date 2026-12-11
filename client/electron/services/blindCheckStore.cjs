@@ -2,6 +2,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { getBlindCheckDir, getBlindCheckFixedDir, getBlindCheckSourceDir, getBlindCheckTenderDir, getWorkspaceDir } = require('../utils/paths.cjs');
+const { copyFileToWorkspaceSync, removeWorkspaceEntrySync } = require('../utils/workspaceFile.cjs');
 const { DEFAULT_PRESET_ID, findBuiltinPreset, listBuiltinPresets, normalizeFixRules, normalizeProfile } = require('./blindCheckPresets.cjs');
 const { buildIssueList, reviewForResult } = require('./blindCheckReview.cjs');
 
@@ -480,14 +481,14 @@ function createBlindCheckStore({ app, db, taskLogStore, credentialLibraryService
   function removeSourceFiles(keepFileName) {
     if (!fs.existsSync(sourceDir)) return;
     for (const name of fs.readdirSync(sourceDir)) {
-      if (name !== keepFileName) fs.rmSync(path.join(sourceDir, name), { recursive: true, force: true });
+      if (name !== keepFileName) removeWorkspaceEntrySync(path.join(sourceDir, name));
     }
   }
 
   function removeFixedFiles(keepFileName) {
     if (!fs.existsSync(fixedDir)) return;
     for (const name of fs.readdirSync(fixedDir)) {
-      if (name !== keepFileName) fs.rmSync(path.join(fixedDir, name), { recursive: true, force: true });
+      if (name !== keepFileName) removeWorkspaceEntrySync(path.join(fixedDir, name));
     }
   }
 
@@ -507,9 +508,9 @@ function createBlindCheckStore({ app, db, taskLogStore, credentialLibraryService
     let stats;
     try {
       stats = fs.statSync(originalPath);
-      fs.copyFileSync(originalPath, storedPath);
+      copyFileToWorkspaceSync(originalPath, storedPath);
     } catch (error) {
-      fs.rmSync(storedPath, { force: true });
+      removeWorkspaceEntrySync(storedPath);
       if (error?.code === 'ENOENT') throw new Error(`找不到文件「${path.basename(originalPath)}」，可能已被移动或删除，请重新选择`);
       throw new Error(`无法读取「${path.basename(originalPath)}」，请关闭正在使用该文件的程序后重试（${error?.message || error}）`);
     }
@@ -534,7 +535,7 @@ function createBlindCheckStore({ app, db, taskLogStore, credentialLibraryService
       });
       transaction();
     } catch (error) {
-      fs.rmSync(storedPath, { force: true });
+      removeWorkspaceEntrySync(storedPath);
       throw error;
     }
     removeSourceFiles(storedName);
@@ -841,7 +842,7 @@ function createBlindCheckStore({ app, db, taskLogStore, credentialLibraryService
       });
     });
     transaction();
-    if (fs.existsSync(blindCheckDir)) fs.rmSync(blindCheckDir, { recursive: true, force: true });
+    if (fs.existsSync(blindCheckDir)) removeWorkspaceEntrySync(blindCheckDir);
     fs.mkdirSync(sourceDir, { recursive: true });
     return loadBlindCheck();
   }

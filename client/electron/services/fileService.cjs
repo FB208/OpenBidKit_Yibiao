@@ -6,6 +6,7 @@ const mimeTypes = require('mime-types');
 const { formatDocumentParseError, isLibreOfficeMissingError, normalizeDocumentParseError } = require('./documentParseErrors.cjs');
 const { compactLogError, createDeveloperLogger, textMetrics } = require('../utils/developerLog.cjs');
 const { getImportedImagesDir } = require('../utils/paths.cjs');
+const { copyFileToWorkspace } = require('../utils/workspaceFile.cjs');
 
 const parserLabels = {
   local: '本地解析',
@@ -35,19 +36,16 @@ async function persistTenderSourceDocx(sourcePath, destPath) {
   const output = String(destPath || '').trim();
   if (!input || !output) return false;
   const ext = path.extname(input).toLowerCase();
-  await fs.mkdir(path.dirname(output), { recursive: true });
   if (ext === '.docx') {
-    await fs.copyFile(input, output);
+    await copyFileToWorkspace(input, output);
   } else if (ext === '.doc' || ext === '.wps') {
     const { withLegacyWordDocxFile } = await import('./doc2markdown/convert.mjs');
     await withLegacyWordDocxFile(input, async (docxPath) => {
-      await fs.copyFile(docxPath, output);
+      await copyFileToWorkspace(docxPath, output);
     });
   } else {
     return false;
   }
-  // Windows 复制会保留源文件只读属性，工作区副本统一改为可写。
-  await fs.chmod(output, 0o666);
   return true;
 }
 

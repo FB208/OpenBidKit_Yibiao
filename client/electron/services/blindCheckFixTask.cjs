@@ -5,6 +5,7 @@ const { agentActivityText, canResumeReviewAgent, runBlindCheckFixAgent } = requi
 const { FIX_RULE_IDS } = require('./blindCheckPresets.cjs');
 const { buildFixItems, buildIssueList, fixScope, issueSummary, newProblemGroups, pendingSummary, reviewForResult } = require('./blindCheckReview.cjs');
 const { mapReport } = require('./blindCheckTask.cjs');
+const { copyFileToWorkspaceSync } = require('../utils/workspaceFile.cjs');
 
 const FIXABLE_RULES = new Set(FIX_RULE_IDS);
 
@@ -117,8 +118,7 @@ async function runBlindCheckFixTask({ agentService, aiService, workspaceStore, o
       mapped = mapFixReport(report);
     } else {
       // 副本目录平时由助手写出副本时创建，首次使用或重置后还不存在。
-      fs.mkdirSync(path.dirname(input.outputPath), { recursive: true });
-      fs.copyFileSync(input.sourcePath, input.outputPath);
+      copyFileToWorkspaceSync(input.sourcePath, input.outputPath);
       const after = mapReport(await openXmlHelperService.runBlindCheck({
         source: input.output, profile: input.profile, sensitive_words: input.sensitiveWords, image_facts: imageFacts,
       }, { signal: taskControl.signal }));
