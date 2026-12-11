@@ -66,6 +66,10 @@ function registerTaskIpc({ taskService }) {
     taskService.subscribe(event.sender);
     return taskService.startDuplicateAnalysis(payload);
   });
+  ipcMain.handle('tasks:cancel-duplicate-analysis', (event) => {
+    taskService.subscribe(event.sender);
+    return taskService.cancelDuplicateAnalysis();
+  });
   ipcMain.handle('tasks:start-blind-check', (event, payload) => {
     taskService.subscribe(event.sender);
     return taskService.startBlindCheck(payload);

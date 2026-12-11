@@ -245,6 +245,7 @@ const workspaceDatabaseChannels = [
   'tasks:start-rejection-items-extraction',
   'tasks:start-rejection-check',
   'tasks:start-duplicate-analysis',
+  'tasks:cancel-duplicate-analysis',
   'tasks:start-blind-check',
   'tasks:start-blind-check-fix',
   'tasks:start-blind-check-preset-extraction',
@@ -367,7 +368,7 @@ function registerWorkspaceDatabaseServices({ app, configStore, aiService, agentS
   registerKnowledgeBaseIpc({ knowledgeBaseService });
   registerTechnicalPlanIpc({ technicalPlanStore, taskService, agentService, agentWorkspaceService, openXmlHelperService });
   registerFeasibilityReportIpc({ feasibilityReportStore, taskService });
-  registerDuplicateCheckIpc({ duplicateCheckStore, checkResultExportService });
+  registerDuplicateCheckIpc({ duplicateCheckStore, taskService, checkResultExportService });
   registerRejectionCheckIpc({ rejectionCheckStore, taskService, checkResultExportService });
   registerBlindCheckIpc({ blindCheckStore, taskService, checkResultExportService });
   registerTemplateIpc({ templateStore, openXmlHelperService });
@@ -393,7 +394,7 @@ function registerWorkspaceDatabaseServices({ app, configStore, aiService, agentS
     console.error('[plugin-service] 启用插件失败:', error);
   });
   
-  return { sqliteDatabase, technicalPlanExport };
+  return { sqliteDatabase, technicalPlanExport, duplicateCheckService };
 }
 
 // 装配应用服务与 IPC；公告缓存独立于工作区数据库生命周期。
@@ -417,6 +418,7 @@ function registerIpcHandlers({ app, mainWindow, checkAndDownloadUpdate, triggerU
   const fileService = createFileService({ app, configStore });
   const openXmlHelperService = createOpenXmlHelperService({ app });
   let technicalPlanExport;
+  let duplicateCheckService;
   const exportService = createExportService({ openXmlHelperService, getTechnicalPlanExport: () => technicalPlanExport });
   const systemFontService = createSystemFontService();
   const dependencyService = createDependencyService({
@@ -442,6 +444,7 @@ function registerIpcHandlers({ app, mainWindow, checkAndDownloadUpdate, triggerU
     autoConfirmationService.close?.();
     await openXmlHelperService.close?.();
     await openXmlHelperService.closeBlindCheck?.();
+    duplicateCheckService?.close?.();
     dualLayerPdfService.close();
   };
 
@@ -562,7 +565,7 @@ function registerIpcHandlers({ app, mainWindow, checkAndDownloadUpdate, triggerU
     databaseStatus.updateStatus({ phase: 'checking', ready: false, message: '正在检查本地数据库' });
     setTimeout(() => {
       try {
-        ({ technicalPlanExport } = registerWorkspaceDatabaseServices({ app, configStore, aiService, agentService, autoConfirmationService, fileService, openXmlHelperService, isUpdateCacheInUse, updateStatus: databaseStatus.updateStatus }));
+        ({ technicalPlanExport, duplicateCheckService } = registerWorkspaceDatabaseServices({ app, configStore, aiService, agentService, autoConfirmationService, fileService, openXmlHelperService, isUpdateCacheInUse, updateStatus: databaseStatus.updateStatus }));
         setTimeout(() => {
           void agentService.warmup?.().catch((error) => {
             console.warn('[agent] warmup failed', error?.message || String(error));

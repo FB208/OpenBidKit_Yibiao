@@ -1185,6 +1185,67 @@ function createTaskService({ app, technicalPlanExport, templateStore, aiService,
     await Promise.all(controls.map((control) => control.waitForSettlement()));
   }
 
+  // 取消标书查重任务并等待工作进程退出，避免取消、重置或换文件后旧结果继续落库。
+  async function cancelDuplicateCheckTasks(reason, taskTypes) {
+    const typeFilter = Array.isArray(taskTypes) && taskTypes.length ? new Set(taskTypes) : null;
+    const controls = [];
+    for (const [type, task] of activeTasks.entries()) {
+      const control = activeTaskControls.get(type);
+      if (getTaskDefinition(type).group !== 'duplicate-check' || !isActiveTaskStatus(task.status) || !control?.cancel) continue;
+      if (typeFilter && !typeFilter.has(type)) continue;
+      controls.push(control);
+      control.cancel(reason);
+    }
+    await Promise.all(controls.map((control) => control.waitForSettlement()));
+    return controls.length;
+  }
+
+  // 用户主动取消标书查重：终止工作进程并将未完成维度收口为终止状态，仅局部写入变更字段。
+  async function cancelDuplicateAnalysis() {
+    const message = '已取消标书查重分析';
+    const cancelledCount = await cancelDuplicateCheckTasks(message);
+    const state = duplicateCheckStore.loadDuplicateCheck() || {};
+    if (!cancelledCount && state.analysisTask?.status !== 'running') {
+      return state;
+    }
+    const timestamp = now();
+    const buildCancelledSectionPatch = (analysis) => {
+      if (!analysis || (analysis.status !== 'running' && analysis.status !== 'pending')) return undefined;
+      const next = {
+        status: 'error',
+        message,
+        updated_at: timestamp,
+        ...(analysis.signature ? { signature: analysis.signature } : {}),
+      };
+      if (analysis.contentExtraction && (analysis.contentExtraction.status === 'running' || analysis.contentExtraction.status === 'pending')) {
+        next.contentExtraction = { ...analysis.contentExtraction, status: 'error' };
+      }
+      if (analysis.metadataExtraction && (analysis.metadataExtraction.status === 'running' || analysis.metadataExtraction.status === 'pending')) {
+        next.metadataExtraction = { ...analysis.metadataExtraction, status: 'error' };
+      }
+      if (analysis.extraction && (analysis.extraction.status === 'running' || analysis.extraction.status === 'pending')) {
+        next.extraction = { ...analysis.extraction, status: 'error' };
+      }
+      return next;
+    };
+    const cancelledTask = state.analysisTask?.status === 'running'
+      ? { ...state.analysisTask, status: 'error', error: message, logs: [message], updated_at: timestamp }
+      : undefined;
+    const partial = {};
+    if (cancelledTask) partial.analysisTask = cancelledTask;
+    for (const field of ['metadataAnalysis', 'outlineAnalysis', 'contentAnalysis', 'imageAnalysis']) {
+      const sectionPatch = buildCancelledSectionPatch(state[field]);
+      if (sectionPatch) partial[field] = sectionPatch;
+    }
+    if (Object.keys(partial).length) {
+      duplicateCheckStore.updateDuplicateCheckWithoutReload(partial);
+    }
+    if (cancelledTask) {
+      emit(cancelledTask, { duplicateCheckPatch: partial });
+    }
+    return duplicateCheckStore.loadDuplicateCheck();
+  }
+
   // 取消暗标检查任务并等待助手进程退出，再替换或清空待检文档；taskTypes 为空时取消整组。
   async function cancelBlindCheckTasks(reason, taskTypes) {
     const typeFilter = Array.isArray(taskTypes) && taskTypes.length ? new Set(taskTypes) : null;
@@ -2026,6 +2087,15 @@ function createTaskService({ app, technicalPlanExport, templateStore, aiService,
         throw new Error('标书查重任务服务尚未初始化');
       }
       return startManagedTask('duplicate-analysis', payload, duplicateCheckService.runAnalysisTask);
+    },
+    cancelDuplicateAnalysis,
+    async resetDuplicateCheck() {
+      await cancelDuplicateCheckTasks('标书查重已重置，后台任务已取消');
+      return duplicateCheckStore.clearDuplicateCheck();
+    },
+    async saveDuplicateCheckFiles(payload) {
+      await cancelDuplicateCheckTasks('查重文件已变更，后台任务已取消');
+      return duplicateCheckStore.saveFiles(payload);
     },
     startBlindCheck(payload) {
       return startManagedTask('blind-check-run', payload, runBlindCheckTask);

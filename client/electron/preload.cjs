@@ -350,6 +350,7 @@ const bridge = {
     startRejectionItemsExtraction: (payload) => ipcRenderer.invoke('tasks:start-rejection-items-extraction', payload),
     startRejectionCheck: (payload) => ipcRenderer.invoke('tasks:start-rejection-check', payload),
     startDuplicateAnalysis: (payload) => ipcRenderer.invoke('tasks:start-duplicate-analysis', payload),
+    cancelDuplicateAnalysis: () => ipcRenderer.invoke('tasks:cancel-duplicate-analysis'),
     startBlindCheck: (payload) => ipcRenderer.invoke('tasks:start-blind-check', payload),
     startBlindCheckFix: (payload) => ipcRenderer.invoke('tasks:start-blind-check-fix', payload),
     startBlindCheckPresetExtraction: (payload) => ipcRenderer.invoke('tasks:start-blind-check-preset-extraction', payload),

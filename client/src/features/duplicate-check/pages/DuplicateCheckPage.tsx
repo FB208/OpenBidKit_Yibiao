@@ -499,7 +499,7 @@ function DuplicateImagePane({ analysis, bidFiles }: { analysis?: DuplicateImageA
   );
 }
 
-function DuplicateAnalysisPane({ activeTab, onTabChange, metadataAnalysis, outlineAnalysis, contentAnalysis, imageAnalysis, bidFiles, startingAnalysis, onRerun }: { activeTab: DuplicateAnalysisTabId; onTabChange: (tab: DuplicateAnalysisTabId) => void; metadataAnalysis?: DuplicateMetadataAnalysisState; outlineAnalysis?: DuplicateOutlineAnalysisState; contentAnalysis?: DuplicateContentAnalysisState; imageAnalysis?: DuplicateImageAnalysisState; bidFiles: LocalFileSelection[]; startingAnalysis: boolean; onRerun: () => void }) {
+function DuplicateAnalysisPane({ activeTab, onTabChange, metadataAnalysis, outlineAnalysis, contentAnalysis, imageAnalysis, bidFiles, startingAnalysis, cancelingAnalysis, onRerun, onCancel }: { activeTab: DuplicateAnalysisTabId; onTabChange: (tab: DuplicateAnalysisTabId) => void; metadataAnalysis?: DuplicateMetadataAnalysisState; outlineAnalysis?: DuplicateOutlineAnalysisState; contentAnalysis?: DuplicateContentAnalysisState; imageAnalysis?: DuplicateImageAnalysisState; bidFiles: LocalFileSelection[]; startingAnalysis: boolean; cancelingAnalysis: boolean; onRerun: () => void; onCancel: () => void }) {
   const activeItem = analysisTabs.find((item) => item.id === activeTab) || analysisTabs[0];
   const metadataStatus = metadataAnalysis?.status || 'pending';
   const metadataProgress = metadataAnalysis?.status === 'success' || metadataAnalysis?.status === 'error'
@@ -516,9 +516,15 @@ function DuplicateAnalysisPane({ activeTab, onTabChange, metadataAnalysis, outli
           <span className="section-kicker">STEP 02</span>
           <h2>查重结果</h2>
         </div>
-        <button type="button" className="secondary-action" onClick={onRerun} disabled={!bidFiles.length || analysisRunning}>
-          {analysisRunning ? '分析中...' : '重新查重'}
-        </button>
+        {analysisRunning ? (
+          <button type="button" className="secondary-action" onClick={onCancel} disabled={cancelingAnalysis}>
+            {cancelingAnalysis ? '取消中...' : '取消查重'}
+          </button>
+        ) : (
+          <button type="button" className="secondary-action" onClick={onRerun} disabled={!bidFiles.length}>
+            重新查重
+          </button>
+        )}
       </div>
 
       <div className="duplicate-analysis-tabs" role="tablist" aria-label="标书查重维度">
@@ -606,6 +612,8 @@ function DuplicateCheckPage() {
   const [imageAnalysis, setImageAnalysis] = useState<DuplicateImageAnalysisState | undefined>();
   const [analysisTask, setAnalysisTask] = useState<DuplicateCheckTaskState | undefined>();
   const [startingAnalysis, setStartingAnalysis] = useState(false);
+  const [cancelingAnalysis, setCancelingAnalysis] = useState(false);
+  const [resetting, setResetting] = useState(false);
   const [busy, setBusy] = useState<'tender' | 'bid' | null>(null);
   const [exportingExcel, setExportingExcel] = useState(false);
   const [exportedExcelPath, setExportedExcelPath] = useState('');
@@ -773,7 +781,6 @@ function DuplicateCheckPage() {
         showToast(force ? '标书查重重新分析任务已在后台启动' : '标书查重分析任务已在后台启动', 'success');
       })
       .catch((error) => {
-        startedMetadataSignatureRef.current = null;
         setStartingAnalysis(false);
         const message = error instanceof Error ? error.message : '启动元数据分析失败';
         if (isLibreOfficeRequiredMessage(message)) {
@@ -784,23 +791,45 @@ function DuplicateCheckPage() {
       });
   };
 
+  // 主动取消当前运行中的标书查重任务，并同步落库后的终态。
+  const cancelDuplicateAnalysis = () => {
+    if (cancelingAnalysis) return;
+    setCancelingAnalysis(true);
+    void window.yibiao?.tasks?.cancelDuplicateAnalysis()
+      .then((state) => {
+        if (state) applyDuplicateCheckState(state);
+        setStartingAnalysis(false);
+        startedMetadataSignatureRef.current = currentAnalysisSignature;
+        showToast(state?.analysisTask?.status === 'success' ? '标书查重分析已完成' : '已取消标书查重分析', 'info');
+      })
+      .catch((error) => {
+        showToast(error instanceof Error ? error.message : '取消标书查重分析失败', 'error');
+      })
+      .finally(() => {
+        setCancelingAnalysis(false);
+      });
+  };
+
   useEffect(() => {
-    if (step !== 'analysis' || !bidFiles.length) return;
-    if (metadataAnalysis?.status === 'success'
-      && metadataAnalysis.signature
-      && outlineAnalysis?.status === 'success'
-      && contentAnalysis?.status === 'success'
-      && imageAnalysis?.status === 'success') return;
+    if (!analyticsReady || step !== 'analysis' || !bidFiles.length) return;
+    if (isAnalysisRunning || cancelingAnalysis || resetting) return;
+    const hasCurrentTaskTerminalState = analysisTask?.payload_signature === currentAnalysisSignature
+      && (analysisTask.status === 'success' || analysisTask.status === 'error');
+    const hasCurrentSectionTerminalError = [metadataAnalysis, outlineAnalysis, contentAnalysis, imageAnalysis]
+      .some((item) => item?.signature === currentAnalysisSignature && item.status === 'error');
+    const hasAllCurrentSectionsSuccess = [metadataAnalysis, outlineAnalysis, contentAnalysis, imageAnalysis]
+      .every((item) => item?.signature === currentAnalysisSignature && item.status === 'success');
+    if (hasCurrentTaskTerminalState || hasCurrentSectionTerminalError || hasAllCurrentSectionsSuccess) return;
     if (startedMetadataSignatureRef.current === currentAnalysisSignature) return;
     startDuplicateAnalysis(false);
-  }, [bidFiles, contentAnalysis?.status, currentAnalysisSignature, imageAnalysis?.status, metadataAnalysis?.signature, metadataAnalysis?.status, outlineAnalysis?.status, showToast, step, tenderFiles]);
+  }, [analysisTask?.payload_signature, analysisTask?.status, analyticsReady, bidFiles, cancelingAnalysis, contentAnalysis, currentAnalysisSignature, imageAnalysis, isAnalysisRunning, metadataAnalysis, outlineAnalysis, resetting, showToast, step, tenderFiles]);
 
-  const selectFiles = async (multiple: boolean, filePaths?: string[]) => {
+  const selectFiles = async (multiple: boolean, title: string, filePaths?: string[]) => {
     const selector = window.yibiao?.file?.selectDuplicateCheckFiles;
     if (typeof selector !== 'function') {
       throw new Error('文件选择接口尚未加载，请重启应用后重试');
     }
-    return selector({ multiple, filePaths });
+    return selector({ multiple, title, filePaths });
   };
 
   const resolveDroppedFilePaths = (files: FileList) =>
@@ -826,7 +855,7 @@ function DuplicateCheckPage() {
     }
     try {
       setBusy('tender');
-      const result = await selectFiles(true, filePaths);
+      const result = await selectFiles(true, '选择招标文件', filePaths);
       if (!result?.success || !result.files?.length) {
         const message = result?.message || '未选择招标文件';
         if (isLibreOfficeRequiredMessage(message)) {
@@ -864,7 +893,7 @@ function DuplicateCheckPage() {
     }
     try {
       setBusy('bid');
-      const result = await selectFiles(true, filePaths);
+      const result = await selectFiles(true, '选择投标文件', filePaths);
       if (!result?.success || !result.files?.length) {
         const message = result?.message || '未选择投标文件';
         if (isLibreOfficeRequiredMessage(message)) {
@@ -928,11 +957,10 @@ function DuplicateCheckPage() {
     }
   }
 
+  // 重置标书查重流程；若查重正在运行，主进程会先取消工作进程再清空缓存。
   const resetFiles = () => {
-    if (isAnalysisRunning) {
-      showToast('标书查重分析正在运行，请完成后再重置文件', 'info');
-      return;
-    }
+    if (resetting) return;
+    setResetting(true);
     void window.yibiao?.duplicateCheck.clear()
       .then(() => {
         applyDuplicateCheckState({
@@ -943,11 +971,15 @@ function DuplicateCheckPage() {
           activeAnalysisTab: defaultAnalysisTab,
         });
         setStartingAnalysis(false);
+        setCancelingAnalysis(false);
         startedMetadataSignatureRef.current = null;
         showToast('已重置上传列表', 'success');
       })
       .catch((error) => {
         showToast(error instanceof Error ? error.message : '清空标书查重缓存失败', 'error');
+      })
+      .finally(() => {
+        setResetting(false);
       });
   };
 
@@ -983,9 +1015,9 @@ function DuplicateCheckPage() {
       actions: [
         {
           id: 'reset',
-          label: '重置',
+          label: resetting ? '重置中...' : '重置',
           variant: 'danger',
-          disabled: isAnalysisRunning,
+          disabled: resetting || cancelingAnalysis,
           tooltip: '清空当前标书查重流程',
           onClick: resetFiles,
         },
@@ -1133,7 +1165,7 @@ function DuplicateCheckPage() {
           </section>
         </>
       ) : (
-        <DuplicateAnalysisPane activeTab={activeAnalysisTab} onTabChange={setActiveAnalysisTab} metadataAnalysis={metadataAnalysis} outlineAnalysis={outlineAnalysis} contentAnalysis={contentAnalysis} imageAnalysis={imageAnalysis} bidFiles={bidFiles} startingAnalysis={startingAnalysis || analysisTask?.status === 'running'} onRerun={() => startDuplicateAnalysis(true)} />
+        <DuplicateAnalysisPane activeTab={activeAnalysisTab} onTabChange={setActiveAnalysisTab} metadataAnalysis={metadataAnalysis} outlineAnalysis={outlineAnalysis} contentAnalysis={contentAnalysis} imageAnalysis={imageAnalysis} bidFiles={bidFiles} startingAnalysis={startingAnalysis || analysisTask?.status === 'running'} cancelingAnalysis={cancelingAnalysis} onRerun={() => startDuplicateAnalysis(true)} onCancel={cancelDuplicateAnalysis} />
       )}
 
       <AppDialog

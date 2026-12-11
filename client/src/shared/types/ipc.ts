@@ -761,7 +761,7 @@ export interface YibiaoBridge {
     renderPreview: (html: string, config: ExportFormatConfig) => Promise<{ key: string; bytes: Uint8Array; roles: string[] }>;
   };
   file: {
-    selectDuplicateCheckFiles: (options?: { multiple?: boolean; filePaths?: string[] }) => Promise<FileSelectionResult>;
+    selectDuplicateCheckFiles: (options?: { multiple?: boolean; filePaths?: string[]; title?: string }) => Promise<FileSelectionResult>;
     /** 暗标合规检查只接受单个 .docx。 */
     selectBlindCheckFile: (options?: { filePaths?: string[] }) => Promise<FileSelectionResult>;
     selectBlindCheckTenderFile: () => Promise<FileSelectionResult>;
@@ -924,6 +924,7 @@ export interface YibiaoBridge {
     startRejectionItemsExtraction: (payload: unknown) => Promise<unknown>;
     startRejectionCheck: (payload: unknown) => Promise<unknown>;
     startDuplicateAnalysis: (payload: unknown) => Promise<unknown>;
+    cancelDuplicateAnalysis: () => Promise<DuplicateCheckWorkspaceState>;
     /** aiReview：仅程序检查（false）或程序检查 + AI 复核（true）。 */
     startBlindCheck: (payload: { aiReview: boolean }) => Promise<unknown>;
     /** ai：仅程序修复（false）或程序修复 + AI 修复（true）。 */

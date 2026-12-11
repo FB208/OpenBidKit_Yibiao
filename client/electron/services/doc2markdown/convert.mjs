@@ -101,6 +101,7 @@ export async function convertPathToMarkdown(inputPath, options = {}) {
   const resolvedPath = path.resolve(inputPath);
   const includeImages = Boolean(options.includeImages);
   const imageResolver = typeof options.imageResolver === 'function' ? options.imageResolver : null;
+  const onLegacyDocxConverted = typeof options.onLegacyDocxConverted === 'function' ? options.onLegacyDocxConverted : null;
   const format = await detectFileFormat(resolvedPath);
 
   if (format === 'markdown') {
@@ -113,7 +114,7 @@ export async function convertPathToMarkdown(inputPath, options = {}) {
     return convertPdfFile(resolvedPath, includeImages, imageResolver);
   }
   if (format === 'legacy_word') {
-    return convertLegacyWordFile(resolvedPath, includeImages, imageResolver);
+    return convertLegacyWordFile(resolvedPath, includeImages, imageResolver, onLegacyDocxConverted);
   }
   if (format === 'spreadsheet') {
     return convertSpreadsheetFile(resolvedPath);
@@ -1240,8 +1241,14 @@ function summarizeConversionError(error) {
     .slice(0, 500);
 }
 
-async function convertLegacyWordFile(inputPath, includeImages, imageResolver) {
-  return withLegacyWordDocxFile(inputPath, (docxPath) => convertDocxFile(docxPath, includeImages, imageResolver));
+// 转换旧版 .doc/.wps 为 Markdown，按需把本次生成的临时 DOCX 路径回调给调用方复用。
+async function convertLegacyWordFile(inputPath, includeImages, imageResolver, onLegacyDocxConverted) {
+  return withLegacyWordDocxFile(inputPath, async (docxPath) => {
+    if (onLegacyDocxConverted) {
+      await onLegacyDocxConverted(docxPath);
+    }
+    return convertDocxFile(docxPath, includeImages, imageResolver);
+  });
 }
 
 async function getLegacyConversionSuffix(inputPath) {
@@ -1411,6 +1418,18 @@ async function runLibreOfficeConvert(soffice, inputPath, outputDir) {
   }
 }
 
+// 终止超时子进程及其派生进程树，避免 Windows 残留转换进程锁死后续转换。
+function killProcessTree(child) {
+  if (process.platform === 'win32' && child.pid) {
+    const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
+    killer.on('error', () => {
+      try { child.kill(); } catch {}
+    });
+    return;
+  }
+  try { child.kill('SIGTERM'); } catch {}
+}
+
 export function runProcess(command, args, options = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { windowsHide: true });
@@ -1423,7 +1442,7 @@ export function runProcess(command, args, options = {}) {
             return;
           }
           settled = true;
-          child.kill('SIGTERM');
+          killProcessTree(child);
           reject(new Error(`命令执行超时: ${command}`));
         }, options.timeoutMs)
       : null;
