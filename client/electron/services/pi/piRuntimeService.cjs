@@ -815,7 +815,6 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
     let unsubscribe = null;
     let unsubscribeTurnLimit = null;
     let archivedWorkspace = '';
-    let retainTransientWorkspace = false;
     const diffEntries = [];
     const cleanupAbort = bindAbort(payload.signal, activeController, () => session);
     const watchdog = startWatchdog(activeController, timeoutMs, taskToken);
@@ -1342,7 +1341,6 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
         });
       } else {
         archivedWorkspace = workspaceDir;
-        retainTransientWorkspace = true;
       }
       if (error && typeof error === 'object') {
         error.agentRuntimeId = runtimeId;
@@ -1388,7 +1386,7 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
       clearInterval(watchdog);
       activeTask = null;
       activeController = null;
-      if (!persistentTask && !retainTransientWorkspace) {
+      if (!persistentTask) {
         try { await deleteTaskArchive(taskId); } catch {}
       }
       if (phase !== 'closing' && phase !== 'stopped') {
