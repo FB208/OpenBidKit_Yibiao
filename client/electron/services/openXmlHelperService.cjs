@@ -129,11 +129,18 @@ function createHelperRunner({ app, writeLog, ensureExecutable, name }) {
       },
     });
 
+    let recentStderr = '';
+    let exitedUnexpectedly = false;
     next.stdout.setEncoding('utf8');
     next.stderr.setEncoding('utf8');
     next.stdout.on('data', handleStdoutChunk);
     next.stderr.on('data', (chunk) => {
-      log('openxml.helper.stderr', { message: String(chunk || '').trim() });
+      const text = String(chunk || '').trim();
+      if (text) {
+        // 仅保留末尾一小段标准错误输出，供异常退出时附带在报错中定位根因。
+        recentStderr = `${recentStderr}\n${text}`.trim().slice(-500);
+      }
+      log('openxml.helper.stderr', { message: text });
     });
     next.on('error', (error) => {
       log('openxml.helper.spawn_error', { error: compactLogError(error) });
@@ -148,8 +155,15 @@ function createHelperRunner({ app, writeLog, ensureExecutable, name }) {
       if (child === next) {
         child = null;
         stdoutBuffer = '';
-        rejectPending(new Error('Open XML 助手已退出'));
+        exitedUnexpectedly = true;
       }
+    });
+    // 等待 stdio 排空后再拒绝待处理任务，确保启动瞬间崩溃的 stderr 内容已收集完整。
+    next.on('close', () => {
+      if (!exitedUnexpectedly) return;
+      exitedUnexpectedly = false;
+      const detail = recentStderr.replace(/\s+/g, ' ').trim();
+      rejectPending(new Error(detail ? `Open XML 助手已退出：${detail}` : 'Open XML 助手已退出'));
     });
 
     child = next;
