@@ -589,7 +589,7 @@ export interface DonationPromptPayload {
 
 export interface DeveloperLayoutFigureRequest {
   id: string;
-  generation: 'aiImage' | 'mermaid' | 'htmlImage';
+  generation: 'aiImage' | 'svgImage' | 'htmlImage';
   prompt: string;
   caption: string;
   /** 画框比例，由版面预算给定；html 图按它定画布，其余按它居中裁切。 */
@@ -604,7 +604,7 @@ export interface DeveloperLayoutFigureResult {
   assetRef: string;
   width: number;
   height: number;
-  /** mermaid 是 code，html 是 HTML 源码，AI 图是本地文件路径。 */
+  /** svg 是 SVG 源码，html 是 HTML 源码，AI 图是本地文件路径。 */
   source: string;
   elapsedMs: number;
 }

@@ -673,7 +673,7 @@ function buildContentExpansionRepairMessages({ invalidContent, issues }, current
 4. insert 表示新增段落；anchor 写建议插入在哪个原段落之后，无法确定时写 "end"。
 5. replace 表示重写并扩写一个完整 Markdown 原文块；target_text 必须逐字复制完整待替换块，不得摘要、改写或只返回其中一句。
 6. content 只能是新增或替换后的正文片段，不要返回完整章节正文。
-7. content 不得包含章节标题、Markdown 标题、图片 Markdown、Mermaid、代码块或解释文字。
+7. content 不得包含章节标题、Markdown 标题、图片 Markdown、代码块或解释文字。
 8. insert 时 target_text 留空；replace 时 anchor 可留空，但 target_text 必须非空。
 9. 只返回 JSON，不要输出 Markdown 代码围栏或解释。`,
     },
@@ -1229,11 +1229,11 @@ function contentWorkflowDetail(stats) {
   const total = data.cumulative ? completed + failed + running + cancelled : Math.max(data.total || 0, items.length);
   const pending = Math.max(0, total - completed - failed - running - cancelled);
   const detail = workflow.step === 'images'
-    ? ['ai', 'html', 'mermaid'].flatMap(kind => {
+    ? ['ai', 'html', 'svg'].flatMap(kind => {
       const group = items.filter(item => item.kind === kind);
       if (!group.length) return [];
       const source = kind === 'ai' ? '' : `，源码已保存 ${group.filter(item => item.source_ready).length}`;
-      return `${({ ai: 'AI图片', html: 'HTML图片', mermaid: 'Mermaid图片' })[kind]} ${group.filter(item => item.status === 'success').length}/${group.length}${source}`;
+      return `${({ ai: 'AI图片', html: 'HTML图片', svg: 'SVG图片' })[kind]} ${group.filter(item => item.status === 'success').length}/${group.length}${source}`;
     }).join('；') : '';
   return { step: workflow.step, step_label: workflow.label, completed, total, unit: data.unit,
     failed, running, cancelled, pending, indeterminate: !data.unit && !data.done,

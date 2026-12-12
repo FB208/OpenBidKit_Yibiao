@@ -531,8 +531,8 @@
   content: 'AI 场景图片占位';
 }
 
-.content-template-restricted-preview .restricted-html-document figure[data-yb-generation='mermaid']::before {
-  content: '流程图占位';
+.content-template-restricted-preview .restricted-html-document figure[data-yb-generation='svgImage']::before {
+  content: 'SVG 矢量图占位';
 }
 
 .content-template-restricted-preview .restricted-html-document figure[data-yb-generation='htmlImage']::before {

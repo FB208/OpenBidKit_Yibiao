@@ -123,7 +123,7 @@ export function measureAssembledBlocks(html: string, metrics: PageMetrics): Skel
         // 自己按 widthRatio 重算会绕过这个上限，和规划、Word 渲染三边对不上。
         budgetHeightCm: metrics.figureImageHeightCm[size] + captionChromeCm(metrics),
         allowedSizes: [size],
-        suggestedGeneration: 'mermaid',
+        suggestedGeneration: 'svgImage',
       };
     }
 
@@ -141,7 +141,7 @@ export function measureAssembledBlocks(html: string, metrics: PageMetrics): Skel
           figureId: figures[0]?.getAttribute('id') || `${id}-fig`,
           size,
           budgetHeightCm: 0,
-          suggestedGeneration: 'mermaid',
+          suggestedGeneration: 'svgImage',
           targetChars: chars,
           minChars: chars,
           maxChars: chars,
@@ -159,7 +159,7 @@ export function measureAssembledBlocks(html: string, metrics: PageMetrics): Skel
           figureIds: Array.from(figures).map((figure) => figure.getAttribute('id') || ''),
           budgetHeightCm: figureGroupHeightCm(metrics, count, size, CAPTION_SIZE_PT),
           allowedSizes: [size],
-          suggestedGeneration: 'mermaid',
+          suggestedGeneration: 'svgImage',
         };
       }
 

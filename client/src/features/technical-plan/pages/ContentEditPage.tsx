@@ -794,7 +794,7 @@ function ContentEditPage({
     });
     trackConfigUsage({
       table_requirement: savedGenerationOptions.tableRequirement,
-      use_mermaid_images: savedGenerationOptions.useMermaidImages,
+      use_svg_images: savedGenerationOptions.imageQuantity > 0,
       use_ai_images: savedGenerationOptions.useAiImages,
       image_quantity: savedGenerationOptions.imageQuantity,
       ...buildImageLayoutUsage(savedGenerationOptions),
@@ -903,7 +903,7 @@ function ContentEditPage({
       }
       trackConfigUsage({
         table_requirement: savedGenerationOptions.tableRequirement,
-        use_mermaid_images: savedGenerationOptions.useMermaidImages,
+        use_svg_images: savedGenerationOptions.imageQuantity > 0,
         use_ai_images: savedGenerationOptions.useAiImages,
         content_generation_action: 'regenerate_section',
         enable_consistency_audit: false,
@@ -1270,7 +1270,7 @@ function ContentEditPage({
         open={Boolean(aiImageUnavailableTarget)}
         onOpenChange={(open) => { if (!open) setAiImageUnavailableTarget(null); }}
         title="AI 生图不可用"
-        description="您启用了AI生图，但检测结果显示不可用。继续生成将关闭本项目的AI生图，改用其他已开启的图片类型，是否继续"
+        description="您启用了AI生图，但检测结果显示不可用。继续生成将关闭本项目的AI生图，原AI图片类型将自动改由SVG矢量图绘制，是否继续"
         actions={(
           <>
             <button type="button" className="secondary-action" onClick={() => setAiImageUnavailableTarget(null)}>取消</button>

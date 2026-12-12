@@ -201,8 +201,8 @@ const FIGURE_LAYOUTS = ['single', 'imageText', 'group3', 'group4', 'single', 'im
 export type FigureLayout = (typeof FIGURE_LAYOUTS)[number];
 export { FIGURE_LAYOUTS };
 
-/** 生成方式轮转：保证 mermaid、htmlImage、aiImage 三种都露面。 */
-const GENERATION_ROTATION: FigureGeneration[] = ['mermaid', 'htmlImage', 'aiImage'];
+/** 生成方式轮转：保证 svgImage、htmlImage、aiImage 三种都露面。 */
+const GENERATION_ROTATION: FigureGeneration[] = ['svgImage', 'htmlImage', 'aiImage'];
 
 /** 数据表格预设轮转，避免每次都是同一种表头形态。 */
 const TABLE_PRESETS: TablePreset[] = ['headerRow', 'headerRowAndColumn', 'headerColumn'];

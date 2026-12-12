@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const Ajv = require('ajv');
 const { AI_IMAGE_STYLES } = require('./aiImageStyles.cjs');
+const { SVG_MODES } = require('./contentImageKinds.cjs');
 
 // Agent 写入、批量工具读取的任务文件；固定路径便于预置 Schema，提交工具读取时校验。
 const TASK_DIR = '任务';
@@ -10,7 +11,7 @@ const LIST_DIR = '程序清单';
 // 单节修改与正文主任务共用工作区，任务文件和清单放在独立子目录，互不清理。
 const SECTION_MODIFICATION_SUBDIR = '单节修改';
 const TASK_FILES = {
-  sections: '正文生成.json', images: '配图生成.json', renderHtml: 'HTML转图.json', renderMermaid: 'Mermaid转图.json',
+  sections: '正文生成.json', images: '配图生成.json', renderHtml: 'HTML转图.json', renderSvg: 'SVG转图.json',
   applyImages: '图片回填.json', repair: '一致性修复.json',
 };
 const LIST_FILES = {
@@ -23,29 +24,38 @@ const text = { type: 'string' };
 const id = { type: 'string', minLength: 1 };
 const regenerate = { type: 'boolean' };
 const frameSize = { enum: ['square', 'wide', 'tall', 'panorama'] };
+const svgMode = { enum: SVG_MODES };
 const aiSize = { type: 'string', pattern: '\\S' };
 const aiStyle = { enum: Object.keys(AI_IMAGE_STYLES) };
 const list = (key, items) => ({ type: 'object', additionalProperties: false, required: [key], properties: { [key]: { type: 'array', minItems: 1, items } } });
 const object = (required, optional = {}) => ({
   type: 'object', additionalProperties: false, required: Object.keys(required), properties: { ...required, ...optional },
 });
-// kind 只接受已开启的生成方式，未开启方式的字段和条件不进入 Schema；then 中重复声明属性以满足 Ajv 严格模式。
+// kind 只接受已开启的生成方式，未开启方式的字段和条件不进入 Schema；HTML 必填 frame_size，SVG 必填 frame_size 与 svg_mode。
 function buildImagesSchema(kinds) {
   const ai = kinds.includes('ai');
   const html = kinds.includes('html');
+  const svg = kinds.includes('svg');
+  const coding = html || svg;
   const conditions = [
     ...(ai ? [{ if: { properties: { kind: { const: 'ai' } } }, then: { properties: { size: aiSize, style: aiStyle }, required: ['size', 'style'] } }] : []),
     ...(html ? [{ if: { properties: { kind: { const: 'html' } } }, then: { properties: { frame_size: frameSize }, required: ['frame_size'] } }] : []),
+    ...(svg ? [{ if: { properties: { kind: { const: 'svg' } } }, then: { properties: { frame_size: frameSize, svg_mode: svgMode }, required: ['frame_size', 'svg_mode'] } }] : []),
   ];
   const imageItem = object({ image_id: id, kind: { enum: kinds }, prompt: { type: 'string', minLength: 1 } },
-    { ...(ai ? { size: aiSize, title: text, style: aiStyle } : {}), ...(html ? { frame_size: frameSize } : {}), regenerate });
+    {
+      ...(ai ? { size: aiSize, title: text, style: aiStyle } : {}),
+      ...(coding ? { frame_size: frameSize } : {}),
+      ...(svg ? { svg_mode: svgMode } : {}),
+      regenerate,
+    });
   return list('images', conditions.length ? { ...imageItem, allOf: conditions } : imageItem);
 }
 // 结构与原工具参数一致；Schema 不要求一次写全，完整性由工具提交时按业务规则检查。配图任务 Schema 按生成方式构造。
 const TASK_FILE_SCHEMAS = {
   sections: list('sections', object({ section_id: id, instructions: text, references: text }, { regenerate })),
   renderHtml: list('images', object({ image_id: id, source_file: id, frame_size: frameSize }, { regenerate })),
-  renderMermaid: list('images', object({ image_id: id, source_file: id }, { regenerate })),
+  renderSvg: list('images', object({ image_id: id, source_file: id, frame_size: frameSize }, { regenerate })),
   applyImages: list('images', object({ image_id: id, asset_ref: id, previous_asset_ref: text })),
   repair: object({ sections: list('sections', object({ section_id: id, instructions: text })).properties.sections }, { rules: text }),
 };
@@ -64,7 +74,7 @@ function imagesValidator(kinds) {
 function taskFileEnabled(key, imageKinds) {
   if (key === 'images') return imageKinds.length > 0;
   if (key === 'renderHtml') return imageKinds.includes('html');
-  if (key === 'renderMermaid') return imageKinds.includes('mermaid');
+  if (key === 'renderSvg') return imageKinds.includes('svg');
   return true;
 }
 

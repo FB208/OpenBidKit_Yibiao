@@ -27,7 +27,7 @@ interface ConfigUsagePayload {
   outline_mode?: string;
   outline_expansion_mode?: string;
   table_requirement?: string;
-  use_mermaid_images?: boolean;
+  use_svg_images?: boolean;
   use_ai_images?: boolean;
   image_quantity?: number;
   image_layout_single?: boolean;
@@ -54,7 +54,7 @@ const configUsageFields: Array<[keyof ConfigUsagePayload, string]> = [
   ['outline_mode', 'outlineModes'],
   ['outline_expansion_mode', 'outlineExpansionModes'],
   ['table_requirement', 'tableRequirements'],
-  ['use_mermaid_images', 'useMermaidImages'],
+  ['use_svg_images', 'useSvgImages'],
   ['use_ai_images', 'useAiImages'],
   ['image_quantity', 'imageQuantities'],
   ['image_layout_single', 'imageLayoutSingle'],
@@ -196,7 +196,7 @@ function buildBaseConfigUsage(config?: ClientConfig | null): ConfigUsagePayload 
 function normalizeUsagePayload(payload: ConfigUsagePayload) {
   return {
     ...payload,
-    use_mermaid_images: booleanText(payload.use_mermaid_images),
+    use_svg_images: booleanText(payload.use_svg_images),
     use_ai_images: booleanText(payload.use_ai_images),
     image_layout_single: booleanText(payload.image_layout_single),
     image_layout_image_text: booleanText(payload.image_layout_image_text),

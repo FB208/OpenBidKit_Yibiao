@@ -107,21 +107,19 @@ function buildImageLayoutQuota(sections, options, imageLayout) {
 }
 
 // 共用配图规则说明布局分工；全局名额只供主 Agent 分配，不交给各并发小节重复承担。
-// 只描述已开启的生成方式，关闭的方式不出现；Mermaid 改由 HTML 绘制的类型补入 HTML 允许类型。
-function imageInstructions(options, remappedHtmlTypes = []) {
+// 只描述已开启的生成方式，关闭的方式已统一在对照表中降级为 SVG。
+function imageInstructions(options, { demotedFromAi = false } = {}) {
   const kinds = resolveImageKinds(options);
   if (!kinds.length) return '无图：不安排配图、不留图片占位、不调用配图工具。已有原图按提供的对应关系复用，不受无图限制。';
   const hasAi = kinds.includes('ai');
-  const htmlTypes = kinds.includes('html')
-    ? `\nHTML 图片允许的类型：${[options.htmlImageTypes, ...remappedHtmlTypes].filter(Boolean).join('、')}。` : '';
   const aiPreference = hasAi
-    ? '本轮批量生成的新增配图以 AI 生成为主，AI 图片目标占比为 60%。主 Agent 在并发写作前统筹本轮目标，不要求每个小节分别达到该比例；并发写作模型只执行本节分配，不独立承担占比目标。优先从正文中寻找适合实物、场景、效果、物理结构、工艺、操作等可视化表达的主题，再按配图类型对照表确定生成方式。需要准确表达流程、逻辑或数据时按对照表确定生成方式，不为占比要求改变对照表规定的生成方式。占比按实际新增图片张数计算：单张图片和图片表格各 1 张，三列图片 3 张，四宫格 4 张；原方案图片不计入分子或分母。60% 是整体规划目标，不是上限，不要求精确命中；保持布局名额，不额外加图凑比例。暂停重试沿用本轮安排，已完成的新图计入本轮统计；局部生成只统计本轮新增图片，单节修改不追补全文比例。'
-    : '按可使用的生成方式及配图类型对照表安排图片。';
+    ? '本轮批量生成的新增配图以 AI 生成为主，AI 图片目标占比为 60%。主 Agent 在并发写作前统筹本轮目标，不要求每个小节分别达到该比例；并发写作模型只执行本节分配，不独立承担占比目标。优先从正文中寻找适合实物、场景、效果、概念、工艺、操作、对比等可视化表达的主题，再按配图类型对照表确定生成方式。需要准确表达流程、空间、架构、逻辑或数据时按对照表确定生成方式，不为占比要求改变对照表规定的生成方式。占比按实际新增图片张数计算：单张图片和图片表格各 1 张，三列图片 3 张，四宫格 4 张；原方案图片不计入分子或分母。60% 是整体规划目标，不是上限，不要求精确命中；保持布局名额，不额外加图凑比例。暂停重试沿用本轮安排，已完成的新图计入本轮统计；局部生成只统计本轮新增图片，单节修改不追补全文比例。'
+    : `按可使用的生成方式及配图类型对照表安排图片。${demotedFromAi ? '当前未开启 AI 生图，对照表中原 AI 类型已精准降级为 SVG 子引擎（对比示意图走 svg:infographic，实物/场景/效果/概念/工艺/操作走 svg:anatomy 3D 等轴测工程图），编写配图提示词时应清晰描述主体、分层结构、关键部件或对比维度及标注说明，不要求照片级光影。' : ''}`;
   // 画面差异化只约束 AI 图片画什么、怎么画，不改变数量、占比和布局名额。
   const aiDiversity = hasAi
     ? `\nAI 图片画面差异化：每张新增 AI 图片确定画面类型（配图类型对照表中的 AI 类型）、主体、视角景别（特写、中景、全景、鸟瞰、轴测、剖切等）和画面形式。画面形式可选：${Object.values(AI_IMAGE_STYLES).map(({ label, usage }) => `${label}（${usage}）`).join('、')}。全文 AI 图片在画面类型、主体、视角景别和画面形式上分散，避免多数图片都表现人员在工位或现场作业；管理、值守、协同类内容可改为表现设备实物、系统构成、空间全貌、作业对象细节或成果状态，相邻小节不重复相同组合。图组内的 AI 图片围绕共同主题，至少在主体或视角景别上明显不同；按步骤拆分时同时变换景别和主体，例如作业全景、部件特写、终端或仪表特写、完成状态，不能同一场景同一构图只换动作。同一图组使用同一画面形式，全文按内容选用多种画面形式。AI 图片提示词按主体、可见元素、视角景别与构图、环境光线正向描述画面，写出区分本图的具体视觉元素；不虚构的范围是数值、型号、品牌、单位名称和可读文字，设备外形、材质、空间、光线等示意性细节应具体描述，不堆叠否定约束。`
     : '';
-  return `配图：按本轮布局名额安排各类图片，名额为零的布局不使用。\n可使用的生成方式：${imageKindNames(kinds)}。${htmlTypes}\nimage_needed 表示本节是否进入新增配图范围：为 false 时不新增图片；为 true 时可承接主 Agent 分配的布局。image_suitability_score 为 0～10 分的配图适配评分，用于选择更合适的布局承接小节，不用于取消本轮名额。不要求每个入选小节恰好一组，不设每节图片张数上限。\n批量生成时，主 Agent 按 image_layout_quota 完成本轮新增布局分配；并发写作模型只执行本节配图安排中的布局、组数、表达目的和生成方式，不自行改变生成方式，不自行承担或重新分配全局名额，未分配布局时不新增配图。single 为单张图片，图片本身应能表达意图；imageText 为左图右文，右侧文字解释左侧图片，仅含一张图。两者分别按分配组数执行，不互换名额。threeImages 为三列图片，fourImages 为四宫格，分别按分配组数执行，不自行拆成单张。组内图片围绕共同主题表达不同信息，避免重复。布局名额仅用于本轮批量生成，后续单节修改按用户要求执行，不重新分配全文名额。${hasAi ? 'AI 占比目标用于本轮整体配图规划，' : ''}各小节及全文均无须覆盖全部可使用的生成方式。\n${aiPreference}${aiDiversity}\n根据新增图片要表达的内容和结构查阅配图类型对照表.md，只使用对照表中列出的生成方式。未找到对应类型时，优先采用用途、结构相近类型所对应的生成方式；${hasAi ? '仍无法归类时，使用 AI 生图。' : '仍无法归类时，不新增该图。'}上述规则仅用于新增图片；已有原图按提供的对应关系复用，不受无图或新增布局名额限制。`;
+  return `配图：按本轮布局名额安排各类图片，名额为零的布局不使用。\n可使用的生成方式：${imageKindNames(kinds)}。\nimage_needed 表示本节是否进入新增配图范围：为 false 时不新增图片；为 true 时可承接主 Agent 分配的布局。image_suitability_score 为 0～10 分的配图适配评分，用于选择更合适的布局承接小节，不用于取消本轮名额。不要求每个入选小节恰好一组，不设每节图片张数上限。\n批量生成时，主 Agent 按 image_layout_quota 完成本轮新增布局分配；并发写作模型只执行本节配图安排中的布局、组数、表达目的和生成方式，不自行改变生成方式，不自行承担或重新分配全局名额，未分配布局时不新增配图。single 为单张图片，图片本身应能表达意图；imageText 为左图右文，右侧文字解释左侧图片，仅含一张图。两者分别按分配组数执行，不互换名额。threeImages 为三列图片，fourImages 为四宫格，分别按分配组数执行，不自行拆成单张。组内图片围绕共同主题表达不同信息，避免重复。布局名额仅用于本轮批量生成，后续单节修改按用户要求执行，不重新分配全文名额。${hasAi ? 'AI 占比目标用于本轮整体配图规划，' : ''}各小节及全文均无须覆盖全部可使用的生成方式。\n${aiPreference}${aiDiversity}\n根据新增图片要表达的内容和结构查阅配图类型对照表.md，只使用对照表中列出的生成方式。未找到对应类型时，优先采用用途、结构相近类型所对应的生成方式；仍无法归类时，统一使用 SVG 图片（svgImage）。上述规则仅用于新增图片；已有原图按提供的对应关系复用，不受无图或新增布局名额限制。`;
 }
 
 // 将整理扩写规则和当前字数交给模型，不增加程序缩写或内容审计流程。
@@ -191,7 +189,7 @@ async function buildContentGenerationFiles({ outline, targets, plans, sectionSta
   const files = [
     { path: INPUT_FILES.outline, content: JSON.stringify({ outline: tree }, null, 2) },
     { path: INPUT_FILES.overview, content: projectOverview || '未提供项目概述。' },
-    { path: INPUT_FILES.decisions, content: JSON.stringify({ execution_summary: executionSummary, image_layout_quota: buildImageLayoutQuota(sections, generationOptions, imageLayout), table_requirement: generationOptions.tableRequirement, word_requirements: wordInstructions(wordControl, checkTotalWords), word_control: { minimumWords: wordControl.minimumWords, maximumWords: wordControl.maximumWords, checkTotalWords }, image_requirements: imageInstructions(generationOptions, imageTypeTable.remappedHtmlTypes), ...(hasOriginalPlan ? { restoration_requirements: restorationInstructions(wordControl, existingTotalWords) } : {}), global_facts_mode: globalFactsMode, global_facts_requirements: globalFactsInstructions(globalFactsMode), has_knowledge_base: documentIds.length > 0, reference_files: referenceFiles, completed_sections: completedSections, targets: sections }, null, 2) },
+    { path: INPUT_FILES.decisions, content: JSON.stringify({ execution_summary: executionSummary, image_layout_quota: buildImageLayoutQuota(sections, generationOptions, imageLayout), table_requirement: generationOptions.tableRequirement, word_requirements: wordInstructions(wordControl, checkTotalWords), word_control: { minimumWords: wordControl.minimumWords, maximumWords: wordControl.maximumWords, checkTotalWords }, image_requirements: imageInstructions(generationOptions, imageTypeTable), ...(hasOriginalPlan ? { restoration_requirements: restorationInstructions(wordControl, existingTotalWords) } : {}), global_facts_mode: globalFactsMode, global_facts_requirements: globalFactsInstructions(globalFactsMode), has_knowledge_base: documentIds.length > 0, reference_files: referenceFiles, completed_sections: completedSections, targets: sections }, null, 2) },
     { path: INPUT_FILES.rules, content: renderImageKindText(fs.readFileSync(path.join(RESOURCE_DIR, INPUT_FILES.rules), 'utf8'), imageKinds) },
     { path: INPUT_FILES.imageTypes, content: imageTypeTable.content },
     // 与模板预览共用样张，只移除示例图片引用，保留图组结构和配图提示词。
@@ -490,7 +488,7 @@ ${job.references || '未提供'}`),
   ...createContentGenerationTableTools({ aiService, signal, onActivity, tableCleanup, failTask }, { Type, workspaceDir }),
   ...createContentGenerationWordTools({ aiService, signal, activity, onActivity, imageProtection, inspectSection, wordAdjust, failTask,
     validateHtml: html => assertHtmlStructure(checkSectionHtml(html)) }, { Type, workspaceDir, setActiveTools }),
-  ...createContentGenerationImageTools({ aiService, signal, onActivity, failTask, imageKinds, getSections: () => JSON.parse(read(INPUT_FILES.decisions)).targets, htmlImageOptimization: generationOptions.htmlImageOptimization === true,
+  ...createContentGenerationImageTools({ aiService, signal, onActivity, failTask, imageKinds, getSections: () => JSON.parse(read(INPUT_FILES.decisions)).targets, codingImageOptimization: generationOptions.codingImageOptimization === true,
     beforeApply: () => imageProtection?.beforeToolCall({ toolCall: { name: 'apply-section-images' } }),
   }, { Type, workspaceDir }),
   // 进入去表格后，提交修复子任务也按当前阶段转换数据表格。
@@ -509,20 +507,19 @@ ${job.references || '未提供'}`),
 function mainImageToolSteps(kinds) {
   if (!kinds.length) return '';
   const html = kinds.includes('html');
-  const mermaid = kinds.includes('mermaid');
-  const source = html || mermaid;
-  const sourceLabel = [html && 'HTML', mermaid && 'Mermaid'].filter(Boolean).join('/');
-  const renderFiles = [html && taskFilePath('renderHtml'), mermaid && taskFilePath('renderMermaid')].filter(Boolean).join(' 或 ');
-  const renderTools = [html && 'render-html-image', mermaid && 'render-mermaid-image'].filter(Boolean).join(' 或 ');
+  const svg = kinds.includes('svg');
+  const source = html || svg;
+  const sourceLabel = [html && 'HTML', svg && 'SVG'].filter(Boolean).join('/');
+  const renderFiles = [html && taskFilePath('renderHtml'), svg && taskFilePath('renderSvg')].filter(Boolean).join(' 或 ');
+  const renderTools = [html && 'render-html-image', svg && 'render-svg-image'].filter(Boolean).join(' 或 ');
   return [
     `在当前会话中完成所需图片：将本轮待生成的新增图片写入 ${taskFilePath('images')}，格式为 {"images":[{"image_id":"清单标识","kind":"${imageKindList(kinds)}","prompt":"…"}]}，写完后调用 generate-section-images 提交；每项提供清单 image_id、kind、prompt。`,
     kinds.includes('ai') ? 'AI 项 size 必填，逐图读取对应 figure 的 data-yb-size，按 square=1:1、wide=3:2、tall=3:4、panorama=16:9 选择匹配的具体生图尺寸；当前金龙 gpt-image-2-1k 的 tall 使用已验证的 768x1024。不能把画框名称作为尺寸，不得省略 size 或统一使用默认方图；prompt 中保留相同的宽高比例和横向/竖向构图方向。AI 项 style 必填，按 template 注明的画面形式选择对应值；prompt 正向描述画面，不写与 style 冲突的风格，也不重复罗列品牌、水印、无关文字等由程序统一追加的限制。' : '',
-    html ? 'HTML 项必填 frame_size，与正文画框一致。' : '',
-    source ? `${sourceLabel} 的 prompt 写明图片类型、表达目的、准确内容和数据，不只给文件路径或要求并发模型自行检索。` : '',
-    `程序读取全部条目，向对应生成队列提交任务，超限自动排队${source ? '；每张源码生成完成立即本地转图，不等其他图片完成' : ''}。已有有效图片的项自动跳过，需要替换已有图片时该项加 "regenerate": true，原方案图片不重新生成。每张成功图片由程序立即回填正文；提交结束后按返回的 unresolved 逐项检查 status、stage 和 error，按工具说明处理未成功项。`,
-    source ? `有 source_file 的失败或未完成项直接读取、必要时修改源码后，${html && mermaid ? '按类型' : ''}写入 ${renderFiles}（每项 image_id、source_file${html ? '，HTML 另填 frame_size' : ''}），再调用 ${renderTools}，不重复生成成功源码；无源码的失败项才重新提交生成工具。` : '',
+    source ? `${sourceLabel} 项必填 frame_size（与正文画框一致）${svg ? '；SVG 项另必填 svg_mode（按配图类型对照表.md 中 svg: 后的子模式填写 infographic、diagram 或 anatomy）' : ''}，prompt 写明图片类型、表达目的、主要对象/分区/节点及其空间或逻辑关系、准确内容和数据，不只给文件路径或要求并发模型自行检索。` : '',
+    `程序读取全部条目，向对应生成队列提交任务，超限自动排队${source ? '；每张源码生成完成立即进入本地 Coding 转图队列，不等其他图片完成' : ''}。已有有效图片的项自动跳过，需要替换已有图片时该项加 "regenerate": true，原方案图片不重新生成。每张成功图片由程序立即回填正文；提交结束后按返回的 unresolved 逐项检查 status、stage、layout_issues 和 error，按工具说明处理未成功项。`,
+    source ? `有 source_file 的失败或 needs_repair 项直接读取、修改源码后，${html && svg ? '按类型' : ''}写入 ${renderFiles}（每项 image_id、source_file、frame_size），再调用 ${renderTools}，不重复生成成功源码；无源码的失败项才重新提交生成工具。` : '',
     html ? 'HTML 设计宽度1240px，square/wide/tall/panorama对应高度1240/827/1653/698px，尺寸包含程序统一设置的四周40px内边距；以 body 为画布，用 Flex/Grid 合理铺满内部区域，不额外包一层画布或重复添加外层边距。采用正式简洁的配色和清晰层次，不在底部留下大块空白，不靠无意义文字或空卡片填满；配图 HTML 可使用 CSS，不受正文受限 HTML 标签限制。' : '',
-    mermaid ? 'Mermaid 图的语法问题通过修改已保存的 .mmd 源文件并提交 render-mermaid-image 修复。' : '',
+    svg ? 'SVG 支持三套子引擎（square=1240×1240、wide=1240×827、tall=1240×1653、panorama=1240×698）：infographic 保存 .infographic（AntV 信息图 DSL）、diagram 保存 .svg（出版级四层纯 SVG，文字不小于22px且不穿框压线）、anatomy 保存 .iso.js（内置 iso-kit 3D 等轴测脚本）；修复后统一交由 render-svg-image 按扩展名自动路由渲染。' : '',
     source ? '源码保存在图片/目录。' : '',
     `图片工具成功后由程序直接更新对应 img 的引用，无须再调用 apply-section-images，也不必手工编辑正文。仅对返回 applied=false 的项，按 apply_error 刷新清单后写入 ${taskFilePath('applyImages')}（每项 image_id、图片工具返回的 asset_ref 和 previous_asset_ref），再调用 apply-section-images 重试。不要回填状态非 success 的项，不填写 src，不虚构路径，不把源码嵌入正文。图组中每张图片均须生成。暂停恢复时先核对最新图片清单（成功图片已回填）与会话中工具返回的未完成项${source ? '，复用已保存源码' : ''}；已完成的图片再次提交时自动跳过，${source ? '无源码的剩余项提交生成工具，已有源码的剩余项使用对应 render 工具' : '剩余项再次提交生成工具'}。执行错误按工具反馈修复，失败不得默认为成功或改换生成方式。`,
   ].join('');

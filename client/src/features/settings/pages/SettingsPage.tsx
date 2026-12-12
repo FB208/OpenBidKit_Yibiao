@@ -501,8 +501,7 @@ function normalizeComponentsState(components?: Partial<ComponentsConfig>): Setti
       provider: components?.file_parser?.provider || 'local',
       mineru_token: components?.file_parser?.mineru_token || '',
     },
-    mermaid_concurrency_limit: normalizeComponentConcurrencyLimit(components?.mermaid_concurrency_limit),
-    html_concurrency_limit: normalizeComponentConcurrencyLimit(components?.html_concurrency_limit),
+    coding_image_concurrency_limit: normalizeComponentConcurrencyLimit(components?.coding_image_concurrency_limit),
     jev_base_url: components?.jev_base_url ?? '',
     jev_model_name: components?.jev_model_name ?? jevDefaults.modelName,
     jev_api_key: components?.jev_api_key ?? '',
@@ -516,8 +515,7 @@ function componentsFromState(components: SettingsPageState['components']): Compo
       provider: components.file_parser.provider,
       mineru_token: components.file_parser.mineru_token || '',
     },
-    mermaid_concurrency_limit: normalizeComponentConcurrencyLimit(components.mermaid_concurrency_limit),
-    html_concurrency_limit: normalizeComponentConcurrencyLimit(components.html_concurrency_limit),
+    coding_image_concurrency_limit: normalizeComponentConcurrencyLimit(components.coding_image_concurrency_limit),
     jev_base_url: components.jev_base_url.trim(),
     jev_model_name: components.jev_model_name.trim(),
     jev_api_key: components.jev_api_key.trim(),
@@ -2476,42 +2474,23 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
             )}
           </div>
 
-          <div className="settings-group-title">本地转图组件</div>
+          <div className="settings-group-title">Coding 转图</div>
           <div className="settings-list">
             <label className="settings-row">
               <div className="settings-row-copy">
-                <strong>Mermaid 转换并发量</strong>
-                <span>同时本地渲染 Mermaid 图的最大任务数，默认 5</span>
+                <strong>Coding 转图并发量</strong>
+                <span>同时本地渲染 HTML 与 SVG 图片的最大任务数，默认 5</span>
               </div>
               <input
                 type="number"
                 min={MIN_COMPONENT_CONCURRENCY_LIMIT}
                 max={MAX_COMPONENT_CONCURRENCY_LIMIT}
-                value={state.components.mermaid_concurrency_limit}
+                value={state.components.coding_image_concurrency_limit}
                 onChange={(event) => setState((prev) => ({
                   ...prev,
                   components: {
                     ...prev.components,
-                    mermaid_concurrency_limit: parseComponentConcurrencyLimitInput(event.target.value),
-                  },
-                }))}
-              />
-            </label>
-            <label className="settings-row">
-              <div className="settings-row-copy">
-                <strong>HTML 转换并发量</strong>
-                <span>同时本地截取 HTML 配图的最大任务数，默认 5</span>
-              </div>
-              <input
-                type="number"
-                min={MIN_COMPONENT_CONCURRENCY_LIMIT}
-                max={MAX_COMPONENT_CONCURRENCY_LIMIT}
-                value={state.components.html_concurrency_limit}
-                onChange={(event) => setState((prev) => ({
-                  ...prev,
-                  components: {
-                    ...prev.components,
-                    html_concurrency_limit: parseComponentConcurrencyLimitInput(event.target.value),
+                    coding_image_concurrency_limit: parseComponentConcurrencyLimitInput(event.target.value),
                   },
                 }))}
               />

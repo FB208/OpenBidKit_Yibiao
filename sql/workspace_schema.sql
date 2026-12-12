@@ -93,12 +93,11 @@ CREATE TABLE IF NOT EXISTS technical_plan_generation_config (
   -- v32 模板样式范围：ai-only 仅 AI 生成目录，document 整个文件；页面基础布局始终全文件。
   export_template_scope TEXT NOT NULL DEFAULT 'ai-only',
   use_ai_images INTEGER NOT NULL DEFAULT 1,
-  use_mermaid_images INTEGER NOT NULL DEFAULT 1,
   use_html_images INTEGER NOT NULL DEFAULT 1,
-  html_image_types TEXT NOT NULL DEFAULT '',
   table_requirement TEXT NOT NULL DEFAULT 'heavy',
   image_quantity INTEGER NOT NULL DEFAULT 30,
-  html_image_optimization INTEGER NOT NULL DEFAULT 0,
+  -- v47 HTML 与 SVG 统一使用 Coding 绘图优化开关，并移除 Mermaid 与 HTML 允许类型列。
+  coding_image_optimization INTEGER NOT NULL DEFAULT 0,
   word_count_repair INTEGER NOT NULL DEFAULT 0,
   layout_check INTEGER NOT NULL DEFAULT 0,
   -- v37 配图布局开关：1 表示用户未手动关闭；实际是否生效还取决于配图比例档位默认份额。

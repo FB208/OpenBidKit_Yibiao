@@ -218,8 +218,7 @@ const defaultConfig = {
       provider: 'local',
       mineru_token: '',
     },
-    mermaid_concurrency_limit: DEFAULT_COMPONENT_CONCURRENCY_LIMIT,
-    html_concurrency_limit: DEFAULT_COMPONENT_CONCURRENCY_LIMIT,
+    coding_image_concurrency_limit: DEFAULT_COMPONENT_CONCURRENCY_LIMIT,
     jev_base_url: jevDefaults.baseUrl,
     jev_model_name: jevDefaults.modelName,
     jev_api_key: '',
@@ -315,7 +314,7 @@ function normalizeComponentConcurrencyLimit(value, fallback = DEFAULT_COMPONENT_
   return Math.min(MAX_COMPONENT_CONCURRENCY_LIMIT, Math.max(MIN_COMPONENT_CONCURRENCY_LIMIT, Math.round(number)));
 }
 
-// 归一化文件解析、转图并发和 Jev 连接设置。
+// 归一化文件解析、Coding 转图并发和 Jev 连接设置；升级时迁移旧 HTML 并发并清除废弃键。
 function normalizeComponentsConfig(source) {
   const components = source && typeof source === 'object' ? source : {};
   const fileParser = components.file_parser && typeof components.file_parser === 'object'
@@ -326,13 +325,9 @@ function normalizeComponentsConfig(source) {
       provider: fileParser.provider || defaultConfig.components.file_parser.provider,
       mineru_token: fileParser.mineru_token || defaultConfig.components.file_parser.mineru_token,
     },
-    mermaid_concurrency_limit: normalizeComponentConcurrencyLimit(
-      components.mermaid_concurrency_limit,
-      defaultConfig.components.mermaid_concurrency_limit,
-    ),
-    html_concurrency_limit: normalizeComponentConcurrencyLimit(
-      components.html_concurrency_limit,
-      defaultConfig.components.html_concurrency_limit,
+    coding_image_concurrency_limit: normalizeComponentConcurrencyLimit(
+      components.coding_image_concurrency_limit ?? components.html_concurrency_limit,
+      defaultConfig.components.coding_image_concurrency_limit,
     ),
     jev_base_url: (components.jev_base_url ?? defaultConfig.components.jev_base_url).trim(),
     jev_model_name: (components.jev_model_name ?? defaultConfig.components.jev_model_name).trim(),

@@ -76,16 +76,14 @@ export type ContentImageQuantity = 0 | 10 | 20 | 30 | 40 | 50 | 60 | 70 | 80 | 9
 export interface ContentGenerationOptions {
   imageQuantity: ContentImageQuantity;
   useAiImages: boolean;
-  useMermaidImages: boolean;
   useHtmlImages: boolean;
-  htmlImageOptimization: boolean;
+  codingImageOptimization: boolean;
   wordCountRepair: boolean;
   layoutCheck: boolean;
   useSingleImageLayout: boolean;
   useImageTextLayout: boolean;
   useThreeImagesLayout: boolean;
   useFourImagesLayout: boolean;
-  htmlImageTypes: string;
   tableRequirement: ContentTableRequirement;
 }
 
@@ -106,7 +104,7 @@ export interface TechnicalPlanGenerationConfig {
 
 export interface ContentGenerationProgressItem {
   status: 'pending' | 'running' | 'generating' | 'rendering' | 'success' | 'error' | 'needs_repair' | 'cancelled';
-  kind?: 'ai' | 'html' | 'mermaid';
+  kind?: 'ai' | 'html' | 'svg';
   source_ready?: boolean;
   source_file?: string;
   asset_ref?: string;
@@ -282,7 +280,7 @@ export interface ContentGenerationSectionState {
 
 export type ContentGenerationSections = Record<string, ContentGenerationSectionState>;
 
-export type ContentIllustrationKind = 'ai' | 'mermaid' | 'html';
+export type ContentIllustrationKind = 'ai' | 'html' | 'svg';
 
 export interface ContentGenerationPlanData {
   writing_focus?: string;

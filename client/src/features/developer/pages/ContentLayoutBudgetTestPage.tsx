@@ -458,7 +458,7 @@ function ContentLayoutBudgetTestPage() {
             超预算的画框会被降级到最接近的可用画框。
           </p>
           <p className="developer-layout-budget-note">
-            图块版式按 {FIGURE_LAYOUTS.join(' → ')} 轮转，生成方式按 mermaid → htmlImage → aiImage 轮转，
+            图块版式按 {FIGURE_LAYOUTS.join(' → ')} 轮转，生成方式按 svgImage → htmlImage → aiImage 轮转，
             保证一节里独立图、图文混排、并列图组和三种生成方式都能露面。
           </p>
           <div className="developer-layout-budget-checks">
@@ -613,8 +613,8 @@ function ContentLayoutBudgetTestPage() {
                 const spec = assembleInfo?.figures.find((figure) => figure.id === item.id);
                 const wanted = spec ? spec.aspectWidth / spec.aspectHeight : 0;
                 const actual = item.height > 0 ? item.width / item.height : 0;
-                // html 图应当严丝合缝，mermaid 和 AI 图靠裁切适配，比例对不上属正常。
-                const exact = spec?.generation === 'htmlImage' && actual > 0
+                // html 和 svg 图应当严丝合缝，AI 图靠裁切适配，比例对不上属正常。
+                const exact = (spec?.generation === 'htmlImage' || spec?.generation === 'svgImage') && actual > 0
                   && Math.abs(actual - wanted) / wanted < 0.02;
                 return (
                   <tr key={item.id}>

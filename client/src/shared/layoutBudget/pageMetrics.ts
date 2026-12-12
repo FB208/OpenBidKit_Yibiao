@@ -34,7 +34,7 @@ export const FIGURE_GEOMETRY = {
 } as const;
 
 export type FigureSize = keyof typeof FIGURE_GEOMETRY;
-export type FigureGeneration = 'aiImage' | 'mermaid' | 'htmlImage';
+export type FigureGeneration = 'aiImage' | 'svgImage' | 'htmlImage';
 
 /**
  * 画框适配方式，对应 C# 侧的 data-yb-fit。
@@ -45,7 +45,7 @@ export type FigureFit = 'contain' | 'cover';
 
 /** 每种生成方式默认的适配方式：只有实景照片经得起裁。 */
 export const DEFAULT_FIGURE_FIT: Record<FigureGeneration, FigureFit> = {
-  mermaid: 'contain',
+  svgImage: 'contain',
   htmlImage: 'contain',
   aiImage: 'cover',
 };

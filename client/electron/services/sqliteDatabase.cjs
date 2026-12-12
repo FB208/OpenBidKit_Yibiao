@@ -3,7 +3,7 @@ const path = require('node:path');
 const Database = require('better-sqlite3');
 const { getWorkspaceDatabasePath } = require('../utils/paths.cjs');
 
-const schemaVersion = 46;
+const schemaVersion = 47;
 
 // 保存当前工作区的一份开票信息。
 function createOfficialInvoiceSchema(db) {
@@ -1200,6 +1200,27 @@ function addTechnicalPlanImageLayoutOptions(db) {
   addColumnIfMissing(db, 'technical_plan_generation_config', 'use_four_images_layout', 'INTEGER NOT NULL DEFAULT 1');
 }
 
+/** 移除已废弃的 Mermaid 和 HTML 类型配置列，统一由 SVG 兜底与对照表控制。 */
+function dropLegacyTechnicalPlanImageColumns(db) {
+  const columns = getExistingColumns(db, 'technical_plan_generation_config');
+  for (const column of ['use_mermaid_images', 'html_image_types', 'html_image_optimization']) {
+    if (columns.has(column)) {
+      db.exec(`ALTER TABLE technical_plan_generation_config DROP COLUMN ${column}`);
+    }
+  }
+}
+
+/** 升级配图配置：将 HTML 布局优化开关迁移为 Coding 绘图优化，并删除 Mermaid 与 HTML 类型列。 */
+function migrateTechnicalPlanCodingImageConfig(db) {
+  const columns = getExistingColumns(db, 'technical_plan_generation_config');
+  if (columns.has('html_image_optimization') && !columns.has('coding_image_optimization')) {
+    db.exec('ALTER TABLE technical_plan_generation_config RENAME COLUMN html_image_optimization TO coding_image_optimization');
+  } else {
+    addColumnIfMissing(db, 'technical_plan_generation_config', 'coding_image_optimization', 'INTEGER NOT NULL DEFAULT 0');
+  }
+  dropLegacyTechnicalPlanImageColumns(db);
+}
+
 function createExportTemplatesSchema(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS export_templates (
@@ -1542,6 +1563,7 @@ function removeKnowledgeMigrationMeta(db) {
 }
 
 const schemaHealthColumnGroups = [
+  { version: 47, table: 'technical_plan_generation_config', columns: { coding_image_optimization: 'INTEGER NOT NULL DEFAULT 0' } },
   { version: 46, table: 'technical_plan_meta', columns: { bid_section_auto_result_json: 'TEXT' } },
   { version: 46, table: 'technical_plan_generation_config', columns: { bid_section_auto_enabled: 'INTEGER NOT NULL DEFAULT 0' } },
   {
@@ -1685,9 +1707,7 @@ const schemaHealthColumnGroups = [
       section_words: 'INTEGER NOT NULL DEFAULT 0',
       global_facts_mode: "TEXT NOT NULL DEFAULT 'fabricate'",
       use_ai_images: 'INTEGER NOT NULL DEFAULT 1',
-      use_mermaid_images: 'INTEGER NOT NULL DEFAULT 1',
       use_html_images: 'INTEGER NOT NULL DEFAULT 1',
-      html_image_types: "TEXT NOT NULL DEFAULT ''",
       table_requirement: "TEXT NOT NULL DEFAULT 'heavy'",
       created_at: 'TEXT',
       updated_at: 'TEXT',
@@ -1732,7 +1752,6 @@ const schemaHealthColumnGroups = [
     version: 34,
     table: 'technical_plan_generation_config',
     columns: {
-      html_image_optimization: 'INTEGER NOT NULL DEFAULT 0',
       word_count_repair: 'INTEGER NOT NULL DEFAULT 0',
     },
   },
@@ -1878,6 +1897,9 @@ function ensureWorkspaceSchemaHealth(db, targetVersion = schemaVersion, onStatus
   }
   if (targetVersion >= 17 && existingTables.has('technical_plan_content_plans')) {
     removeLegacyTechnicalPlanIllustrationType(db);
+  }
+  if (targetVersion >= 47 && existingTables.has('technical_plan_generation_config')) {
+    dropLegacyTechnicalPlanImageColumns(db);
   }
 }
 
@@ -2111,6 +2133,11 @@ const migrations = [
       addColumnIfMissing(db, 'technical_plan_meta', 'bid_section_auto_result_json', 'TEXT');
       addColumnIfMissing(db, 'technical_plan_generation_config', 'bid_section_auto_enabled', 'INTEGER NOT NULL DEFAULT 0');
     },
+  },
+  {
+    version: 47,
+    description: '技术方案移除 Mermaid 与 HTML 允许类型配置，合并 Coding 绘图优化开关',
+    up: migrateTechnicalPlanCodingImageConfig,
   },
 ];
 

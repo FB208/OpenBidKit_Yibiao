@@ -74,7 +74,7 @@ async function runBidDocumentAdjustmentTask({ app, agentService, aiService, work
         ...(context.bodyDir ? imageToolNames(imageKinds) : [])],
       create_tools: toolContext => context.bodyDir ? createContentGenerationImageTools({
         aiService, signal, imageKinds, onActivity: activity, resourceWorkspaceDir: context.bodyDir,
-        htmlImageOptimization: context.plan.contentGenerationOptions?.htmlImageOptimization === true,
+        codingImageOptimization: context.plan.contentGenerationOptions?.codingImageOptimization === true,
         getSections: () => adjustmentSections(workspaceStore.loadTechnicalPlan().outlineData?.outline).filter(item => item.content_mode === 'ai-generate'),
       }, toolContext) : [],
       onSessionStarted() { markPending(); },

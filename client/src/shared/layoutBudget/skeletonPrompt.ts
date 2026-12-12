@@ -106,8 +106,8 @@ export function buildSkeletonSystemPrompt() {
 </figure>
 
 data-yb-generation 三选一，按这张图真正该画什么来选，不要固定用同一种：
-- mermaid：有明确先后或从属关系的流程图、层级图、职责关系图；
-- htmlImage：组织架构、矩阵、看板、指标卡、架构拓扑这类需要排版的信息图；
+- svgImage：流程图、拓扑图、平面布置图、架构图、结构原理图等矢量示意图；
+- htmlImage：甘特图、矩阵、时间轴、泳道、统计图表这类需要排版的信息图；
 - aiImage：施工现场、设备、环境、实施场景这类需要写实画面的效果图。
 一节里有多张图时，尽量让它们用不同的生成方式，不要全用同一种。
 
@@ -202,7 +202,7 @@ export interface AssembleResult {
 /** 模型写的生成方式；没写或写歪了返回 undefined，交给骨架的建议值兜底。 */
 function normalizeGeneration(value: string | null): FigureGeneration | undefined {
   const text = String(value || '').trim();
-  return text === 'aiImage' || text === 'htmlImage' || text === 'mermaid' ? text : undefined;
+  return text === 'aiImage' || text === 'htmlImage' || text === 'svgImage' ? text : undefined;
 }
 
 /** 模型写的画框；写歪了返回 undefined，交给版面挑默认值。 */

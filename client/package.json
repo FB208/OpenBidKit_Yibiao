@@ -167,6 +167,7 @@
     "artifactName": "Yibiao-${version}-${os}-${arch}.${ext}"
   },
   "dependencies": {
+    "@antv/infographic": "^0.2.20",
     "@docx-editor.dev/core": "2.15.0",
     "@docx-editor.dev/react": "2.15.0",
     "@earendil-works/pi-ai": "0.80.10",
@@ -193,7 +194,6 @@
     "markdown-it": "^14.2.0",
     "markdown-it-cjk-friendly": "^2.0.2",
     "markdown-it-task-lists": "^2.1.1",
-    "mermaid": "^11.14.0",
     "mime-types": "^3.0.2",
     "pdf-parse": "^2.4.5",
     "pdfjs-dist": "^5.7.284",

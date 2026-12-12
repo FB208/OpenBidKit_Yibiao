@@ -11,7 +11,7 @@ const { TASK_DIR, LIST_DIR, SECTION_MODIFICATION_SUBDIR, TASK_FILE_WRITING, task
 
 // 单节修改与正文主任务共用工作区，图片任务文件和清单放在独立子目录，不影响主任务未完成的任务文件。
 const TASK_SUBDIR = `${TASK_DIR}/${SECTION_MODIFICATION_SUBDIR}`;
-const IMAGE_TASK_KEYS = ['images', 'renderHtml', 'renderMermaid', 'applyImages'];
+const IMAGE_TASK_KEYS = ['images', 'renderHtml', 'renderSvg', 'applyImages'];
 
 // 从当前目录按稳定 ID 定位小节；显示编号由当前树顺序计算。
 function findSection(items, id, prefix = '') {
@@ -27,15 +27,16 @@ function findSection(items, id, prefix = '') {
 function modificationImageSteps(kinds) {
   if (!kinds.length) return '本次不新增图片，原方案图片和已有图片保持不变。';
   const hasHtml = kinds.includes('html');
-  const hasMermaid = kinds.includes('mermaid');
-  const source = hasHtml || hasMermaid;
-  const renderFiles = [hasHtml && taskFilePath('renderHtml', TASK_SUBDIR), hasMermaid && taskFilePath('renderMermaid', TASK_SUBDIR)].filter(Boolean).join(' 或 ');
+  const hasSvg = kinds.includes('svg');
+  const source = hasHtml || hasSvg;
+  const sourceLabel = [hasHtml && 'HTML', hasSvg && 'SVG'].filter(Boolean).join('/');
+  const renderFiles = [hasHtml && taskFilePath('renderHtml', TASK_SUBDIR), hasSvg && taskFilePath('renderSvg', TASK_SUBDIR)].filter(Boolean).join(' 或 ');
   return [
     `需要配图时先保存 figure 布局，再调用 list-section-images 读取本小节最新图片清单，可传本节 section_ids 直接取得明细；image_id 沿用清单标识，不自行重编，原图和未要求调整的有效图片直接复用。需要修正结构或提示词时可 read/edit 后重新提取。完成本次要求的配图生成、失败项修复和正文图片引用更新，保留有效的已有成果。清单${source ? '和源码' : ''}的读取、任务整理及处理批次由你自主决定，可分批读取、分批保存和提交，无需一次掌握全部图片明细。将本次待生成的新增图片写入 ${taskFilePath('images', TASK_SUBDIR)}，格式为 {"images":[{"image_id":"清单标识","kind":"${imageKindList(kinds)}","prompt":"…"}]}，再调用 generate-section-images 提交。每项提供清单 image_id、kind 和准确的内容与数据 prompt`,
     kinds.includes('ai') ? '；AI 另填与画框比例一致的具体 size 及与 template 画面形式一致的 style，prompt 正向描述画面且与已有图片在主体或视角景别上区分' : '',
-    hasHtml ? '；HTML 另填与正文画框一致的 frame_size' : '',
-    `。已有有效图片的项自动跳过；用户要求替换已有图片时，对应项加 "regenerate": true，原方案图片不重新生成。${TASK_FILE_WRITING}程序向对应生成队列提交${source ? '，源码逐张完成后立即本地转图' : ''}，超限自动排队。每张成功图片由程序立即回填正文；按返回的 unresolved 逐项检查 status、stage 和 error，按工具说明处理未成功项。`,
-    source ? `有 source_file 的失败或未完成项直接读取、必要时修改源码后写入 ${renderFiles}（每项 image_id、source_file${hasHtml ? '，HTML 另填 frame_size' : ''}），再调用对应 render 工具。无源码的失败项才重试生成。render 工具成功后同样自动回填，无须再调用 apply-section-images。` : '',
+    source ? `；${sourceLabel} 另填与正文画框一致的 frame_size${hasSvg ? '（SVG 项还须按配图类型对照表.md 填写 svg_mode：infographic、diagram 或 anatomy）' : ''}` : '',
+    `。已有有效图片的项自动跳过；用户要求替换已有图片时，对应项加 "regenerate": true，原方案图片不重新生成。${TASK_FILE_WRITING}程序向对应生成队列提交${source ? '，源码逐张完成后立即进入本地 Coding 转图队列' : ''}，超限自动排队。每张成功图片由程序立即回填正文；按返回的 unresolved 逐项检查 status、stage、layout_issues 和 error，按工具说明处理未成功项。`,
+    source ? `有 source_file 的失败或 needs_repair 项直接读取、修改源码后写入 ${renderFiles}（每项 image_id、source_file、frame_size），再调用对应 render 工具。无源码的失败项才重试生成。render 工具成功后同样自动回填，无须再调用 apply-section-images。` : '',
     `仅对返回 applied=false 的项，按 apply_error 刷新清单后写入 ${taskFilePath('applyImages', TASK_SUBDIR)}（每项 image_id、图片工具返回的 asset_ref 和 previous_asset_ref），再调用 apply-section-images 重试；程序只更新对应 img 的引用。状态非 success 的项不回填。仅重试失败或需要修正的项，不覆盖已有图片文件。暂停恢复时核对最新清单（成功图片已回填）与会话中的未完成项${source ? '，复用已保存源码' : ''}；已完成的图片再次提交时自动跳过，${source ? '无源码的剩余项提交生成工具，已有源码的剩余项使用对应 render 工具' : '剩余项再次提交生成工具'}。`,
   ].join('');
 }
@@ -59,7 +60,7 @@ async function runContentSectionRegenerationTask({ agentService, aiService, work
   if (!section || section.children?.length || section.content_mode !== 'ai-generate') throw new Error('未找到要修改的 AI 正文小节');
   if (!agentService.hasPersistentTaskSession(CONTENT_GENERATION_AGENT_TASK_KEY)) throw new Error('原正文 Agent 会话不存在，无法修改小节');
   const { paths: { workspaceDir } } = agentService.loadPersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY);
-  const htmlImageOptimization = stored.contentGenerationOptions?.htmlImageOptimization === true;
+  const codingImageOptimization = stored.contentGenerationOptions?.codingImageOptimization === true;
   // 单节修改同样只提供已开启的配图生成方式。
   const imageKinds = resolveImageKinds(stored.contentGenerationOptions);
   const file = `正文/${encodeURIComponent(id)}.html`;
@@ -180,7 +181,7 @@ async function runContentSectionRegenerationTask({ agentService, aiService, work
           // 新一次修改登记本节以外的全部小节，被改动的在提交时还原；继续修改沿用已保存的登记。
           if (!continuing) context.baseline?.setGroup(BASELINE_GROUPS.sections, listSectionFiles(workspaceDir).filter(item => item !== file));
           // 配图遇服务端连续失败时直接结束本次修改，不交回 Agent 反复重试。
-          return createContentGenerationImageTools({ aiService, signal, htmlImageOptimization, imageKinds, sections: [{ ...section, file }],
+          return createContentGenerationImageTools({ aiService, signal, codingImageOptimization, imageKinds, sections: [{ ...section, file }],
             failTask: error => { if (!controller.signal.aborted) controller.abort(error); },
             taskDir: TASK_SUBDIR, listDir: `${LIST_DIR}/${SECTION_MODIFICATION_SUBDIR}` }, context);
         },

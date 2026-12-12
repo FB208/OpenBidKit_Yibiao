@@ -62,6 +62,7 @@ export const CONFIG_USAGE_FIELDS = [
   { key: 'enableConsistencyAudit' },
   { key: 'consistencyRepairModes' },
   { key: 'enableOriginalPlanCoverageAudit' },
+  { key: 'useSvgImages' },
   { key: 'useMermaidImages' },
   { key: 'useAiImages' },
   { key: 'imageQuantities' },

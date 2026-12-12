@@ -2161,19 +2161,6 @@
   box-shadow: var(--yb-shadow-modal);
 }
 
-.html-image-types-modal {
-  z-index: 120;
-}
-
-.html-image-types-card {
-  z-index: 121;
-  width: min(640px, calc(100vw - 40px));
-}
-
-.html-image-types-card textarea {
-  min-height: 260px;
-}
-
 .export-progress-card {
   position: fixed;
   top: 50%;

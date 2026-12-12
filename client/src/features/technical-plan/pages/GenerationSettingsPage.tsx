@@ -5,12 +5,12 @@ import type { ImageModelStatus, OutlineExpansionMode, OutlineMode, OutlineWordCo
 import type { ExportTemplateRecord, ExportTemplateScope } from '../../../shared/types/exportFormat';
 import type { KnowledgeBaseIndex, KnowledgeDocument } from '../../knowledge-base/types';
 import type { ContentGenerationOptions, ContentImageQuantity, ContentIllustrationKind, ContentTableRequirement, GlobalFactsMode, TechnicalPlanOriginalPlanFile, TechnicalPlanState } from '../types';
-import { DEFAULT_HTML_IMAGE_TYPES, normalizeContentGenerationOptions } from '../contentGenerationOptions';
+import { normalizeContentGenerationOptions } from '../contentGenerationOptions';
 import { generationSettingsTabs as tabs, type GenerationSettingsTab } from '../generationSettingsTabs';
 import { IMAGE_LAYOUTS, getDefaultImageLayoutShares, resolveImageLayoutShares, type ImageLayoutKey } from '../../../../electron/shared/imageLayout/index.mjs';
 import aiImageExampleUrl from '../../../../assets/generate_img_example/ai.png';
-import mermaidImageExampleUrl from '../../../../assets/generate_img_example/mermaid.png';
 import htmlImageExampleUrl from '../../../../assets/generate_img_example/html.png';
+import svgImageExampleUrl from '../../../../assets/generate_img_example/svg.png';
 import singleLayoutExampleUrl from '../../../../assets/generate_img_example/layout-single.webp';
 import imageTextLayoutExampleUrl from '../../../../assets/generate_img_example/layout-image-text.webp';
 import threeImagesLayoutExampleUrl from '../../../../assets/generate_img_example/layout-three-images.webp';
@@ -137,8 +137,8 @@ const imageLayoutExamples: Record<ImageLayoutKey, { label: string; src: string }
 };
 const imageGenerationExamples: Record<ContentIllustrationKind, { src: string; alt: string }> = {
   ai: { src: aiImageExampleUrl, alt: 'AI 生图示例' },
-  mermaid: { src: mermaidImageExampleUrl, alt: 'Mermaid 生图示例' },
   html: { src: htmlImageExampleUrl, alt: 'HTML 生图示例' },
+  svg: { src: svgImageExampleUrl, alt: 'SVG 生图示例' },
 };
 const WORD_COUNT_INPUT_UNIT = 10000;
 // 渲染生图示例入口使用的帮助图标。
@@ -287,8 +287,6 @@ function GenerationSettingsPage({
     normalizeContentGenerationOptions(contentGenerationOptions, false)
   ));
   const [contentOptionsBusy, setContentOptionsBusy] = useState(false);
-  const [htmlImageTypesDialogOpen, setHtmlImageTypesDialogOpen] = useState(false);
-  const [htmlImageTypesDraft, setHtmlImageTypesDraft] = useState(DEFAULT_HTML_IMAGE_TYPES);
   const [previewImage, setPreviewImage] = useState<{ src: string; alt: string } | null>(null);
   const [removeDialogOpen, setRemoveDialogOpen] = useState(false);
   const { showToast } = useToast();
@@ -626,17 +624,15 @@ function GenerationSettingsPage({
     }
   };
 
-  // 改为 0 时关闭全部生图方式；从 0（或无任何生图方式）改为非 0 时恢复默认开启；非 0 档位之间切换保留用户已选的生图方式。
+  // 改为 0 时关闭全部生图方式；从 0 改为非 0 时恢复默认开启；非 0 档位之间切换保留用户已选的生图方式。
   const changeImageQuantity = (imageQuantity: ContentImageQuantity) => {
     const enabled = imageQuantity > 0;
-    const restoreDefaults = draftIllustrationOptions.imageQuantity <= 0 || !(draftIllustrationOptions.useAiImages
-      || draftIllustrationOptions.useMermaidImages || draftIllustrationOptions.useHtmlImages);
+    const restoreDefaults = draftIllustrationOptions.imageQuantity <= 0;
     void saveContentOptions({
       ...draftIllustrationOptions,
       tableRequirement: draftTableRequirement,
       imageQuantity,
       useAiImages: enabled && (restoreDefaults ? imageModelAvailable : draftIllustrationOptions.useAiImages),
-      useMermaidImages: enabled && (restoreDefaults || draftIllustrationOptions.useMermaidImages),
       useHtmlImages: enabled && (restoreDefaults || draftIllustrationOptions.useHtmlImages),
       useSingleImageLayout: true,
       useImageTextLayout: true,
@@ -645,15 +641,10 @@ function GenerationSettingsPage({
     });
   };
 
-  // 配图比例不为 0 时至少保留一种生图方式；AI 生图仅在模型可用时允许开启，均只在前端校验。
-  const toggleImageGenerationType = (key: 'useAiImages' | 'useMermaidImages' | 'useHtmlImages', checked: boolean) => {
+  // AI 生图仅在模型可用时允许开启；SVG 作为兜底不可关闭，因此允许同时关闭 AI 和 HTML。
+  const toggleImageGenerationType = (key: 'useAiImages' | 'useHtmlImages', checked: boolean) => {
     if (checked && key === 'useAiImages' && !imageModelAvailable) {
       showToast('AI生图不可用，请前往设置中配置生图模型', 'info');
-      return;
-    }
-    const enabledCount = [draftIllustrationOptions.useAiImages, draftIllustrationOptions.useMermaidImages, draftIllustrationOptions.useHtmlImages].filter(Boolean).length;
-    if (!checked && draftIllustrationOptions.imageQuantity > 0 && enabledCount <= 1) {
-      showToast('配图比例不为 0 时，至少保留一种生图方式', 'info');
       return;
     }
     void saveContentOptions({
@@ -661,20 +652,6 @@ function GenerationSettingsPage({
       tableRequirement: draftTableRequirement,
       [key]: checked,
     });
-  };
-
-  const openHtmlImageTypesDialog = () => {
-    setHtmlImageTypesDraft(draftIllustrationOptions.htmlImageTypes);
-    setHtmlImageTypesDialogOpen(true);
-  };
-
-  const confirmHtmlImageTypes = async () => {
-    const saved = await saveContentOptions({
-      ...draftIllustrationOptions,
-      tableRequirement: draftTableRequirement,
-      htmlImageTypes: htmlImageTypesDraft,
-    });
-    if (saved) setHtmlImageTypesDialogOpen(false);
   };
 
   const toggleKnowledgeDocument = (document: KnowledgeDocument) => {
@@ -1133,22 +1110,6 @@ function GenerationSettingsPage({
                 <div className="content-generation-config-group">
                   <div className="content-generation-config-row">
                     <div className="content-generation-image-option-title">
-                      <strong>使用 Mermaid 生图</strong>
-                      <button type="button" className="content-generation-example-button" onClick={() => setPreviewImage(imageGenerationExamples.mermaid)} aria-label="查看 Mermaid 生图示例" title="查看 Mermaid 生图示例">
-                        <ImageExampleIcon />
-                      </button>
-                    </div>
-                    <AppSwitch
-                      checked={draftIllustrationOptions.useMermaidImages}
-                      disabled={contentConfigLocked || contentOptionsBusy}
-                      onCheckedChange={(checked) => toggleImageGenerationType('useMermaidImages', checked)}
-                      aria-label="是否使用 Mermaid 生图"
-                    />
-                  </div>
-                </div>
-                <div className="content-generation-config-group">
-                  <div className="content-generation-config-row">
-                    <div className="content-generation-image-option-title">
                       <strong>生成 HTML 图片</strong>
                       <button type="button" className="content-generation-example-button" onClick={() => setPreviewImage(imageGenerationExamples.html)} aria-label="查看 HTML 生图示例" title="查看 HTML 生图示例">
                         <ImageExampleIcon />
@@ -1164,30 +1125,35 @@ function GenerationSettingsPage({
                 </div>
                 <div className="content-generation-config-group">
                   <div className="content-generation-config-row">
-                    <span><strong>HTML图片二次优化</strong><small>开启后检查 HTML 图片的字号、越界、重叠等排版问题，并由 Agent 修复。</small></span>
+                    <div className="content-generation-image-option-title">
+                      <strong>生成 SVG 图片</strong>
+                      <button type="button" className="content-generation-example-button" onClick={() => setPreviewImage(imageGenerationExamples.svg)} aria-label="查看 SVG 生图示例" title="查看 SVG 生图示例">
+                        <ImageExampleIcon />
+                      </button>
+                    </div>
                     <AppSwitch
-                      checked={draftIllustrationOptions.htmlImageOptimization}
+                      checked={draftIllustrationOptions.imageQuantity > 0}
+                      disabled
+                      onCheckedChange={() => {}}
+                      aria-label="是否生成 SVG 图片"
+                    />
+                  </div>
+                </div>
+                <div className="content-generation-config-group">
+                  <div className="content-generation-config-row">
+                    <span><strong>Coding 绘图优化</strong><small>开启后检查 HTML 与 SVG 绘图的字号、越界、重叠等排版问题，并由 Agent 修复。</small></span>
+                    <AppSwitch
+                      checked={draftIllustrationOptions.codingImageOptimization}
                       disabled={contentConfigLocked || contentOptionsBusy}
                       onCheckedChange={(checked) => void saveContentOptions({
                         ...draftIllustrationOptions,
                         tableRequirement: draftTableRequirement,
-                        htmlImageOptimization: checked,
+                        codingImageOptimization: checked,
                       })}
-                      aria-label="HTML图片二次优化"
+                      aria-label="Coding 绘图优化"
                     />
                   </div>
                 </div>
-                {draftIllustrationOptions.useHtmlImages && (
-                  <div className="content-generation-config-group">
-                    <div className="content-generation-config-row">
-                      <span>
-                        <strong>高级设置</strong>
-                        <small>设置允许生成的 HTML 图片类型。</small>
-                      </span>
-                      <button type="button" className="secondary-action" onClick={openHtmlImageTypesDialog} disabled={contentConfigLocked || contentOptionsBusy}>打开</button>
-                    </div>
-                  </div>
-                )}
               </div>
             </section>
           ) : activeTab === 'writing' ? (
@@ -1305,27 +1271,6 @@ function GenerationSettingsPage({
           )}
         </fieldset>
       </section>
-
-      <Dialog.Root open={htmlImageTypesDialogOpen} onOpenChange={(open) => !contentOptionsBusy && setHtmlImageTypesDialogOpen(open)}>
-        <Dialog.Portal>
-          <Dialog.Overlay className="content-regenerate-modal html-image-types-modal" />
-          <Dialog.Content className="content-regenerate-card html-image-types-card" aria-describedby={undefined}>
-            <div className="content-regenerate-card-head">
-              <Dialog.Title>HTML 可生成的图片类型</Dialog.Title>
-            </div>
-            <textarea
-              value={htmlImageTypesDraft}
-              onChange={(event) => setHtmlImageTypesDraft(event.target.value)}
-              disabled={generationConfigLocked || contentOptionsBusy}
-              aria-label="HTML 可生成的图片类型"
-            />
-            <div className="content-regenerate-actions">
-              <Dialog.Close className="secondary-action" type="button" disabled={generationConfigLocked || contentOptionsBusy}>取消</Dialog.Close>
-              <button type="button" className="primary-action" onClick={() => void confirmHtmlImageTypes()} disabled={generationConfigLocked || contentOptionsBusy}>{contentOptionsBusy ? '正在保存...' : '确认'}</button>
-            </div>
-          </Dialog.Content>
-        </Dialog.Portal>
-      </Dialog.Root>
 
       <Dialog.Root open={Boolean(previewImage)} onOpenChange={(open) => !open && setPreviewImage(null)}>
         <Dialog.Portal>

@@ -24,9 +24,8 @@ export interface SettingsPageState {
     concurrency_limit: number | '';
   };
   imageModelProfiles: ImageModelProfiles;
-  components: Omit<ComponentsConfig, 'mermaid_concurrency_limit' | 'html_concurrency_limit'> & {
-    mermaid_concurrency_limit: number | '';
-    html_concurrency_limit: number | '';
+  components: Omit<ComponentsConfig, 'coding_image_concurrency_limit'> & {
+    coding_image_concurrency_limit: number | '';
   };
   general: {
     developer_mode: boolean;

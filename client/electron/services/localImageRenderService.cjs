@@ -1,34 +1,38 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const vm = require('node:vm');
 const { pathToFileURL } = require('node:url');
-const { BrowserWindow, app: electronApp, nativeImage } = require('electron');
+const { BrowserWindow, nativeImage } = require('electron');
+const { INFOGRAPHIC_ICONS, ICON_ALIASES, FALLBACK_ICON_SVG } = require('../resources/coding-render/infographicIcons.cjs');
 
 const DEFAULT_COMPONENT_CONCURRENCY = 5;
 const MIN_COMPONENT_CONCURRENCY = 1;
 const MAX_COMPONENT_CONCURRENCY = 20;
-/** Mermaid 本地渲染参考宽度（约 A4 正文可用宽） */
-const WORD_FRIENDLY_RENDER_WIDTH = 680;
-/** Mermaid 使用 3 倍像素输出，保证 Word 缩放和高分屏查看时仍清晰 */
-const MERMAID_CAPTURE_SCALE = 3;
-/** HTML 配图设计宽度，与生成 Prompt 一致；导出 Word 时再等比缩小 */
+/** HTML 与 SVG 配图统一设计宽度，与生成 Prompt 一致；导出 Word 时再等比缩小 */
 const HTML_DESIGN_WIDTH = 1240;
-/** HTML 画布沿用正文画框比例，尺寸包含四周内边距 */
-const HTML_FRAME_HEIGHTS = { square: 1240, wide: 827, tall: 1653, panorama: 698 };
+/** HTML 与 SVG 画布沿用正文画框比例，尺寸包含安全边距 */
+const CODING_FRAME_HEIGHTS = { square: 1240, wide: 827, tall: 1653, panorama: 698 };
 const HTML_CANVAS_PADDING = 40;
-/** HTML 使用 2 倍像素输出，兼顾清晰度和长图内存占用 */
+/** HTML 与 SVG 使用 2 倍像素输出，兼顾清晰度和长图内存占用 */
 const HTML_CAPTURE_SCALE = 2;
 /** HTML 中可见文字的最小设计字号，缩入 Word 后仍保持可读 */
 const HTML_MIN_TEXT_FONT_SIZE = 24;
+/** SVG 中可见文字经缩放折算后的最小显示字号 */
+const SVG_MIN_TEXT_FONT_SIZE = 20;
 /** HTML 高度超过该值后会在 Word 中触发二次缩小 */
 const HTML_MAX_DESIGN_HEIGHT = 1800;
-const MERMAID_RENDER_TIMEOUT_MS = 30000;
-const HTML_RENDER_TIMEOUT_MS = 120000;
+const CODING_RENDER_TIMEOUT_MS = 120000;
+const ISO_SCRIPT_TIMEOUT_MS = 1500;
+const INFOGRAPHIC_RENDER_WAIT_MS = 12000;
+const ISO_KIT_PATH = path.join(__dirname, '../resources/coding-render/iso-kit.mjs');
 const MAX_CAPTURE_SEGMENT_HEIGHT = 8192;
 const LAYOUT_SETTLE_MS = 120;
 const PAUSE_POLL_MS = 100;
 
 let serviceInstance = null;
+let cachedInfographicBundle = null;
+let cachedBidIsoKitPromise = null;
 
 // 若调用方已请求暂停则立即抛出。
 function throwIfPaused(options, fallbackMessage = '转图已暂停') {
@@ -42,22 +46,6 @@ function clampConcurrency(value, fallback = DEFAULT_COMPONENT_CONCURRENCY) {
   const number = Number(value);
   if (!Number.isFinite(number)) return fallback;
   return Math.min(MAX_COMPONENT_CONCURRENCY, Math.max(MIN_COMPONENT_CONCURRENCY, Math.round(number)));
-}
-
-// 解析 mermaid 浏览器脚本路径。
-function resolveMermaidBrowserScript() {
-  try {
-    return require.resolve('mermaid/dist/mermaid.min.js');
-  } catch {
-    const candidates = [
-      path.join(electronApp.getAppPath(), 'node_modules', 'mermaid', 'dist', 'mermaid.min.js'),
-      path.join(__dirname, '..', '..', 'node_modules', 'mermaid', 'dist', 'mermaid.min.js'),
-    ];
-    for (const candidate of candidates) {
-      if (fs.existsSync(candidate)) return candidate;
-    }
-    throw new Error('未找到 mermaid 浏览器脚本，无法本地渲染 Mermaid');
-  }
 }
 
 // 简易异步并发池。
@@ -227,11 +215,9 @@ async function captureFullContent(webContents, width, height, options = {}) {
 }
 
 // 轮询页面资源与布局状态（单次不阻塞，便于主进程响应暂停）。
-// contentOnly：只量 #yibiao-capture-root 内容包围盒，避免 body 固定宽导致右侧留白。
-async function probeLayoutMetrics(webContents, minWidth, contentOnly = false) {
+async function probeLayoutMetrics(webContents, minWidth) {
   const floorWidth = Math.max(1, Math.round(Number(minWidth) || 1));
   return webContents.executeJavaScript(`(() => {
-    const contentOnly = ${contentOnly ? 'true' : 'false'};
     const root = document.documentElement;
     const body = document.body;
     const target = document.getElementById('yibiao-capture-root') || body || root;
@@ -240,57 +226,20 @@ async function probeLayoutMetrics(webContents, minWidth, contentOnly = false) {
     const imagesReady = images.every((img) => img.complete);
     const fontsReady = !document.fonts || document.fonts.status === 'loaded' || document.fonts.status === 'idle';
     const rect = target.getBoundingClientRect();
-    let width;
-    let height;
-    if (contentOnly) {
-      // 仅量捕获根节点（含 padding）；SVG 异常小时回退 viewBox / getBBox。
-      width = Math.ceil(Math.max(rect.width, target.scrollWidth || 0, 1));
-      height = Math.ceil(Math.max(rect.height, target.scrollHeight || 0, 1));
-      const svg = target.querySelector && target.querySelector('svg');
-      if (svg && (width < 24 || height < 24)) {
-        let svgW = 0;
-        let svgH = 0;
-        const attrW = parseFloat(svg.getAttribute('width') || '');
-        const attrH = parseFloat(svg.getAttribute('height') || '');
-        if (Number.isFinite(attrW) && Number.isFinite(attrH) && attrW > 0 && attrH > 0) {
-          svgW = attrW;
-          svgH = attrH;
-        } else {
-          const vb = (svg.getAttribute('viewBox') || '').trim().split(/[\\s,]+/).map(Number);
-          if (vb.length === 4 && vb[2] > 0 && vb[3] > 0) {
-            svgW = vb[2];
-            svgH = vb[3];
-          } else {
-            try {
-              const box = svg.getBBox();
-              if (box && box.width > 0 && box.height > 0) {
-                svgW = box.width;
-                svgH = box.height;
-              }
-            } catch {}
-          }
-        }
-        if (svgW > 0 && svgH > 0) {
-          width = Math.ceil(svgW + 16);
-          height = Math.ceil(svgH + 16);
-        }
-      }
-    } else {
-      width = Math.ceil(Math.max(
-        rect.width,
-        target.scrollWidth || 0,
-        body?.scrollWidth || 0,
-        root?.scrollWidth || 0,
-        ${floorWidth},
-      ));
-      height = Math.ceil(Math.max(
-        rect.height,
-        target.scrollHeight || 0,
-        body?.scrollHeight || 0,
-        root?.scrollHeight || 0,
-        1,
-      ));
-    }
+    const width = Math.ceil(Math.max(
+      rect.width,
+      target.scrollWidth || 0,
+      body?.scrollWidth || 0,
+      root?.scrollWidth || 0,
+      ${floorWidth},
+    ));
+    const height = Math.ceil(Math.max(
+      rect.height,
+      target.scrollHeight || 0,
+      body?.scrollHeight || 0,
+      root?.scrollHeight || 0,
+      1,
+    ));
     return { ready: imagesReady && fontsReady && width > 0 && height > 0, width, height };
   })()`, true);
 }
@@ -388,9 +337,176 @@ async function probeHtmlLayoutIssues(webContents) {
   return Array.isArray(result) ? result.map((issue) => String(issue || '').trim()).filter(Boolean) : [];
 }
 
+// 在最终截图前，检查 SVG 渲染结果中的字号、越界、文字重叠和画布留白问题。
+function buildSvgLayoutProbeScript(width, height) {
+  return `(() => {
+    const svg = document.querySelector('#yibiao-capture-root svg');
+    if (!svg) return ['未找到可渲染的根 <svg> 元素'];
+    const issues = [];
+    const add = (value) => { if (value && !issues.includes(value) && issues.length < 12) issues.push(value); };
+    const canvasW = ${Math.max(1, Math.round(width))};
+    const canvasH = ${Math.max(1, Math.round(height))};
+    const minFontSize = ${SVG_MIN_TEXT_FONT_SIZE};
+    const inDefs = (el) => Boolean(el.closest && el.closest('defs, clipPath, mask, pattern, marker, symbol'));
+    const isVisible = (el) => {
+      if (!el || inDefs(el)) return false;
+      const style = getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity || 1) <= 0) return false;
+      return true;
+    };
+    const textLabel = (el) => {
+      const content = String(el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 12);
+      return content ? '“' + content + '”' : '文字元素';
+    };
+    const textEntries = [];
+    const pushTextEntry = (el) => {
+      if (!isVisible(el) || !String(el.textContent || '').trim()) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const style = getComputedStyle(el);
+      const fontSize = parseFloat(style.fontSize || '0');
+      const ctm = typeof el.getScreenCTM === 'function' ? el.getScreenCTM() : null;
+      const scale = ctm ? Math.hypot(ctm.a, ctm.b) || 1 : 1;
+      const effectiveFontSize = Math.round(fontSize * scale * 10) / 10;
+      if (effectiveFontSize > 0 && effectiveFontSize < minFontSize) {
+        add('文字字号过小：' + textLabel(el) + ' 显示约 ' + effectiveFontSize + 'px，至少需要 ' + minFontSize + 'px');
+      }
+      if (rect.left < -2 || rect.right > canvasW + 2 || rect.top < -2 || rect.bottom > canvasH + 2) {
+        add('文字超出 SVG 画布边界：' + textLabel(el));
+      }
+      textEntries.push({ el, rect });
+    };
+    for (const el of svg.querySelectorAll('text')) {
+      if (!isVisible(el) || !String(el.textContent || '').trim()) continue;
+      // 含 <tspan> 时按最内层 <tspan> 逐段收集，覆盖同一 <text> 内多行重叠的场景。
+      const leafSpans = Array.from(el.querySelectorAll('tspan')).filter((span) => !span.querySelector('tspan') && String(span.textContent || '').trim());
+      if (leafSpans.length) {
+        for (const span of leafSpans) pushTextEntry(span);
+      } else {
+        pushTextEntry(el);
+      }
+    }
+    for (let i = 0; i < textEntries.length; i += 1) {
+      for (let j = i + 1; j < textEntries.length; j += 1) {
+        const a = textEntries[i].rect;
+        const b = textEntries[j].rect;
+        const overlapW = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+        const overlapH = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+        const overlapArea = overlapW * overlapH;
+        const minArea = Math.min(a.width * a.height, b.width * b.height);
+        if (overlapArea >= Math.max(8, minArea * 0.2)) {
+          add('文字内容发生重叠：' + textLabel(textEntries[i].el) + ' 与 ' + textLabel(textEntries[j].el));
+        }
+      }
+    }
+    const shapeTags = new Set(['path', 'line', 'polyline', 'polygon', 'rect', 'circle', 'ellipse']);
+    const isSolidFill = (style) => style.fill && style.fill !== 'none' && style.fill !== 'transparent' && Number(style.fillOpacity || 1) >= 0.75 && Number(style.opacity || 1) >= 0.75;
+    const isVisibleStroke = (style) => style.stroke && style.stroke !== 'none' && parseFloat(style.strokeWidth || '0') > 0 && Number(style.strokeOpacity || 1) >= 0.35 && Number(style.opacity || 1) >= 0.35;
+    const isVisiblePaint = (style) => (style.fill && style.fill !== 'none' && style.fill !== 'transparent' && Number(style.fillOpacity || 1) >= 0.15 && Number(style.opacity || 1) >= 0.35) || isVisibleStroke(style);
+    for (const entry of textEntries) {
+      const { el, rect } = entry;
+      const textRoot = el.tagName.toLowerCase() === 'tspan' ? el.closest('text') : el;
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      // 检查 1：文字是否顶破紧邻其下方的所属矩形框容器。
+      if (cx >= 0 && cx <= canvasW && cy >= 0 && cy <= canvasH) {
+        const centerStack = document.elementsFromPoint(cx, cy);
+        const textIdx = centerStack.findIndex((n) => n === el || n === textRoot);
+        const belowStart = textIdx >= 0 ? textIdx + 1 : 0;
+        for (let k = belowStart; k < centerStack.length; k += 1) {
+          const cand = centerStack[k];
+          if (!svg.contains(cand) || cand.tagName.toLowerCase() !== 'rect' || !isVisible(cand)) continue;
+          const rb = cand.getBoundingClientRect();
+          if (rb.width >= canvasW * 0.9 && rb.height >= canvasH * 0.9) continue;
+          const cs = getComputedStyle(cand);
+          if (!isVisiblePaint(cs)) continue;
+          if (rb.height < rect.height * 1.1 || rb.width < Math.min(rect.width * 0.45, 48)) continue;
+          if (rect.left < rb.left - 3 || rect.right > rb.right + 3 || rect.top < rb.top - 3 || rect.bottom > rb.bottom + 3) {
+            add('文字超出所属矩形框边界：' + textLabel(el));
+          }
+          break;
+        }
+      }
+      // 检查 2：文字是否被前景图形/线条遮挡，或直接裸压在连线上（缺少白底遮罩）。
+      let occluded = false;
+      let onLink = false;
+      const sampleRatios = [0.1, 0.3, 0.5, 0.7, 0.9];
+      for (const ratio of sampleRatios) {
+        const px = rect.left + rect.width * ratio;
+        const py = rect.top + rect.height / 2;
+        if (px < 0 || px > canvasW || py < 0 || py > canvasH) continue;
+        const stack = document.elementsFromPoint(px, py);
+        const textIdx = stack.findIndex((n) => n === el || n === textRoot);
+        if (textIdx > 0) {
+          for (let k = 0; k < textIdx; k += 1) {
+            const top = stack[k];
+            const tag = top.tagName ? top.tagName.toLowerCase() : '';
+            if (!svg.contains(top) || !shapeTags.has(tag) || !isVisible(top)) continue;
+            if (isVisiblePaint(getComputedStyle(top))) {
+              occluded = true;
+              break;
+            }
+          }
+        }
+        if (occluded) break;
+        if (textIdx >= 0 && !onLink) {
+          for (let k = textIdx + 1; k < stack.length; k += 1) {
+            const under = stack[k];
+            const tag = under.tagName ? under.tagName.toLowerCase() : '';
+            if (!svg.contains(under) || !shapeTags.has(tag) || !isVisible(under)) continue;
+            const us = getComputedStyle(under);
+            if (isSolidFill(us)) break;
+            if ((tag === 'line' || tag === 'polyline' || (tag === 'path' && (!us.fill || us.fill === 'none'))) && isVisibleStroke(us)) {
+              onLink = true;
+              break;
+            }
+          }
+        }
+      }
+      if (occluded) add('文字被线条或前景图形遮挡：' + textLabel(el));
+      else if (onLink) add('文字压在连线上（缺少白底遮罩或位置偏移）：' + textLabel(el));
+    }
+    let minL = Infinity;
+    let minT = Infinity;
+    let maxR = -Infinity;
+    let maxB = -Infinity;
+    let foregroundCount = 0;
+    for (const el of svg.querySelectorAll('path, rect, circle, ellipse, polygon, polyline, line, text, use, image')) {
+      if (!isVisible(el)) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 && rect.height <= 0) continue;
+      const tag = el.tagName.toLowerCase();
+      // 跳过铺满整张画布的背景底色矩形，只统计有效前景图形的覆盖范围。
+      if (tag === 'rect' && rect.width >= canvasW * 0.9 && rect.height >= canvasH * 0.9) continue;
+      foregroundCount += 1;
+      if (rect.left < -4 || rect.right > canvasW + 4 || rect.top < -4 || rect.bottom > canvasH + 4) {
+        add('图形元素超出 SVG 画布边界：' + tag);
+      }
+      minL = Math.min(minL, Math.max(0, rect.left));
+      minT = Math.min(minT, Math.max(0, rect.top));
+      maxR = Math.max(maxR, Math.min(canvasW, rect.right));
+      maxB = Math.max(maxB, Math.min(canvasH, rect.bottom));
+    }
+    if (!foregroundCount) {
+      add('SVG 画布没有可见图形或文字内容');
+    } else {
+      const usedW = Math.max(0, maxR - minL);
+      const usedH = Math.max(0, maxB - minT);
+      if (usedW < canvasW * 0.45 || usedH < canvasH * 0.45) {
+        add('SVG 有效图形仅占画布约 ' + Math.round((usedW / canvasW) * 100) + '%×' + Math.round((usedH / canvasH) * 100) + '%，存在大片留白，请优化构图与比例');
+      }
+    }
+    return issues;
+  })()`;
+}
+
+async function probeSvgLayoutIssues(webContents, width, height) {
+  const result = await webContents.executeJavaScript(buildSvgLayoutProbeScript(width, height), true);
+  return Array.isArray(result) ? result.map((issue) => String(issue || '').trim()).filter(Boolean) : [];
+}
+
 // 等待页面布局与资源稳定，并返回内容真实宽高；等待期间响应暂停。
 async function waitForLayoutReady(webContents, timeoutMs, minWidth = 1, options = {}) {
-  const contentOnly = options.contentOnly === true;
   const started = Date.now();
   let stableSince = 0;
   let lastKey = '';
@@ -398,7 +514,7 @@ async function waitForLayoutReady(webContents, timeoutMs, minWidth = 1, options 
   while (Date.now() - started < timeoutMs) {
     throwIfPaused(options);
     try {
-      const metrics = await probeLayoutMetrics(webContents, minWidth, contentOnly);
+      const metrics = await probeLayoutMetrics(webContents, minWidth);
       if (metrics?.ready && metrics.width > 0 && metrics.height > 0) {
         const key = `${metrics.width}x${metrics.height}`;
         if (key !== lastKey) {
@@ -478,94 +594,76 @@ function buildExactHtmlDocument(html, width, height) {
 </html>`;
 }
 
-// 构建 Mermaid 本地渲染页面：保留 SVG 真实尺寸，过宽时等比缩小，页面随内容收缩。
-function buildMermaidDocument(code, mermaidScriptUrl) {
-  const escaped = JSON.stringify(String(code || ''));
-  const maxContentWidth = WORD_FRIENDLY_RENDER_WIDTH - 16;
+// 去掉 XML/DOCTYPE 头部声明并包装纯 SVG 到固定尺寸画布中，避免视口塌缩。
+function buildSvgDocument(svgSource, width, height) {
+  const safeWidth = Math.max(1, Math.round(width));
+  const safeHeight = Math.max(1, Math.round(height));
+  const cleaned = String(svgSource || '')
+    .replace(/^\uFEFF/, '')
+    .replace(/<\?xml[\s\S]*?\?>/gi, '')
+    .replace(/<!DOCTYPE[\s\S]*?>/gi, '')
+    .trim();
   return `<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8" />
   <style>
     html, body {
-      margin: 0;
-      padding: 0;
-      background: #ffffff;
-      width: fit-content;
-      height: fit-content;
-      overflow: hidden;
+      margin: 0 !important;
+      padding: 0 !important;
+      width: ${safeWidth}px !important;
+      height: ${safeHeight}px !important;
+      overflow: hidden !important;
+      background: #ffffff !important;
     }
     #yibiao-capture-root {
-      display: inline-block;
-      margin: 0;
-      padding: 8px;
+      width: ${safeWidth}px;
+      height: ${safeHeight}px;
+      overflow: hidden;
       background: #ffffff;
-      width: fit-content;
-      height: fit-content;
-      min-width: 1px;
-      min-height: 1px;
-      line-height: 0;
     }
-    #yibiao-capture-root svg {
+    #yibiao-capture-root > svg {
       display: block;
+      width: ${safeWidth}px;
+      height: ${safeHeight}px;
+      max-width: none;
+      max-height: none;
     }
   </style>
-  <script src="${mermaidScriptUrl}"></script>
 </head>
 <body>
-  <div id="yibiao-capture-root"></div>
+  <div id="yibiao-capture-root">${cleaned}</div>
   <script>
-    (async () => {
-      try {
-        const code = ${escaped};
-        const maxW = ${maxContentWidth};
-        window.__yibiaoMermaidReady = false;
-        window.__yibiaoMermaidError = '';
-        mermaid.initialize({ startOnLoad: false, theme: 'default', securityLevel: 'strict' });
-        const id = 'mermaid-' + Date.now();
-        const { svg } = await mermaid.render(id, code);
-        const root = document.getElementById('yibiao-capture-root');
-        root.innerHTML = svg;
-        const svgEl = root.querySelector('svg');
-        if (svgEl) {
-          // 解析 mermaid 给出的固有尺寸；禁止直接删除 width/height，否则会塌成白图小黑点。
-          const parseSize = (value) => {
-            const n = parseFloat(String(value || '').replace('px', '').trim());
-            return Number.isFinite(n) && n > 0 ? n : 0;
-          };
-          let w = parseSize(svgEl.getAttribute('width'));
-          let h = parseSize(svgEl.getAttribute('height'));
-          if (!w || !h) {
-            const vb = String(svgEl.getAttribute('viewBox') || '').trim().split(/[\\s,]+/).map(Number);
-            if (vb.length === 4 && vb[2] > 0 && vb[3] > 0) {
-              w = vb[2];
-              h = vb[3];
-            }
-          }
-          if (!w || !h) {
-            try {
-              const box = svgEl.getBBox();
-              if (box && box.width > 0 && box.height > 0) {
-                w = box.width;
-                h = box.height;
-              }
-            } catch {}
-          }
-          if (w > 0 && h > 0) {
-            const scale = w > maxW ? (maxW / w) : 1;
-            const outW = Math.max(1, Math.round(w * scale));
-            const outH = Math.max(1, Math.round(h * scale));
-            svgEl.setAttribute('width', String(outW));
-            svgEl.setAttribute('height', String(outH));
-            svgEl.style.width = outW + 'px';
-            svgEl.style.height = outH + 'px';
-            svgEl.style.maxWidth = 'none';
-          }
-        }
-        window.__yibiaoMermaidReady = true;
-      } catch (error) {
-        window.__yibiaoMermaidError = error && error.message ? error.message : String(error || 'Mermaid 渲染失败');
-        window.__yibiaoMermaidReady = true;
+    (() => {
+      window.__yibiaoSvgError = '';
+      const root = document.getElementById('yibiao-capture-root');
+      const svgEl = root ? root.querySelector('svg') : null;
+      if (!svgEl) {
+        window.__yibiaoSvgError = 'SVG 源码缺少有效的根 <svg> 元素';
+        return;
+      }
+      if (!svgEl.getAttribute('viewBox')) {
+        const parseDim = (value) => {
+          const n = parseFloat(String(value || '').replace('px', '').trim());
+          return Number.isFinite(n) && n > 0 ? n : 0;
+        };
+        const rawW = parseDim(svgEl.getAttribute('width')) || ${safeWidth};
+        const rawH = parseDim(svgEl.getAttribute('height')) || ${safeHeight};
+        svgEl.setAttribute('viewBox', '0 0 ' + rawW + ' ' + rawH);
+      }
+      svgEl.setAttribute('width', '${safeWidth}');
+      svgEl.setAttribute('height', '${safeHeight}');
+      // 无论是否开启 Coding 绘图优化，空白 SVG 或仅有背景底框的画布都视为转图失败。
+      const hasVisible = Array.from(svgEl.querySelectorAll('path, rect, circle, ellipse, polygon, polyline, line, text, use, image')).some((el) => {
+        if (el.closest('defs, clipPath, mask, pattern, marker, symbol')) return false;
+        const style = getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity || 1) <= 0) return false;
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 && rect.height <= 0) return false;
+        return !(el.tagName.toLowerCase() === 'rect' && rect.width >= ${safeWidth} * 0.9 && rect.height >= ${safeHeight} * 0.9);
+      });
+      if (!hasVisible) {
+        window.__yibiaoSvgError = 'SVG 源码没有可渲染的可见图形内容';
       }
     })();
   </script>
@@ -573,7 +671,361 @@ function buildMermaidDocument(code, mermaidScriptUrl) {
 </html>`;
 }
 
-// 写入临时 HTML 文件并加载，便于引用本地 mermaid 脚本；加载期间响应暂停。
+// 缓存读取本地 @antv/infographic UMD 脚本，兼容 dev 与 app.asar 打包态。
+function getInfographicBundleSource() {
+  if (!cachedInfographicBundle) {
+    const entryPath = require.resolve('@antv/infographic');
+    const bundlePath = path.resolve(path.dirname(entryPath), '..', 'dist', 'infographic.min.js');
+    cachedInfographicBundle = fs.readFileSync(bundlePath, 'utf8');
+  }
+  return cachedInfographicBundle;
+}
+
+// 构造 AntV Infographic 离屏渲染壳页面。
+function buildInfographicShellDocument(width, height) {
+  const safeWidth = Math.max(1, Math.round(width));
+  const safeHeight = Math.max(1, Math.round(height));
+  return `<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    html, body {
+      margin: 0 !important;
+      padding: 0 !important;
+      width: ${safeWidth}px !important;
+      height: ${safeHeight}px !important;
+      overflow: hidden !important;
+      background: #ffffff !important;
+      font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif;
+    }
+    #yibiao-infographic-root {
+      width: ${safeWidth}px;
+      height: ${safeHeight}px;
+      overflow: hidden;
+      background: #ffffff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #yibiao-infographic-root > svg {
+      display: block;
+      max-width: 100%;
+      max-height: 100%;
+    }
+  </style>
+</head>
+<body>
+  <div id="yibiao-infographic-root"></div>
+</body>
+</html>`;
+}
+
+// 在离屏页内完成 AntV Infographic 离线字体接管、本地图标注册与 DSL 渲染。
+function buildInfographicRenderScript(dsl, width, height) {
+  const payload = JSON.stringify({
+    dsl: String(dsl || ''),
+    width: Math.max(1, Math.round(width)),
+    height: Math.max(1, Math.round(height)),
+    icons: INFOGRAPHIC_ICONS,
+    aliases: ICON_ALIASES,
+    fallbackIcon: FALLBACK_ICON_SVG,
+    waitMs: INFOGRAPHIC_RENDER_WAIT_MS,
+  });
+  return `(async () => {
+    const cfg = ${payload};
+    const lib = window.AntVInfographic;
+    if (!lib || !lib.Infographic) return { error: '本地 AntV Infographic 渲染引擎加载失败' };
+    // 禁用内置远端字体 CSS，改为本机系统中文字体，保证 100% 离线且无外网等待。
+    const cjkFont = 'Microsoft YaHei, PingFang SC, Noto Sans SC, sans-serif';
+    for (const font of (lib.getFonts ? lib.getFonts() : [])) {
+      const family = String(font.fontFamily || '').replace(/^["']|["']$/g, '');
+      if (family) lib.registerFont({ fontFamily: family, name: font.name || family, baseUrl: '', fontWeight: {} });
+    }
+    if (lib.setDefaultFont) lib.setDefaultFont(cjkFont);
+
+    const iconKeys = Object.keys(cfg.icons);
+    const resolveOfflineSvg = (raw) => {
+      const text = String(raw || '').trim();
+      if (!text) return cfg.fallbackIcon;
+      const lower = text.toLowerCase();
+      const stripped = lower.replace(/^(?:local|mdi|lucide|icon|ref:custom):?\\//, '').replace(/^(?:local|mdi|lucide):/, '').trim();
+      if (cfg.icons[stripped]) return cfg.icons[stripped];
+      if (cfg.aliases[stripped]) return cfg.icons[cfg.aliases[stripped]];
+      for (const [alias, target] of Object.entries(cfg.aliases)) {
+        if (lower.includes(alias) || text.includes(alias)) return cfg.icons[target];
+      }
+      for (const key of iconKeys) {
+        if (stripped.includes(key)) return cfg.icons[key];
+      }
+      return cfg.fallbackIcon;
+    };
+    lib.registerResourceLoader((resourceCfg) => lib.loadSVGResource(resolveOfflineSvg(resourceCfg?.data)));
+
+    const parsed = lib.parseSyntax(cfg.dsl);
+    if (parsed.errors && parsed.errors.length) {
+      const detail = parsed.errors.slice(0, 5).map((e) => '第' + (e.line || '?') + '行 ' + (e.message || e.code || '语法错误')).join('；');
+      return { error: 'Infographic DSL 语法错误：' + detail };
+    }
+    const templateName = parsed.options && parsed.options.template;
+    if (!templateName || !lib.getTemplate(templateName)) {
+      return { error: '未知的 Infographic 模板名：' + (templateName || '空') + '，请从提示词列出的精选模板中选择' };
+    }
+
+    const container = document.getElementById('yibiao-infographic-root');
+    return await new Promise((resolve) => {
+      let settled = false;
+      let renderError = '';
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      };
+      const timer = setTimeout(() => {
+        finish({ error: renderError || 'Infographic 渲染超时' });
+      }, cfg.waitMs);
+
+      const infographic = new lib.Infographic({
+        container,
+        width: cfg.width,
+        height: cfg.height,
+        padding: 28,
+        theme: 'light',
+        themeConfig: {
+          colorBg: '#ffffff',
+          colorPrimary: '#1d4ed8',
+          palette: ['#1d4ed8', '#0284c7', '#0f766e', '#2563eb', '#0d9488', '#334155'],
+          base: { text: { 'font-family': cjkFont } },
+        },
+      });
+      infographic.on('error', (err) => {
+        if (Array.isArray(err)) renderError = err.map((e) => e.message || String(e)).join('；');
+        else renderError = (err && err.message) || String(err || 'Infographic 渲染失败');
+      });
+      const verifySvg = () => {
+        const svgEl = container && container.querySelector('svg');
+        if (!svgEl) return finish({ error: renderError || 'Infographic 未生成有效 <svg>' });
+        svgEl.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+        svgEl.style.width = cfg.width + 'px';
+        svgEl.style.height = cfg.height + 'px';
+        const hasVisible = Array.from(svgEl.querySelectorAll('path, rect, circle, ellipse, polygon, polyline, line, text, use')).some((el) => {
+          if (el.closest('defs, clipPath, mask, pattern, marker, symbol')) return false;
+          const style = getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity || 1) <= 0) return false;
+          const rect = el.getBoundingClientRect();
+          if (rect.width <= 0 && rect.height <= 0) return false;
+          return !(el.tagName.toLowerCase() === 'rect' && rect.width >= cfg.width * 0.9 && rect.height >= cfg.height * 0.9);
+        });
+        if (!hasVisible) return finish({ error: renderError || 'Infographic 渲染结果为空，请检查 data 字段是否与模板匹配' });
+        finish({ ok: true });
+      };
+      infographic.on('loaded', () => setTimeout(verifySvg, 80));
+      try {
+        infographic.render(cfg.dsl);
+      } catch (err) {
+        finish({ error: 'Infographic 渲染异常：' + (err && err.message ? err.message : String(err)) });
+      }
+    });
+  })()`;
+}
+
+const ISO_TINT_SWATCHES = {
+  blue: '#1d4ed8',
+  green: '#0f766e',
+  amber: '#d97706',
+  red: '#dc2626',
+  slate: '#475569',
+};
+
+// 面向 1240px 标书高清亮色工程图的 Anatomy 样式扩展（在原版 ISO_CSS 之上增强线宽、中文字体与 5 组克制功能色）。
+const BID_ISO_EXTRA_CSS = `
+.iso[data-theme="light"]{
+  --anatomy-page:#ffffff;--anatomy-card:#ffffff;--anatomy-paper:#ffffff;
+  --anatomy-face:#ffffff;--anatomy-top:#f8fafc;
+  --anatomy-shade-0:#cbd5e1;--anatomy-shade-1:#d8e1eb;--anatomy-shade-2:#e2e8f0;--anatomy-shade-3:#edf2f7;
+  --anatomy-lit-top:#ffffff;--anatomy-lit-shade:#e2e8f0;
+  --anatomy-hi:#1e293b;--anatomy-mid:#475569;--anatomy-lo:#94a3b8;--anatomy-faint:#cbd5e1;--anatomy-lit:#0f172a;
+  --anatomy-blue:#1d4ed8;--anatomy-green:#0f766e;--anatomy-red:#dc2626;
+  --anatomy-weight:1.4px;
+  --anatomy-sans:"Microsoft YaHei","PingFang SC","Noto Sans SC",sans-serif;
+}
+.iso-tint-blue>.iso-top{fill:#eff6ff}.iso-tint-blue>.iso-shade[data-shade="0"]{fill:#93c5fd}.iso-tint-blue>.iso-shade[data-shade="1"]{fill:#bfdbfe}.iso-tint-blue>.iso-shade[data-shade="2"]{fill:#dbeafe}.iso-tint-blue>.iso-shade[data-shade="3"]{fill:#e0f2fe}.iso-tint-blue>.iso-edge{stroke:#1d4ed8}
+.iso-tint-green>.iso-top{fill:#ecfdf5}.iso-tint-green>.iso-shade[data-shade="0"]{fill:#6ee7b7}.iso-tint-green>.iso-shade[data-shade="1"]{fill:#a7f3d0}.iso-tint-green>.iso-shade[data-shade="2"]{fill:#d1fae5}.iso-tint-green>.iso-shade[data-shade="3"]{fill:#dcfce7}.iso-tint-green>.iso-edge{stroke:#0f766e}
+.iso-tint-amber>.iso-top{fill:#fffbeb}.iso-tint-amber>.iso-shade[data-shade="0"]{fill:#fcd34d}.iso-tint-amber>.iso-shade[data-shade="1"]{fill:#fde68a}.iso-tint-amber>.iso-shade[data-shade="2"]{fill:#fef3c7}.iso-tint-amber>.iso-shade[data-shade="3"]{fill:#fef9c3}.iso-tint-amber>.iso-edge{stroke:#b45309}
+.iso-tint-red>.iso-top{fill:#fef2f2}.iso-tint-red>.iso-shade[data-shade="0"]{fill:#fca5a5}.iso-tint-red>.iso-shade[data-shade="1"]{fill:#fecaca}.iso-tint-red>.iso-shade[data-shade="2"]{fill:#fee2e2}.iso-tint-red>.iso-shade[data-shade="3"]{fill:#ffe4e6}.iso-tint-red>.iso-edge{stroke:#b91c1c}
+.iso-tint-slate>.iso-top{fill:#f1f5f9}.iso-tint-slate>.iso-shade[data-shade="0"]{fill:#94a3b8}.iso-tint-slate>.iso-shade[data-shade="1"]{fill:#cbd5e1}.iso-tint-slate>.iso-shade[data-shade="2"]{fill:#e2e8f0}.iso-tint-slate>.iso-shade[data-shade="3"]{fill:#f1f5f9}.iso-tint-slate>.iso-edge{stroke:#334155}
+.iso-bid-title{font-family:var(--anatomy-sans);font-size:32px;font-weight:700;fill:#0f172a}
+.iso-bid-subtitle{font-family:var(--anatomy-sans);font-size:22px;font-weight:400;fill:#475569}
+.iso-callout-line{fill:none;stroke:#475569;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.iso-callout-dot{fill:#1d4ed8;stroke:#ffffff;stroke-width:1.5}
+.iso-callout-pill{fill:#ffffff;stroke:#cbd5e1;stroke-width:1.2}
+.iso-callout-text{font-family:var(--anatomy-sans);font-size:22px;font-weight:600;fill:#0f172a}
+.iso-legend-text{font-family:var(--anatomy-sans);font-size:21px;font-weight:500;fill:#334155}
+`;
+
+// XML 文本转义。
+function escapeXml(value) {
+  return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+// 估算中英文混排显示宽度，用于为引出标注白底胶囊与图例自动留足边距。
+function estimateBidTextWidth(text, fontSize) {
+  let width = 0;
+  for (const ch of String(text || '')) {
+    width += /[\u2E80-\u9FFF\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFFEF]/.test(ch) ? fontSize * 1.05 : fontSize * 0.62;
+  }
+  return width;
+}
+
+// 懒加载内置 iso-kit.mjs 并封装标书增强工具（calloutSvg 与 bidFigureSvg）。
+async function getBidIsoKit() {
+  if (!cachedBidIsoKitPromise) {
+    cachedBidIsoKitPromise = import(pathToFileURL(ISO_KIT_PATH).href).then((rawKit) => {
+      const fullCss = `${rawKit.ISO_CSS}\n${BID_ISO_EXTRA_CSS}`;
+
+      // 生成带锚点、折引线、自适应白底胶囊与清晰中文文字的 2D 引出标注，确保不压线、不穿框。
+      function calloutSvg({ anchor, elbow, labelPos, text, align = 'left', tone = 'blue' }) {
+        const [ax, ay] = anchor;
+        const [lx, ly] = labelPos;
+        const label = String(text || '').trim();
+        const fontSize = 22;
+        const padX = 14;
+        const pillH = 38;
+        const pillW = Math.max(72, Math.ceil(estimateBidTextWidth(label, fontSize)) + padX * 2);
+        const pillX = align === 'right' ? lx - pillW : align === 'center' ? lx - pillW / 2 : lx;
+        const pillY = ly - pillH / 2;
+        const textX = align === 'right' ? lx - padX : align === 'center' ? lx : lx + padX;
+        const textAnchor = align === 'right' ? 'end' : align === 'center' ? 'middle' : 'start';
+        const lineEnd = align === 'right' ? [pillX + pillW, ly] : align === 'center' ? [lx, pillY + pillH] : [pillX, ly];
+        const pts = elbow ? [anchor, elbow, lineEnd] : [anchor, lineEnd];
+        const d = pts.map(([x, y], idx) => `${idx ? 'L' : 'M'}${Math.round(x * 10) / 10} ${Math.round(y * 10) / 10}`).join('');
+        const dotColor = ISO_TINT_SWATCHES[tone] || tone || '#1d4ed8';
+        return `<g class="iso-callout">`
+          + `<path class="iso-callout-line" d="${d}"/>`
+          + `<circle class="iso-callout-dot" cx="${Math.round(ax * 10) / 10}" cy="${Math.round(ay * 10) / 10}" r="4.5" style="fill:${escapeXml(dotColor)}"/>`
+          + `<rect class="iso-callout-pill" x="${Math.round(pillX * 10) / 10}" y="${Math.round(pillY * 10) / 10}" width="${pillW}" height="${pillH}" rx="6"/>`
+          + `<text class="iso-callout-text" x="${Math.round(textX * 10) / 10}" y="${Math.round(ly * 10) / 10}" text-anchor="${textAnchor}" dominant-baseline="central">${escapeXml(label)}</text>`
+          + `</g>`;
+      }
+
+      // 输出适配 1240px 标书画布的完整亮色等轴测 <svg>，自动承载标题区、3D 主体、引出标注层与底部图例。
+      function bidFigureSvg({ width = HTML_DESIGN_WIDTH, height = 827, title = '', subtitle = '', body = [], overlays = [], legend = [], extraCss = '' } = {}) {
+        const w = Math.max(1, Math.round(width));
+        const h = Math.max(1, Math.round(height));
+        const parts = [
+          `<style>${fullCss}${extraCss ? `\n${extraCss}` : ''}</style>`,
+          `<rect x="0" y="0" width="${w}" height="${h}" fill="#ffffff"/>`,
+        ];
+        if (title || subtitle) {
+          parts.push('<g id="layer-header">');
+          if (title) parts.push(`<text class="iso-bid-title" x="48" y="64">${escapeXml(title)}</text>`);
+          if (subtitle) parts.push(`<text class="iso-bid-subtitle" x="48" y="98">${escapeXml(subtitle)}</text>`);
+          parts.push('</g>');
+        }
+        const bodyMarkup = Array.isArray(body) ? body.join('') : String(body || '');
+        parts.push(`<g id="layer-iso">${bodyMarkup}</g>`);
+        const overlayMarkup = Array.isArray(overlays) ? overlays.join('') : String(overlays || '');
+        if (overlayMarkup) parts.push(`<g id="layer-overlays">${overlayMarkup}</g>`);
+        if (Array.isArray(legend) && legend.length) {
+          const swatchW = 20;
+          const gapItem = 32;
+          const items = legend.map((item) => {
+            const label = String(item?.label || '').trim();
+            const color = ISO_TINT_SWATCHES[item?.tint] || item?.color || '#475569';
+            const itemW = swatchW + 10 + Math.ceil(estimateBidTextWidth(label, 21));
+            return { label, color, itemW };
+          }).filter((item) => item.label);
+          if (items.length) {
+            const maxRowW = w - 96;
+            const rows = [];
+            let currentRow = [];
+            let currentW = 0;
+            for (const item of items) {
+              const nextW = currentRow.length ? currentW + gapItem + item.itemW : item.itemW;
+              if (currentRow.length && nextW > maxRowW) {
+                rows.push({ items: currentRow, width: currentW });
+                currentRow = [item];
+                currentW = item.itemW;
+              } else {
+                currentRow.push(item);
+                currentW = nextW;
+              }
+            }
+            if (currentRow.length) rows.push({ items: currentRow, width: currentW });
+            const rowStep = 34;
+            const firstRowY = h - 38 - (rows.length - 1) * rowStep;
+            const legendParts = [`<line x1="48" y1="${firstRowY - 24}" x2="${w - 48}" y2="${firstRowY - 24}" stroke="#e2e8f0" stroke-width="1"/>`];
+            rows.forEach((row, rIdx) => {
+              let cursorX = Math.max(48, Math.round((w - row.width) / 2));
+              const legendY = firstRowY + rIdx * rowStep;
+              for (const item of row.items) {
+                legendParts.push(`<rect x="${cursorX}" y="${legendY - 8}" width="${swatchW}" height="16" rx="3" fill="${escapeXml(item.color)}" fill-opacity="0.22" stroke="${escapeXml(item.color)}" stroke-width="1.5"/>`);
+                legendParts.push(`<text class="iso-legend-text" x="${cursorX + swatchW + 10}" y="${legendY}" dominant-baseline="central">${escapeXml(item.label)}</text>`);
+                cursorX += item.itemW + gapItem;
+              }
+            });
+            parts.push(`<g id="layer-legend">${legendParts.join('')}</g>`);
+          }
+        }
+        return `<svg xmlns="http://www.w3.org/2000/svg" class="iso-svg iso" data-theme="light" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}">${parts.join('')}</svg>`;
+      }
+
+      return Object.freeze({ ...rawKit, calloutSvg, bidFigureSvg, ISO_TINT_SWATCHES });
+    });
+  }
+  return cachedBidIsoKitPromise;
+}
+
+// 判断整段脚本是否本身就是一个独立函数表达式（而非开头带辅助函数声明的普通函数体）。
+function isStandaloneFunctionExpression(source) {
+  if (!/^(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/.test(source)) return false;
+  try {
+    new vm.Script(`(${source})`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// 在隔离 VM 上下文中执行 Anatomy iso-kit 构图脚本，编译输出纯静态 <svg> 源码。
+async function compileIsoScriptToSvg(scriptSource, width, height) {
+  const source = String(scriptSource || '').trim().replace(/;+\s*$/, '');
+  if (!source) throw new Error('Anatomy 等轴测脚本不能为空');
+  const kit = await getBidIsoKit();
+  // 兼容模型直接写函数体（含开头定义辅助函数）或外包 function(kit, width, height){...} / (kit, width, height) => {...}。
+  const wrapped = isStandaloneFunctionExpression(source)
+    ? `('use strict', (${source}))(kit, width, height)`
+    : `(function(kit, width, height) {\n'use strict';\n${source}\n})(kit, width, height)`;
+  let output;
+  try {
+    output = vm.runInNewContext(wrapped, {
+      kit,
+      width,
+      height,
+      Math,
+      Array,
+      Object,
+      Number,
+      String,
+      Boolean,
+      JSON,
+      Map,
+      Set,
+    }, {
+      timeout: ISO_SCRIPT_TIMEOUT_MS,
+      filename: 'anatomy-iso-figure.js',
+    });
+  } catch (error) {
+    throw new Error(`Anatomy 等轴测脚本执行失败：${error.message}`);
+  }
+  if (typeof output !== 'string' || !/<svg[\s>]/i.test(output) || !/<\/svg>/i.test(output)) {
+    throw new Error('Anatomy 等轴测脚本必须返回完整的 <svg>…</svg> 字符串（建议调用 kit.bidFigureSvg(...)）');
+  }
+  return output;
+}
+
+// 写入临时 HTML 文件并加载渲染页面；加载期间响应暂停。
 async function loadHtmlDocument(win, html, timeoutMs, options = {}) {
   throwIfPaused(options);
   const tempDir = path.join(os.tmpdir(), 'yibiao-local-image-render');
@@ -670,63 +1122,78 @@ async function withTimeout(promise, timeoutMs, message) {
   }
 }
 
-// 创建本地图片渲染服务。
+// 创建本地 Coding 转图服务（HTML 与 SVG 共用并发池）。
 function createLocalImageRenderService({ configStore } = {}) {
-  const runMermaid = createConcurrencyPool(() => clampConcurrency(
-    configStore?.load?.()?.components?.mermaid_concurrency_limit,
-    DEFAULT_COMPONENT_CONCURRENCY,
-  ));
-  const runHtml = createConcurrencyPool(() => clampConcurrency(
-    configStore?.load?.()?.components?.html_concurrency_limit,
+  const runCodingImage = createConcurrencyPool(() => clampConcurrency(
+    configStore?.load?.()?.components?.coding_image_concurrency_limit,
     DEFAULT_COMPONENT_CONCURRENCY,
   ));
 
-  // 本地渲染 Mermaid 为 PNG。
-  async function renderMermaidToPng(code, options = {}) {
-    return runMermaid(async () => {
-      throwIfPaused(options, 'Mermaid 转图已暂停');
-      const mermaidScriptPath = resolveMermaidBrowserScript();
-      const mermaidScriptUrl = pathToFileURL(mermaidScriptPath).href;
-      const html = buildMermaidDocument(code, mermaidScriptUrl);
-      const win = createRenderWindow(WORD_FRIENDLY_RENDER_WIDTH, 480);
+  // 按固定画布渲染 SVG 为 PNG，开启 checkLayout 时执行 Coding 绘图优化体检。
+  async function renderSvgToPng(svgSource, options = {}) {
+    return runCodingImage(async () => {
+      throwIfPaused(options, 'SVG 转图已暂停');
+      const width = HTML_DESIGN_WIDTH;
+      const height = CODING_FRAME_HEIGHTS[options.frameSize];
+      if (!height) throw new Error(`SVG 配图画框比例无效：${options.frameSize || '空'}`);
+      const documentHtml = buildSvgDocument(svgSource, width, height);
+      const win = createRenderWindow(width, height);
       try {
         await withTimeout(
-          loadHtmlDocument(win, html, MERMAID_RENDER_TIMEOUT_MS, options),
-          MERMAID_RENDER_TIMEOUT_MS,
-          'Mermaid 页面加载超时',
+          loadHtmlDocument(win, documentHtml, CODING_RENDER_TIMEOUT_MS, options),
+          CODING_RENDER_TIMEOUT_MS,
+          'SVG 页面加载超时',
         );
-        // 先给足够视口，让 SVG 按固有尺寸排版后再量内容包围盒。
-        await setDeviceMetrics(win.webContents, WORD_FRIENDLY_RENDER_WIDTH, 1200);
-        const ready = await withTimeout((async () => {
-          const started = Date.now();
-          while (Date.now() - started < MERMAID_RENDER_TIMEOUT_MS) {
-            throwIfPaused(options, 'Mermaid 转图已暂停');
-            const state = await win.webContents.executeJavaScript(`({
-              ready: Boolean(window.__yibiaoMermaidReady),
-              error: String(window.__yibiaoMermaidError || ''),
-            })`, true);
-            if (state.ready) return state;
-            await delay(PAUSE_POLL_MS);
-          }
-          throw new Error('Mermaid 渲染超时');
-        })(), MERMAID_RENDER_TIMEOUT_MS, 'Mermaid 渲染超时');
-        if (ready.error) throw new Error(ready.error);
-        const metrics = await waitForLayoutReady(win.webContents, MERMAID_RENDER_TIMEOUT_MS, 1, {
+        throwIfPaused(options, 'SVG 转图已暂停');
+        await setDeviceMetrics(win.webContents, width, height);
+        const svgError = await win.webContents.executeJavaScript('String(window.__yibiaoSvgError || "")', true);
+        if (svgError) throw new Error(svgError);
+        await withTimeout(
+          waitForLayoutReady(win.webContents, CODING_RENDER_TIMEOUT_MS, width, options),
+          CODING_RENDER_TIMEOUT_MS,
+          'SVG 布局等待超时',
+        );
+        const layoutIssues = options.checkLayout === false ? [] : await probeSvgLayoutIssues(win.webContents, width, height);
+        throwIfPaused(options, 'SVG 转图已暂停');
+        const captured = await captureFullContent(win.webContents, width, height, {
           ...options,
-          contentOnly: true,
+          captureScale: HTML_CAPTURE_SCALE,
         });
-        // 按内容包围盒截图，不强制铺满 680；过宽已在页面内等比缩小。
-        const rawWidth = Math.ceil(metrics.width || 0);
-        const rawHeight = Math.ceil(metrics.height || 0);
-        if (rawWidth < 24 || rawHeight < 24) {
-          throw new Error(`Mermaid 内容尺寸异常（${rawWidth}x${rawHeight}），可能未正确渲染`);
-        }
-        const width = Math.min(WORD_FRIENDLY_RENDER_WIDTH, Math.max(1, rawWidth));
-        const height = Math.max(1, rawHeight);
-        return await captureFullContent(win.webContents, width, height, {
-          ...options,
-          captureScale: MERMAID_CAPTURE_SCALE,
+        return { ...captured, layout_issues: layoutIssues };
+      } finally {
+        destroyWindow(win);
+      }
+    });
+  }
+
+  // 按指定像素尺寸精确渲染 SVG，供开发者版面预算测试使用。
+  async function renderExactSvgToPng({ svg, width, height, scale = 2 } = {}, options = {}) {
+    return runCodingImage(async () => {
+      throwIfPaused(options, 'SVG 转图已暂停');
+      const safeWidth = Math.max(1, Math.round(Number(width) || 1));
+      const safeHeight = Math.max(1, Math.round(Number(height) || 1));
+      const captureScale = Math.max(1, Math.round(Number(scale) || 2));
+      const documentHtml = buildSvgDocument(svg, safeWidth, safeHeight);
+      const win = createRenderWindow(safeWidth, safeHeight);
+      try {
+        await withTimeout(
+          loadHtmlDocument(win, documentHtml, CODING_RENDER_TIMEOUT_MS, options),
+          CODING_RENDER_TIMEOUT_MS,
+          'SVG 页面加载超时',
+        );
+        throwIfPaused(options, 'SVG 转图已暂停');
+        await setDeviceMetrics(win.webContents, safeWidth, safeHeight, captureScale);
+        const svgError = await win.webContents.executeJavaScript('String(window.__yibiaoSvgError || "")', true);
+        if (svgError) throw new Error(svgError);
+        await delay(LAYOUT_SETTLE_MS);
+        throwIfPaused(options, 'SVG 转图已暂停');
+        const buffer = await captureClip(win.webContents, {
+          x: 0,
+          y: 0,
+          width: safeWidth,
+          height: safeHeight,
         });
+        return getPngResult(buffer, safeWidth * captureScale, safeHeight * captureScale);
       } finally {
         destroyWindow(win);
       }
@@ -735,23 +1202,23 @@ function createLocalImageRenderService({ configStore } = {}) {
 
   // 只做 HTML 渲染和布局质检，不生成 PNG
   async function probeHtmlLayoutOnly(html, options = {}) {
-    return runHtml(async () => {
+    return runCodingImage(async () => {
       throwIfPaused(options, 'HTML 质检已暂停');
       const width = HTML_DESIGN_WIDTH;
-      const height = HTML_FRAME_HEIGHTS[options.frameSize];
+      const height = CODING_FRAME_HEIGHTS[options.frameSize];
       const documentHtml = buildHtmlDocument(html, height);
       const win = createRenderWindow(width, height);
       try {
         await withTimeout(
-          loadHtmlDocument(win, documentHtml, HTML_RENDER_TIMEOUT_MS, options),
-          HTML_RENDER_TIMEOUT_MS,
+          loadHtmlDocument(win, documentHtml, CODING_RENDER_TIMEOUT_MS, options),
+          CODING_RENDER_TIMEOUT_MS,
           'HTML 页面加载超时',
         );
         throwIfPaused(options, 'HTML 质检已暂停');
         await setDeviceMetrics(win.webContents, width, height);
         await withTimeout(
-          waitForLayoutReady(win.webContents, HTML_RENDER_TIMEOUT_MS, HTML_DESIGN_WIDTH, options),
-          HTML_RENDER_TIMEOUT_MS,
+          waitForLayoutReady(win.webContents, CODING_RENDER_TIMEOUT_MS, HTML_DESIGN_WIDTH, options),
+          CODING_RENDER_TIMEOUT_MS,
           'HTML 布局等待超时',
         );
         const layoutIssues = await probeHtmlLayoutIssues(win.webContents);
@@ -764,24 +1231,24 @@ function createLocalImageRenderService({ configStore } = {}) {
 
   // 按固定画布截图，溢出通过 layout_issues 反馈，不扩展截图或缩小内容。
   async function renderHtmlToPng(html, options = {}) {
-    return runHtml(async () => {
+    return runCodingImage(async () => {
       throwIfPaused(options, 'HTML 转图已暂停');
       const width = HTML_DESIGN_WIDTH;
-      const height = HTML_FRAME_HEIGHTS[options.frameSize];
+      const height = CODING_FRAME_HEIGHTS[options.frameSize];
       const documentHtml = buildHtmlDocument(html, height);
       const win = createRenderWindow(width, height);
       try {
         await withTimeout(
-          loadHtmlDocument(win, documentHtml, HTML_RENDER_TIMEOUT_MS, options),
-          HTML_RENDER_TIMEOUT_MS,
+          loadHtmlDocument(win, documentHtml, CODING_RENDER_TIMEOUT_MS, options),
+          CODING_RENDER_TIMEOUT_MS,
           'HTML 页面加载超时',
         );
         throwIfPaused(options, 'HTML 转图已暂停');
         // 布局和截图使用相同视口，避免百分比或视口单位在截图时发生重排。
         await setDeviceMetrics(win.webContents, width, height);
         await withTimeout(
-          waitForLayoutReady(win.webContents, HTML_RENDER_TIMEOUT_MS, HTML_DESIGN_WIDTH, options),
-          HTML_RENDER_TIMEOUT_MS,
+          waitForLayoutReady(win.webContents, CODING_RENDER_TIMEOUT_MS, HTML_DESIGN_WIDTH, options),
+          CODING_RENDER_TIMEOUT_MS,
           'HTML 布局等待超时',
         );
         // 正文可关闭二次优化；其他调用默认保留现有布局检测。
@@ -799,7 +1266,7 @@ function createLocalImageRenderService({ configStore } = {}) {
   }
 
   async function renderExactHtmlToPng({ html, width, height, scale = 2 } = {}, options = {}) {
-    return runHtml(async () => {
+    return runCodingImage(async () => {
       throwIfPaused(options, 'HTML 转图已暂停');
       const safeWidth = Math.max(1, Math.round(Number(width) || 1));
       const safeHeight = Math.max(1, Math.round(Number(height) || 1));
@@ -808,8 +1275,8 @@ function createLocalImageRenderService({ configStore } = {}) {
       const win = createRenderWindow(safeWidth, safeHeight);
       try {
         await withTimeout(
-          loadHtmlDocument(win, documentHtml, HTML_RENDER_TIMEOUT_MS, options),
-          HTML_RENDER_TIMEOUT_MS,
+          loadHtmlDocument(win, documentHtml, CODING_RENDER_TIMEOUT_MS, options),
+          CODING_RENDER_TIMEOUT_MS,
           'HTML 页面加载超时',
         );
         throwIfPaused(options, 'HTML 转图已暂停');
@@ -829,12 +1296,67 @@ function createLocalImageRenderService({ configStore } = {}) {
     });
   }
 
+  // 离屏运行 @antv/infographic 引擎渲染信息图 DSL（纯本地字体与图标字典，无外网请求）。
+  async function renderInfographicToPng(dslSource, options = {}) {
+    return runCodingImage(async () => {
+      throwIfPaused(options, 'Infographic 转图已暂停');
+      const width = HTML_DESIGN_WIDTH;
+      const height = CODING_FRAME_HEIGHTS[options.frameSize];
+      if (!height) throw new Error(`Infographic 配图画框比例无效：${options.frameSize || '空'}`);
+      const dsl = String(dslSource || '').trim();
+      if (!dsl) throw new Error('Infographic DSL 源码不能为空');
+      if (/\bref:(?:remote|url|search):/i.test(dsl)) {
+        throw new Error('Infographic 源码禁止引用外网资源（ref:remote/url/search），请使用内置离线图标名称');
+      }
+      const shellHtml = buildInfographicShellDocument(width, height);
+      const win = createRenderWindow(width, height);
+      try {
+        await withTimeout(
+          loadHtmlDocument(win, shellHtml, CODING_RENDER_TIMEOUT_MS, options),
+          CODING_RENDER_TIMEOUT_MS,
+          'Infographic 页面加载超时',
+        );
+        throwIfPaused(options, 'Infographic 转图已暂停');
+        await setDeviceMetrics(win.webContents, width, height);
+        await win.webContents.executeJavaScript(getInfographicBundleSource(), true);
+        throwIfPaused(options, 'Infographic 转图已暂停');
+        const rendered = await withTimeout(
+          win.webContents.executeJavaScript(buildInfographicRenderScript(dsl, width, height), true),
+          INFOGRAPHIC_RENDER_WAIT_MS + 5000,
+          'Infographic 渲染等待超时',
+        );
+        if (rendered?.error) throw new Error(rendered.error);
+        await delay(LAYOUT_SETTLE_MS);
+        throwIfPaused(options, 'Infographic 转图已暂停');
+        const captured = await captureFullContent(win.webContents, width, height, {
+          ...options,
+          captureScale: HTML_CAPTURE_SCALE,
+        });
+        return { ...captured, layout_issues: [] };
+      } finally {
+        destroyWindow(win);
+      }
+    });
+  }
+
+  // 先在本地 VM 编译 Anatomy iso-kit 等轴测脚本为纯 SVG，再复用 SVG 渲染与 Coding 绘图优化体检。
+  async function renderIsoScriptToPng(scriptSource, options = {}) {
+    throwIfPaused(options, 'Anatomy 转图已暂停');
+    const width = HTML_DESIGN_WIDTH;
+    const height = CODING_FRAME_HEIGHTS[options.frameSize];
+    if (!height) throw new Error(`Anatomy 配图画框比例无效：${options.frameSize || '空'}`);
+    const svg = await compileIsoScriptToSvg(scriptSource, width, height);
+    return renderSvgToPng(svg, options);
+  }
+
   return {
-    renderMermaidToPng,
+    renderSvgToPng,
+    renderInfographicToPng,
+    renderIsoScriptToPng,
+    renderExactSvgToPng,
     renderHtmlToPng,
     renderExactHtmlToPng,
     probeHtmlLayoutOnly,
-    wordFriendlyRenderWidth: WORD_FRIENDLY_RENDER_WIDTH,
     htmlDesignWidth: HTML_DESIGN_WIDTH,
   };
 }
@@ -854,12 +1376,12 @@ function getLocalImageRenderService() {
 }
 
 module.exports = {
+  CODING_FRAME_HEIGHTS,
   HTML_CAPTURE_SCALE,
   HTML_DESIGN_WIDTH,
   HTML_MAX_DESIGN_HEIGHT,
-  WORD_FRIENDLY_RENDER_WIDTH,
   createLocalImageRenderService,
   getLocalImageRenderService,
   initLocalImageRenderService,
-  __test__: { buildHtmlLayoutProbeScript },
+  __test__: { buildHtmlLayoutProbeScript, buildSvgLayoutProbeScript, compileIsoScriptToSvg },
 };

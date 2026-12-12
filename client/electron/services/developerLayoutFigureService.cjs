@@ -7,46 +7,29 @@ const { getLocalImageRenderService, HTML_DESIGN_WIDTH } = require('./localImageR
  * 开发者版面预算测试专用的配图生成。
  *
  * 与正式链路的区别只有一个：画框比例由版面预算先定死，生成环节负责把图**做成这个比例**，
- * 而不是先生成再想办法塞进去。html 图因此按目标高宽比精确截图，mermaid 和 AI 图
+ * 而不是先生成再想办法塞进去。html 和 svg 图按目标高宽比精确截图，AI 图
  * 交给 C# 侧按画框居中裁切。
  *
  * 产物落在独立的工作区目录，不与模板样张资源混在一起。
  */
 const DEVELOPER_FIGURE_ASSET_ROOT = 'developer-layout-assets';
 
-/**
- * 画框是宽还是高，决定 mermaid 该往哪个方向铺。
- * 渲染器是按画框比例居中裁切的，方向选错就会把两侧内容切掉，
- * 所以方向必须跟着版面预算给的比例走。
- */
-function resolveFlowDirection(aspectWidth, aspectHeight) {
-  const ratio = aspectWidth / aspectHeight;
-  if (ratio >= 1.3) return { code: 'LR', label: '从左到右横向铺陈' };
-  if (ratio <= 0.85) return { code: 'TD', label: '从上到下纵向铺陈' };
-  return { code: 'TD', label: '从上到下，层级尽量均衡，接近方形' };
-}
+/** SVG 矢量图按版面预算定死 viewBox 尺寸，直接精确渲染。 */
+function buildSvgPrompt(prompt, caption, width, height) {
+  return `阅读并理解以下配图要求，用纯 SVG 绘制一张专业工程矢量图。
 
-/** mermaid 一次渲染的最大节点数说明与正式链路保持一致，避免图过密看不清。 */
-function buildMermaidMessages(prompt, caption, direction) {
-  return [
-    {
-      role: 'system',
-      content: `你是投标技术方案 Mermaid 图生成助手。
+图题：${caption || '矢量示意图'}
 
-要求：
-1. 只返回 JSON，不要输出解释或 Markdown。
-2. 只能使用 flowchart TD/TB/LR/RL/BT 语法，不得使用 graph 别名。
-2.1 本次必须使用 flowchart ${direction.code}：图会按固定画框比例裁切，${direction.label}才不会被切掉内容。
-3. 中文节点标签写成 A["中文标签"]。
-4. 不使用 & 多节点连接简写，不使用分号，每行只写一个语句。
-5. 节点不超过 12 个，单个节点文字不超过 16 个汉字。
-6. code 不包含 Markdown 代码围栏。`,
-    },
-    {
-      role: 'user',
-      content: `图题：${caption || '流程图'}\n\n配图要求：\n${prompt}\n\n请返回：\n{\n  "code": "flowchart ${direction.code}..."\n}`,
-    },
-  ];
+配图要求：
+${prompt}
+
+硬性尺寸要求：
+- 根节点必须是 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">…</svg>，四周留约 40px 安全边距。
+- 按这个宽高比组织构图：${width > height ? '横向铺陈，图形与流程沿水平方向展开' : width < height ? '纵向铺陈，分层或节点自上而下展开' : '方形构图，结构均衡居中'}。
+- 禁止用仅含标题的等大空白矩形网格敷衍，要求通过真实轮廓、节点、连线箭头、分层或矢量插画充分铺满主体空间。
+- 文字使用无衬线中文字体，字号不小于 22px，长文本用 <tspan> 手动换行，不重叠、不越界；不使用 <script> 或外部资源。
+
+只返回完整独立的 SVG 文档，不要 HTML 外壳、解释文字或 Markdown 代码围栏。`;
 }
 
 /**
@@ -86,9 +69,10 @@ function stripHtmlFence(value) {
   return (fenced ? fenced[1] : text).trim();
 }
 
-function normalizeMermaidResult(value) {
-  const code = String(value?.code || '').trim();
-  return { code: code.replace(/^```(?:mermaid)?\s*|\s*```$/g, '').trim() };
+function stripSvgFence(value) {
+  const text = String(value || '').trim();
+  const fenced = text.match(/```(?:svg|xml)?\s*([\s\S]*?)```/i);
+  return (fenced ? fenced[1] : text).trim();
 }
 
 function createDeveloperLayoutFigureService({ app, aiService, localImageRenderService = null }) {
@@ -139,28 +123,24 @@ function createDeveloperLayoutFigureService({ app, aiService, localImageRenderSe
     return `assets/${fileName}`;
   }
 
-  async function renderMermaid({ id, prompt, caption, aspectWidth, aspectHeight }) {
-    const direction = resolveFlowDirection(aspectWidth, aspectHeight);
-    const generated = await aiService.collectJsonResponse({
-      messages: buildMermaidMessages(prompt, caption, direction),
-      logTitle: `版面测试-Mermaid-${id}`,
-      progressLabel: 'Mermaid 配图生成',
-      failureMessage: '模型返回的 Mermaid 配图格式无效',
-      normalizer: normalizeMermaidResult,
-      validator: (result) => {
-        if (!result.code) throw new Error('Mermaid code 为空');
-        if (!/^flowchart\s+(TD|TB|LR|RL|BT)\b/i.test(result.code)) {
-          throw new Error('只支持 flowchart TD/TB/LR/RL/BT');
-        }
-      },
+  async function renderSvg({ id, prompt, caption, aspectWidth, aspectHeight }) {
+    const width = HTML_DESIGN_WIDTH;
+    const height = Math.max(1, Math.round(width * (aspectHeight / aspectWidth)));
+    const answer = await aiService.chat({
+      messages: [{ role: 'user', content: buildSvgPrompt(prompt, caption, width, height) }],
+      logTitle: `版面测试-SVG图-${id}`,
     });
-    const rendered = await renderService().renderMermaidToPng(generated.code);
-    if (!rendered?.buffer?.length) throw new Error('Mermaid 本地转图失败');
+    const svg = stripSvgFence(answer);
+    if (!/<svg[\s>]/i.test(svg) || !/<\/svg>/i.test(svg)) {
+      throw new Error('模型未返回可渲染的 SVG');
+    }
+    const rendered = await renderService().renderExactSvgToPng({ svg, width, height, scale: 2 });
+    if (!rendered?.buffer?.length) throw new Error('SVG 本地转图失败');
     return {
       assetRef: writeAsset(id, rendered.buffer),
       width: rendered.width,
       height: rendered.height,
-      source: generated.code,
+      source: svg,
     };
   }
 
@@ -219,8 +199,8 @@ function createDeveloperLayoutFigureService({ app, aiService, localImageRenderSe
     if (!request.prompt) throw new Error('配图提示词为空');
 
     const started = Date.now();
-    const result = payload.generation === 'mermaid'
-      ? await renderMermaid(request)
+    const result = payload.generation === 'svgImage'
+      ? await renderSvg(request)
       : payload.generation === 'htmlImage'
         ? await renderHtml(request)
         : payload.generation === 'aiImage'
