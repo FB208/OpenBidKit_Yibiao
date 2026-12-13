@@ -1,0 +1,36 @@
+{
+  "version": "v2.34.1",
+  "name": "v2.34.1",
+  "body": "## 更新内容\n\n- 引入SVG生图框架，移除mermaid，大改配图逻辑 (f481f169)\n- 移除 Agent 失败诊断异常日志上传功能 (5a20175b)\n- 优化管理端 (3c2541a2)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.33.3...v2.34.1\n",
+  "released_at": "2026-12-12T09:59:23+08:00",
+  "files": [
+    {
+      "name": "Yibiao-2.34.1-mac-arm64.dmg",
+      "size": 283964965
+    },
+    {
+      "name": "Yibiao-2.34.1-mac-arm64.zip",
+      "size": 273469571
+    },
+    {
+      "name": "Yibiao-2.34.1-mac-x64.dmg",
+      "size": 296578049
+    },
+    {
+      "name": "Yibiao-2.34.1-mac-x64.zip",
+      "size": 285904416
+    },
+    {
+      "name": "Yibiao-2.34.1-win-x64.exe",
+      "size": 226815746
+    },
+    {
+      "name": "Yibiao-2.34.1-win-x64.msi",
+      "size": 239398024
+    },
+    {
+      "name": "Yibiao-2.34.1-win-x64.zip",
+      "size": 308151106
+    }
+  ]
+}
