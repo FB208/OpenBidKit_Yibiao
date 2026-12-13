@@ -1,0 +1,43 @@
+name: Prepare MuPDF converter
+description: 按平台和架构恢复转换器，未精确命中缓存时从源码构建
+inputs:
+  platform:
+    description: Node 平台名，win32 或 darwin
+    required: true
+  arch:
+    description: 目标架构，x64 或 arm64
+    required: true
+outputs:
+  cache-hit:
+    description: 是否精确命中当前构建的缓存
+    value: ${{ steps.cache.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - name: Cache mutool
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: client/vendor/mutool/${{ inputs.platform }}-${{ inputs.arch }}
+        key: mutool-${{ runner.os }}-${{ inputs.platform }}-${{ inputs.arch }}-${{ hashFiles('client/scripts/prepare-mutool.cjs', 'client/scripts/mutool-docx-half-points.patch', '.github/actions/prepare-mutool/action.yml') }}
+
+    - name: Build mutool on cache miss
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: client
+      env:
+        PLATFORM: ${{ inputs.platform }}
+        ARCH: ${{ inputs.arch }}
+      run: node scripts/prepare-mutool.cjs --platform "$PLATFORM" --arch "$ARCH"
+
+    # 缓存恢复和首次编译都必须得到可启动的程序，否则停止打包。
+    - name: Check mutool executable
+      shell: bash
+      working-directory: client
+      env:
+        PLATFORM: ${{ inputs.platform }}
+        ARCH: ${{ inputs.arch }}
+      run: |
+        binary="vendor/mutool/$PLATFORM-$ARCH/mutool"
+        if [ "$PLATFORM" = win32 ]; then binary="$binary.exe"; fi
+        "$binary" -v

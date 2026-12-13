@@ -516,6 +516,7 @@ export interface TechnicalPlanTenderSourceFile {
   contentHash: string;
   parserLabel?: string;
   sourceDocxPath?: string;
+  pdfHasTextLayer?: boolean;
   importedAt?: string;
   updatedAt: string;
 }

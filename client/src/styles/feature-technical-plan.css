@@ -196,7 +196,12 @@
   transition: border-color var(--yb-duration-fast) ease, background-color var(--yb-duration-fast) ease, box-shadow var(--yb-duration-fast) ease;
 }
 
-.generation-settings-option:hover {
+.generation-settings-option:has(input[disabled]) {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.generation-settings-option:not(:has(input:disabled)):hover {
   border-color: rgba(33, 116, 253, 0.32);
   background: rgba(247, 250, 255, 0.98);
 }

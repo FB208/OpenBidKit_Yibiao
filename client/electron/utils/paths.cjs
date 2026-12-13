@@ -214,6 +214,12 @@ function getOpenXmlJobDir(app, jobId) {
   return path.join(getOpenXmlJobsDir(app), String(jobId || ''));
 }
 
+/** 定位当前架构随包分发的 PDF 转 Word 工具。 */
+function getBundledMutoolPath(app) {
+  const root = app.isPackaged ? process.resourcesPath : path.join(__dirname, '..', '..', 'vendor');
+  return path.join(root, 'mutool', getPlatformArchKey(), process.platform === 'win32' ? 'mutool.exe' : 'mutool');
+}
+
 /** 开发时编译用的助手工程路径。 */
 function getOpenXmlHelperProjectPath() {
   return path.join(__dirname, '..', '..', '..', 'openxmlhelper', 'src', 'OpenXmlHelper', 'OpenXmlHelper.csproj');
@@ -272,6 +278,7 @@ module.exports = {
   getBlindCheckTenderDir,
   getBundledAgentToolsBinDir,
   getBundledDiagnosisSourceDir,
+  getBundledMutoolPath,
   getBundledOpenXmlHelperDir,
   getBundledOpenXmlHelperPath,
   getDependenciesDir,

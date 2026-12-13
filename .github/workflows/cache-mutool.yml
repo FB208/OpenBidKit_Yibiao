@@ -1,0 +1,40 @@
+name: Cache MuPDF converter
+
+# 不同版本标签不能互读缓存，由默认分支在构建输入变化时生成共享产物。
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'client/scripts/prepare-mutool.cjs'
+      - 'client/scripts/mutool-docx-half-points.patch'
+      - '.github/actions/prepare-mutool/action.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  cache-mutool:
+    name: Cache mutool ${{ matrix.platform }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            platform: win32
+            arch: x64
+          - runner: macos-15-intel
+            platform: darwin
+            arch: x64
+          - runner: macos-15
+            platform: darwin
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: ./.github/actions/prepare-mutool
+        with:
+          platform: ${{ matrix.platform }}
+          arch: ${{ matrix.arch }}

@@ -21,6 +21,7 @@ interface GenerationSettingsPageProps {
   onActiveTabChange: (tab: GenerationSettingsTab) => void;
   originalPlanFile: TechnicalPlanOriginalPlanFile | null;
   outlineMode: OutlineMode;
+  businessBlockedByPdf: boolean;
   outlineModeRequiresRegeneration: boolean;
   outlineExpansionMode: OutlineExpansionMode;
   outlineWordControlOptions: OutlineWordControlOptions;
@@ -230,11 +231,13 @@ function normalizeGlobalFactsMode(value: GlobalFactsMode | undefined): GlobalFac
 }
 
 // 汇总生成前配置，并管理已有方案与参考知识库。
+/** 按招标原件可用性限制包含商务标的生成范围。 */
 function GenerationSettingsPage({
   activeTab,
   onActiveTabChange,
   originalPlanFile,
   outlineMode,
+  businessBlockedByPdf,
   outlineModeRequiresRegeneration,
   outlineExpansionMode,
   outlineWordControlOptions,
@@ -850,6 +853,7 @@ function GenerationSettingsPage({
                     type="radio"
                     name="technical-plan-outline-mode"
                     value={option.value}
+                    disabled={businessBlockedByPdf && option.value !== 'standalone-technical'}
                     checked={outlineMode === option.value}
                     onChange={() => void saveOutlineMode(option.value)}
                   />
@@ -858,11 +862,13 @@ function GenerationSettingsPage({
                 </label>
               ))}
               <div className="generation-settings-option-status" role="status" aria-live="polite">
-                {outlineModeBusy
-                  ? '正在保存生成范围...'
-                  : outlineModeRequiresRegeneration
-                    ? '生成范围已改变，当前目录和正文仍保留原结果，重新生成目录后生效。'
-                    : ''}
+                {businessBlockedByPdf
+                  ? 'PDF 未检测到有效文字层，且没有可用的 Word 原件。请上传 Word 原件或文字版 PDF。'
+                  : outlineModeBusy
+                    ? '正在保存生成范围...'
+                    : outlineModeRequiresRegeneration
+                      ? '生成范围已改变，当前目录和正文仍保留原结果，重新生成目录后生效。'
+                      : ''}
               </div>
             </fieldset>
           ) : activeTab === 'existing-plan' ? (

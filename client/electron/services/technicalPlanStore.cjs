@@ -883,6 +883,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     }
   }
 
+  // 读取原件关联和 PDF 原始文字层状态。
   function loadTenderSourceFiles(meta = readMetaRow()) {
     const sourceFiles = safeJsonParse(meta.tender_files_json, []);
     if (Array.isArray(sourceFiles) && sourceFiles.length) {
@@ -893,6 +894,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
         markdownChars: Number(file.markdownChars || 0),
         contentHash: String(file.contentHash || ''),
         parserLabel: file.parserLabel ? String(file.parserLabel) : undefined,
+        pdfHasTextLayer: file.pdfHasTextLayer,
         sourceDocxPath: file.sourceDocxPath ? String(file.sourceDocxPath) : undefined,
         importedAt: file.importedAt ? String(file.importedAt) : undefined,
         updatedAt: file.updatedAt ? String(file.updatedAt) : meta.updated_at,
@@ -957,6 +959,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     return fs.readFileSync(filePath, 'utf-8');
   }
 
+  // 保存单份正文及其原件信息。
   function writeTenderSourceMarkdown(source, index) {
     const markdown = String(source?.file_content || '').trim();
     const fileName = source?.file_name || '招标文件';
@@ -972,6 +975,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       markdownChars: markdown.length,
       contentHash: stableHash(markdown),
       parserLabel: source?.parser_label || undefined,
+      pdfHasTextLayer: source.pdfHasTextLayer,
       sourceDocxPath: sourceDocxPath || undefined,
       importedAt: now(),
       updatedAt: now(),
@@ -2422,6 +2426,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     }
   }
 
+  // 去重后整批预转换，成功后才取消旧任务并更新项目。
   async function importTenderDocument(filePaths, options = {}) {
     if (!fileService?.importDocument) {
       throw new Error('文件导入服务尚未初始化');
@@ -2444,6 +2449,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
         file_name: file.fileName,
         parser_label: file.parserLabel,
         content_hash: file.contentHash || stableHash(markdown),
+        pdfHasTextLayer: file.pdfHasTextLayer,
         source_docx_path: file.sourceDocxPath,
       } : null;
     }).filter(Boolean);
@@ -2479,51 +2485,66 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       };
     }
 
-    await runBeforeCommit(options.beforeCommit);
-    clearBidTemplate();
-    cleanupPendingTenderSelection();
-
+    const pdfs = addedDocuments.filter((item) => item.pdfHasTextLayer);
+    const tempDir = pdfs.length ? await fs.promises.mkdtemp(path.join(app.getPath('temp'), 'yibiao-mutool-')) : null;
     const mergedDocuments = [...existingSourceDocuments, ...addedDocuments];
-    pruneTenderOriginals([
-      ...existingSourceDocuments.map((item) => item.source_docx_path),
-      ...addedDocuments.map((item) => item.source_path),
-    ].filter(Boolean), 'import-preflight');
-    for (let index = 0; index < mergedDocuments.length; index += 1) {
-      const item = mergedDocuments[index];
-      const sourcePath = String(item.source_path || '').trim();
-      if (!sourcePath || item.source_docx_path || !fileService?.persistTenderSourceDocx) continue;
-      const sourceId = createTenderSourceId(item.file_name || '未命名文件', String(item.file_content || '').trim(), index);
-      const relativePath = path.join(tenderOriginalsDirRelativePath, `${sourceId}.docx`).replace(/\\/g, '/');
-      const destPath = resolveMarkdownPath(relativePath);
-      const managedRelativePath = getManagedTenderOriginalRelativePath(sourcePath);
-      if (managedRelativePath) {
-        item.source_docx_path = managedRelativePath;
-        tenderOriginalLogger.write('tender-original.persist.reused', { phase: 'import', source_path: sourcePath });
-        continue;
+    try {
+      for (const [index, item] of pdfs.entries()) {
+        item.convertedDocxPath = path.join(tempDir, `${index}.docx`);
+        await fileService.convertTenderPdf(item.source_path, item.convertedDocxPath);
       }
-      tenderOriginalLogger.write('tender-original.persist.started', { phase: 'import', source_path: sourcePath, dest_path: destPath });
-      try {
-        const persisted = filePathKey(sourcePath) === filePathKey(destPath)
-          ? true
-          : await fileService.persistTenderSourceDocx(sourcePath, destPath);
-        if (persisted) item.source_docx_path = relativePath;
-        tenderOriginalLogger.write('tender-original.persist.completed', { phase: 'import', source_path: sourcePath, dest_path: destPath, persisted: Boolean(persisted) });
-      } catch (error) {
-        tenderOriginalLogger.write('tender-original.persist.failed', {
-          phase: 'import',
-          source_path: sourcePath,
-          dest_path: destPath,
-          code: error?.code,
-          syscall: error?.syscall,
-          error: compactLogError(error),
-        });
-        throw new Error(`${item.file_name || '招标文件'}：无法保存 Word 原件，${error.message || error}`);
+
+      await runBeforeCommit(options.beforeCommit);
+      clearBidTemplate();
+      cleanupPendingTenderSelection();
+
+      pruneTenderOriginals([
+        ...existingSourceDocuments.map((item) => item.source_docx_path),
+        ...addedDocuments.map((item) => item.source_path),
+      ].filter(Boolean), 'import-preflight');
+      for (let index = 0; index < mergedDocuments.length; index += 1) {
+        const item = mergedDocuments[index];
+        const sourcePath = item.convertedDocxPath || String(item.source_path || '').trim();
+        if (!sourcePath || item.source_docx_path || !fileService?.persistTenderSourceDocx) continue;
+        const sourceId = createTenderSourceId(item.file_name || '未命名文件', String(item.file_content || '').trim(), index);
+        const relativePath = path.join(tenderOriginalsDirRelativePath, `${sourceId}.docx`).replace(/\\/g, '/');
+        const destPath = resolveMarkdownPath(relativePath);
+        const managedRelativePath = getManagedTenderOriginalRelativePath(sourcePath);
+        if (managedRelativePath) {
+          item.source_docx_path = managedRelativePath;
+          tenderOriginalLogger.write('tender-original.persist.reused', { phase: 'import', source_path: sourcePath });
+          continue;
+        }
+        tenderOriginalLogger.write('tender-original.persist.started', { phase: 'import', source_path: sourcePath, dest_path: destPath });
+        try {
+          const persisted = filePathKey(sourcePath) === filePathKey(destPath)
+            ? true
+            : await fileService.persistTenderSourceDocx(sourcePath, destPath);
+          if (persisted) item.source_docx_path = relativePath;
+          tenderOriginalLogger.write('tender-original.persist.completed', { phase: 'import', source_path: sourcePath, dest_path: destPath, persisted: Boolean(persisted) });
+        } catch (error) {
+          tenderOriginalLogger.write('tender-original.persist.failed', {
+            phase: 'import',
+            source_path: sourcePath,
+            dest_path: destPath,
+            code: error?.code,
+            syscall: error?.syscall,
+            error: compactLogError(error),
+          });
+          throw new Error(`${item.file_name || '招标文件'}：无法保存 Word 原件，${error.message || error}`);
+        }
       }
+    } finally {
+      if (tempDir) await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
     const markdown = combineTenderMarkdown(mergedDocuments.map((item) => item.file_content));
     const fileName = mergedDocuments.length > 1 ? `${mergedDocuments.length} 份招标文件` : mergedDocuments[0].file_name || '未命名文件';
     const parserLabel = mergedDocuments.length > 1 ? null : mergedDocuments[0].parser_label || null;
     const messageParts = [`已解析 ${addedDocuments.length} 份招标文件`];
+    const scans = addedDocuments.filter((item) => item.pdfHasTextLayer === false);
+    if (scans.length) {
+      messageParts.push(`${scans.map((item) => `《${item.file_name}》`).join('、')}未检测到有效文字层，无法提取商务模版，请上传 Word 原件或文字版 PDF`);
+    }
     if (result.fallbackToLocal === true || mergedDocuments.some((item) => item.fallback_to_local)) {
       messageParts.push('当前格式已自动使用本地解析');
     }
@@ -2540,6 +2561,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     });
   }
 
+  // 移除招标文件并保留其余来源的文字层状态。
   async function removeTenderDocument(sourceId, options = {}) {
     const targetId = String(sourceId || '');
     const existingFiles = loadTenderSourceFiles();
@@ -2580,6 +2602,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       file_content: String(readTenderSourceMarkdown(file.id) || '').trim(),
       file_name: file.fileName,
       parser_label: file.parserLabel,
+      pdfHasTextLayer: file.pdfHasTextLayer,
       source_docx_path: file.sourceDocxPath,
     })).filter((item) => item.file_content);
     const markdown = combineTenderMarkdown(sourceFiles.map((item) => item.file_content));

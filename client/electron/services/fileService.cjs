@@ -5,7 +5,7 @@ const AdmZip = require('adm-zip');
 const mimeTypes = require('mime-types');
 const { formatDocumentParseError, isLibreOfficeMissingError, normalizeDocumentParseError } = require('./documentParseErrors.cjs');
 const { compactLogError, createDeveloperLogger, textMetrics } = require('../utils/developerLog.cjs');
-const { getImportedImagesDir } = require('../utils/paths.cjs');
+const { getBundledMutoolPath, getImportedImagesDir } = require('../utils/paths.cjs');
 const { copyFileToWorkspace } = require('../utils/workspaceFile.cjs');
 
 const parserLabels = {
@@ -109,6 +109,7 @@ function summarizeParserForLog(parser, options = {}) {
   };
 }
 
+/** 将招标 PDF 的文字层回调传给本地解析器。 */
 async function parseLocalDocument(filePath, options = {}) {
   const ext = path.extname(filePath).toLowerCase();
 
@@ -121,6 +122,7 @@ async function parseLocalDocument(filePath, options = {}) {
     includeImages: options.preserveImages,
     imageResolver: options.imageResolver,
     onLegacyDocxConverted: options.onLegacyDocxConverted,
+    onPdfTextLayer: options.onPdfTextLayer,
   });
 }
 
@@ -555,9 +557,14 @@ async function parseDocumentWithConfig(app, filePath, config, options = {}) {
     assets,
     imageResolver: createImageResolver(assets),
     onLegacyDocxConverted: options.onLegacyDocxConverted,
+    onPdfTextLayer: options.onPdfTextLayer,
   };
   let markdown = '';
   try {
+    if (options.onPdfTextLayer && provider !== 'local') {
+      const { readPdfTextLayer } = await import('./doc2markdown/convert.mjs');
+      options.onPdfTextLayer(await readPdfTextLayer(filePath));
+    }
     if (provider === 'mineru-agent-api') {
       markdown = await parseWithMineruAgent(filePath, parseOptions);
     } else if (provider === 'mineru-accurate-api') {
@@ -595,6 +602,7 @@ function createFileService({ app, configStore } = {}) {
     return filePaths.map((item) => String(item || '').trim()).filter(Boolean);
   }
 
+  // 逐份解析，只有招标 PDF 需要记录原始文字层。
   async function importTechnicalPlanDocument(documentLabel = '招标文件', options = {}) {
     const label = String(documentLabel || '招标文件').trim() || '招标文件';
     const multiple = options?.multiple === true;
@@ -631,12 +639,14 @@ const config = configStore ? configStore.load() : { components: { file_parser: {
         continue;
       }
 
+      let pdfHasTextLayer;
       let fileContent = '';
       try {
         const assetHash = crypto.createHash('sha1').update(filePath).digest('hex').slice(0, 12);
         fileContent = (await parseDocumentWithConfig(app, filePath, config, {
           assetScope: `${options?.assetScopePrefix || 'technical-plan'}-${assetHash}`,
           preserveImages: options.preserveImages === true,
+          onPdfTextLayer: options.tender && ext === '.pdf' ? (present) => { pdfHasTextLayer = present; } : undefined,
         })).trim();
       } catch (error) {
         errors.push(`${path.basename(filePath)}：${formatImportError(error, filePath)}`);
@@ -649,6 +659,7 @@ const config = configStore ? configStore.load() : { components: { file_parser: {
       }
 
       parsedDocuments.push({
+        pdfHasTextLayer,
         file_content: fileContent,
         file_name: path.basename(filePath),
         source_path: filePath,
@@ -659,7 +670,7 @@ const config = configStore ? configStore.load() : { components: { file_parser: {
     }
 
     if (!parsedDocuments.length) {
-      return { success: false, message: errors[0] || '未提取到有效 Markdown 内容，请检查文件内容', documents: [] };
+      return { success: false, message: (options.tender ? errors.join('；') : errors[0]) || '未提取到有效 Markdown 内容，请检查文件内容', documents: [] };
     }
 
     const fallbackToLocal = parsedDocuments.some((item) => item.fallback_to_local);
@@ -681,8 +692,19 @@ const config = configStore ? configStore.load() : { components: { file_parser: {
   }
 
   return {
+    // 选择和拖入招标文件共用此入口。
     async importDocument(options = {}) {
-      return importTechnicalPlanDocument('招标文件', options);
+      return importTechnicalPlanDocument('招标文件', { ...options, tender: true });
+    },
+
+    // 转换错误交给整批导入处理，保留原文件名和程序错误。
+    async convertTenderPdf(source, output) {
+      const { convertTenderPdfToDocx } = await import('./doc2markdown/convert.mjs');
+      try {
+        await convertTenderPdfToDocx(getBundledMutoolPath(app), source, output);
+      } catch (error) {
+        throw new Error(`${path.basename(source)}：PDF 转 Word 失败：${error.message}`, { cause: error });
+      }
     },
 
     persistTenderSourceDocx,

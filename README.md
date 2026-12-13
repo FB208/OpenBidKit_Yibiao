@@ -174,6 +174,8 @@
 
 桌面客户端代码位于 `client/`，建议使用 Node.js 22；调试 Open XML 功能或本地打包还需要安装 .NET 10 SDK。
 
+首次运行 `npm run dev` 或本地打包时，会自动下载源码并编译招标 PDF 转 Word 工具 `mutool`，需要 Git 和网络连接。后续按架构复用本地产物。Windows x64 需安装 Visual Studio 2022 的「使用 C++ 的桌面开发」工作负载（含 v143 工具集和 Windows SDK），macOS 需安装 Xcode Command Line Tools。
+
 ### 安装与启动
 
 ```powershell

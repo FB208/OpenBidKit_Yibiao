@@ -256,6 +256,9 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
   ] as const).find(([, task]) => task?.status === 'running' || task?.status === 'pausing' || task?.status === 'paused');
   const isExporting = exportProgress.running;
   const generatedOutlineMode = state.outlineGenerationTask?.stats?.agent?.resume_payload?.outline_mode;
+  // 混合上传时只要有可用 Word 原件，就仍可生成商务标。
+  const businessBlockedByPdf = state.tenderFiles.some((file) => file.pdfHasTextLayer === false)
+    && !state.tenderFiles.some((file) => file.sourceDocxPath);
   const outlineModeRequiresRegeneration = Boolean(
     state.outlineData && generatedOutlineMode && generatedOutlineMode !== state.outlineMode,
   );
@@ -1237,6 +1240,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
           onActiveTabChange={setGenerationSettingsTab}
           originalPlanFile={state.originalPlanFile}
           outlineMode={state.outlineMode}
+          businessBlockedByPdf={businessBlockedByPdf}
           outlineModeRequiresRegeneration={outlineModeRequiresRegeneration}
           outlineExpansionMode={state.outlineExpansionMode || 'ai-complement'}
           outlineWordControlOptions={state.outlineWordControlOptions}

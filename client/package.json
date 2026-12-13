@@ -7,10 +7,14 @@
   "main": "electron/main.cjs",
   "type": "module",
   "scripts": {
+    "predev": "node scripts/prepare-mutool.cjs",
     "dev": "concurrently -k -n vite,electron -c blue,magenta \"vite --host 127.0.0.1 --port 5173 --strictPort\" \"wait-on http://127.0.0.1:5173 && cross-env ELECTRON_RENDERER_URL=http://127.0.0.1:5173 electron .\"",
     "build": "tsc --noEmit && vite build",
+    "predist": "node scripts/prepare-mutool.cjs --arch all",
     "dist": "npm run build && node scripts/prepare-openxml-helper.cjs && node scripts/prepare-diagnosis-source.cjs && electron-builder",
+    "predist:win": "node scripts/prepare-mutool.cjs --platform win32 --arch x64",
     "dist:win": "npm run build && node scripts/prepare-openxml-helper.cjs --platform win32 --arch x64 && node scripts/prepare-diagnosis-source.cjs && electron-builder --win",
+    "predist:mac": "node scripts/prepare-mutool.cjs --platform darwin --arch all",
     "dist:mac": "npm run build && node scripts/prepare-openxml-helper.cjs --platform darwin --arch all && node scripts/prepare-diagnosis-source.cjs && electron-builder --mac",
     "postinstall": "patch-package --error-on-fail --error-on-warn && electron-builder install-app-deps",
     "preview": "vite preview --host 127.0.0.1 --port 4173",
@@ -57,6 +61,13 @@
         {
           "from": "vendor/openxml-tools/win32-${arch}",
           "to": "openxml-tools/win32-${arch}",
+          "filter": [
+            "**/*"
+          ]
+        },
+        {
+          "from": "vendor/mutool/win32-${arch}",
+          "to": "mutool/win32-${arch}",
           "filter": [
             "**/*"
           ]
@@ -110,6 +121,13 @@
         {
           "from": "vendor/openxml-tools/darwin-${arch}",
           "to": "openxml-tools/darwin-${arch}",
+          "filter": [
+            "**/*"
+          ]
+        },
+        {
+          "from": "vendor/mutool/darwin-${arch}",
+          "to": "mutool/darwin-${arch}",
           "filter": [
             "**/*"
           ]

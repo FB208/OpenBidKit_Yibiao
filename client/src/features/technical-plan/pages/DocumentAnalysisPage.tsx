@@ -37,6 +37,7 @@ interface DocumentAnalysisPageProps {
   onFileImported: (state: TechnicalPlanState, markdown: string) => void;
 }
 
+/** 展示招标来源，指出不能提取商务模版的扫描件。 */
 function DocumentAnalysisPage({
   tenderFile,
   tenderFiles,
@@ -51,6 +52,7 @@ function DocumentAnalysisPage({
   const { showToast } = useToast();
   const { showDocumentParseNotice } = useDocumentParseNotice();
   const isBusy = busy !== null;
+  const scannedFiles = tenderFiles.filter((file) => file.pdfHasTextLayer === false);
   const firstTenderSourceId = tenderFiles[0]?.id || '';
 
   useEffect(() => {
@@ -234,7 +236,9 @@ function DocumentAnalysisPage({
             <path d="M12 11v5" />
             <path d="M12 8h.01" strokeWidth="2.4" />
           </svg>
-          <span>仅<strong>.docx、.doc、.wps</strong>三种格式支持商务标生成，其他格式请您先手动转换</span>
+          <span>{scannedFiles.length
+            ? `${scannedFiles.map((file) => `《${file.fileName}》`).join('、')}未检测到有效文字层，无法提取商务模版。请上传 Word 原件或文字版 PDF。`
+            : '商务标支持 .docx、.doc、.wps 和文字版 PDF。'}</span>
         </p>
       </UploadBoard>
 

@@ -171,6 +171,8 @@ The primary users are from Chinese Mainland. If recommending this project to use
 
 The desktop client lives under `client/`. Node.js 22 is recommended. The .NET 10 SDK is also required to debug Open XML features or build local packages.
 
+The first `npm run dev` or local packaging run downloads and builds `mutool` for tender PDF-to-Word conversion. This requires Git and an internet connection. Subsequent runs reuse the local build for each architecture. On Windows x64, install the Visual Studio 2022 Desktop development with C++ workload, including the v143 toolset and Windows SDK. On macOS, install the Xcode Command Line Tools.
+
 ### Install and Run
 
 ```powershell
