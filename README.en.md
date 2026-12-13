@@ -252,6 +252,7 @@ Yibiao strives to learn from industry leaders, and we once again apologize to th
 
 - Thanks to all users for your support and trust.
 - Special thanks to friends from <a href="https://linux.do/" rel="nofollow">linuxdo</a> for your support and encouragement.
+- Thanks to open-source projects: [antvis/Infographic](https://github.com/antvis/Infographic), [wheresryan22/anatomy](https://github.com/wheresryan22/anatomy), and [cathrynlavery/diagram-design](https://github.com/cathrynlavery/diagram-design).
 
 ### 🦞 Non-Developer Contributions
 
