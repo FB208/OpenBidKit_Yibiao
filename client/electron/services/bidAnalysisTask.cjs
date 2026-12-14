@@ -303,7 +303,7 @@ function runInvalidBidAndRejectionItemsExtraction({ aiService, fileContent, sect
 }
 
 // 按已准备好的投标范围解析本次选中的招标要求。
-async function runBidAnalysisTask({ aiService, workspaceStore, updateTask, checkpointTask, payload }) {
+async function runBidAnalysisTask({ aiService, workspaceStore, updateTask, checkpointTask, payload, taskControl, diagnose }) {
   const storedPlanForHint = workspaceStore.loadTechnicalPlan() || {};
   if (storedPlanForHint.bidSectionAutoEnabled && storedPlanForHint.bidSectionAutoMode !== storedPlanForHint.bidSectionMode) {
     throw new Error('请先完成自动识别标段，再开始解析招标文件');
@@ -458,7 +458,22 @@ async function runBidAnalysisTask({ aiService, workspaceStore, updateTask, check
 
   async function runOneSafely(task) {
     try {
-      await runOne(task);
+      if (diagnose?.runStep) {
+        await diagnose.runStep({
+          title: '招标文件解析',
+          stage: task.label,
+          goal: `完成招标文件“${task.label}”分项解析并产出非空结果`,
+          work: () => runOne(task),
+          getReadOnlyPaths: () => {
+            const p = typeof workspaceStore.getTenderMarkdownPath === 'function' ? workspaceStore.getTenderMarkdownPath() : '';
+            return p ? [p] : [];
+          },
+          signal: taskControl?.signal,
+          notify: (message) => updateTask({ status: 'running', progress: doneProgress(currentTasks), logs: [message] }),
+        });
+      } else {
+        await runOne(task);
+      }
       return true;
     } catch (error) {
       handleTaskError(task, error);

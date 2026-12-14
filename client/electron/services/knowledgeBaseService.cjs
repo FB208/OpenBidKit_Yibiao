@@ -1062,7 +1062,7 @@ function createReport({ blocks, filteredBlocks, candidateItems, finalItems, matc
   };
 }
 
-function createKnowledgeBaseService({ app, aiService, configStore, knowledgeBaseStore }) {
+function createKnowledgeBaseService({ app, aiService, agentService, configStore, knowledgeBaseStore }) {
   const baseDir = getKnowledgeBaseDir(app);
   const activePreparations = new Set();
   const activeMatches = new Set();
@@ -1159,7 +1159,25 @@ function createKnowledgeBaseService({ app, aiService, configStore, knowledgeBase
   async function runDocumentStep(documentId, stepKey, worker) {
     knowledgeBaseStore.saveDocumentStep(documentId, stepKey, { status: 'running' });
     try {
-      const result = await worker();
+      const result = typeof agentService?.runStepWithDiagnosis === 'function'
+        ? await agentService.runStepWithDiagnosis({
+          title: '知识库文档处理',
+          stage: stepKey,
+          goal: `完成知识库文档的步骤「${stepKey}」`,
+          work: () => worker(),
+          getEditableFiles: () => {
+            const doc = knowledgeBaseStore.getDocument(documentId);
+            const mdPath = doc?.markdown_path ? fromRelative(baseDir, doc.markdown_path) : '';
+            return mdPath && fs.existsSync(mdPath) ? [mdPath] : [];
+          },
+          getReadOnlyPaths: () => {
+            const doc = knowledgeBaseStore.getDocument(documentId);
+            const dir = doc?.document_dir ? fromRelative(baseDir, doc.document_dir) : '';
+            return dir && fs.existsSync(dir) ? [dir] : [];
+          },
+          notify: message => debugLog(documentId, `step:${stepKey}:diagnosis`, { message }),
+        })
+        : await worker();
       knowledgeBaseStore.saveDocumentStep(documentId, stepKey, { status: 'success', result });
       debugLog(documentId, `step:${stepKey}:success`);
       return result;

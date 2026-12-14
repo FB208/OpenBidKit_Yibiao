@@ -342,7 +342,7 @@ function OutlineEditPage({
   useEffect(() => {
     if (task?.status !== 'error' || !task.task_id || shownTaskErrorIdRef.current === task.task_id) return;
     shownTaskErrorIdRef.current = task.task_id;
-    showToast(task.error || '目录生成失败，请调整设置后重新生成目录', 'error');
+    showToast(task.error || '目录生成未能完成', 'error');
   }, [showToast, task?.error, task?.status, task?.task_id]);
 
   // 目录生成成功但并行的投标模版提取失败时提示一次；只提示本页面看到运行过的任务，重新进入页面不重复提示。
@@ -357,7 +357,7 @@ function OutlineEditPage({
     runningOutlineIdRef.current = null;
     const templateAgent = task?.stats?.template_agent;
     if (task?.status === 'success' && templateAgent?.status === 'error') {
-      showToast(`目录已生成，但投标模版提取失败：${templateAgent.error || '未知原因'}。请点击“下一步”重新提取投标模版`, 'error');
+      showToast(templateAgent.error ? `目录已生成，投标模版提取未能完成：${templateAgent.error}` : '目录已生成，投标模版提取未能完成', 'error');
     }
   }, [showToast, task?.status, task?.task_id, task?.stats?.template_agent]);
 
@@ -374,7 +374,7 @@ function OutlineEditPage({
     if (templateExtractionTask?.status === 'success') {
       showToast('投标模版已重新提取', 'success');
     } else if (templateExtractionTask?.status === 'error') {
-      showToast(templateExtractionTask.error || '投标模版提取失败，请点击“下一步”重新提取', 'error');
+      showToast(templateExtractionTask.error || '投标模版提取未能完成', 'error');
     }
   }, [showToast, templateExtracting, templateExtractionTask?.error, templateExtractionTask?.status, templateExtractionTask?.task_id]);
 

@@ -2,7 +2,7 @@ using System.Text;
 using System.Text.Json;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
-using DocumentFormat.OpenXml.Validation;
+using Yibiao.OpenXmlHelper.Ooxml;
 using Wp = DocumentFormat.OpenXml.Wordprocessing;
 
 namespace Yibiao.OpenXmlHelper.Jobs;
@@ -76,6 +76,7 @@ static class ApplyTemplateFieldsAction
                     scope);
                 var mainPart = document.MainDocumentPart ?? throw new InvalidOperationException("投标模版缺少正文部件");
                 var body = mainPart.Document.Body ?? throw new InvalidOperationException("投标模版正文为空");
+                var baselineErrors = OriginSafeValidation.CaptureBaseline(body);
                 // 写入会插入附件段落、把跨段勾选项包进块级控件，先记下各章首块，写完再换算块号。
                 var chapterStarts = chapterRanges.Select(item => body.ChildElements[item.StartBlock]).ToList();
                 var nextWordId = mainPart.Document.Descendants<Wp.SdtId>()
@@ -143,16 +144,11 @@ static class ApplyTemplateFieldsAction
                 var hasHeadings = TemplateHeadings.Mark(body, headings);
                 definitions.Chapters = ResolveFinalChapters(body, chapterRanges, chapterStarts, hasHeadings);
                 mainPart.Document.Save();
-                // 原件自带的不规范写法由 Word/WPS 兼容，只校验本动作写入且仍留在文档中的元素。
-                var validator = new OpenXmlValidator(FileFormatVersions.Microsoft365);
-                var validationErrors = writtenElements
-                    .Where(item => item.Ancestors<Wp.Document>().Any())
-                    .SelectMany(item => validator.Validate(item))
-                    .Take(10)
-                    .ToList();
+                // 原件自带的不规范写法由 Word/WPS 兼容，只拦截本动作新引入的 Open XML 校验错误。
+                var validationErrors = OriginSafeValidation.ValidateNewErrors(writtenElements, baselineErrors);
                 if (validationErrors.Count > 0)
                 {
-                    var details = string.Join("；", validationErrors.Select(item => item.Description));
+                    var details = string.Join("；", validationErrors);
                     throw new InvalidOperationException($"投标模版 Open XML 校验失败：{details}");
                 }
             }

@@ -2,7 +2,7 @@ using System.Text;
 using System.Text.Json;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
-using DocumentFormat.OpenXml.Validation;
+using Yibiao.OpenXmlHelper.Ooxml;
 using DW = DocumentFormat.OpenXml.Drawing.Wordprocessing;
 using Wp = DocumentFormat.OpenXml.Wordprocessing;
 
@@ -41,6 +41,9 @@ static class FillTemplateFieldsAction
             using (var document = WordprocessingDocument.Open(tempDocumentPath, true))
             {
                 var wordDocument = document.MainDocumentPart?.Document ?? throw new InvalidOperationException("投标模版缺少正文部件");
+                var baselineErrors = wordDocument.Body is null
+                    ? new HashSet<string>(StringComparer.Ordinal)
+                    : OriginSafeValidation.CaptureBaseline(wordDocument.Body);
                 // 文本框兼容显示（mc:Fallback）只有纯文字占位，不含内容控件。
                 var controls = (wordDocument.Body?.Descendants<Wp.SdtElement>() ?? [])
                     .Where(item => !item.Ancestors<AlternateContentFallback>().Any())
@@ -76,16 +79,11 @@ static class FillTemplateFieldsAction
                 TemplateRepeats.MarkIdle(wordDocument.Body!, request.RemoveRowFieldIds ?? []);
 
                 wordDocument.Save();
-                // 与 apply-template-fields 一致，只校验本动作写入且仍留在文档中的元素。
-                var validator = new OpenXmlValidator(FileFormatVersions.Microsoft365);
-                var validationErrors = writtenElements
-                    .Where(item => item.Ancestors<Wp.Document>().Any())
-                    .SelectMany(item => validator.Validate(item))
-                    .Take(10)
-                    .ToList();
+                // 与 apply-template-fields 一致，只拦截本动作新引入的 Open XML 校验错误。
+                var validationErrors = OriginSafeValidation.ValidateNewErrors(writtenElements, baselineErrors);
                 if (validationErrors.Count > 0)
                 {
-                    var details = string.Join("；", validationErrors.Select(item => item.Description));
+                    var details = string.Join("；", validationErrors);
                     throw new InvalidOperationException($"投标模版 Open XML 校验失败：{details}");
                 }
             }

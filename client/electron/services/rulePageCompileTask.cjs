@@ -1,4 +1,6 @@
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
 const Ajv = require('ajv');
 const { MARKDOWN_MISSING_RESULT } = require('./bidAnalysisTask.cjs');
 const { RULE_PAGE_AGENT_TASK_KEY } = require('./businessTemplateFillAgentConfig.cjs');
@@ -534,11 +536,28 @@ async function runRulePageCompile({
 
   if (current.phase === 'rendering') {
     signal?.throwIfAborted();
-    await renderBusinessTemplate({
+    const doRender = () => renderBusinessTemplate({
       workspaceStore, credentialLibraryService, openXmlHelperService,
       fields: workspaceStore.readBidTemplateFields().fields || [],
       signal,
     });
+    if (typeof agentService?.runStepWithDiagnosis === 'function') {
+      await agentService.runStepWithDiagnosis({
+        title: '规则和页码编制',
+        stage: '回填规则表与页码引用',
+        goal: '按编制结果回填商务模版中的规则表与页码引用',
+        work: doRender,
+        getEditableFiles: () => {
+          const workspaceRoot = path.dirname(path.dirname(workspaceStore.getBidTemplatePath()));
+          const baseAbs = path.resolve(workspaceRoot, workspaceStore.getBidTemplateBaseRelativePath());
+          return fs.existsSync(baseAbs) ? [baseAbs] : [];
+        },
+        signal,
+        notify: message => onActivity?.({ message, visible: true }),
+      });
+    } else {
+      await doRender();
+    }
     update({ phase: 'completed' });
   }
   return current;

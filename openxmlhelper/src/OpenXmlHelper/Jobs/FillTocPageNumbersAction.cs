@@ -3,7 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
-using DocumentFormat.OpenXml.Validation;
+using Yibiao.OpenXmlHelper.Ooxml;
 using Wp = DocumentFormat.OpenXml.Wordprocessing;
 
 namespace Yibiao.OpenXmlHelper.Jobs;
@@ -53,6 +53,7 @@ static class FillTocPageNumbersAction
             using (var document = WordprocessingDocument.Open(stream, true))
             {
                 var body = document.MainDocumentPart?.Document?.Body ?? throw new InvalidOperationException("Word 缺少正文");
+                var baselineErrors = OriginSafeValidation.CaptureBaseline(body);
                 var touched = new List<OpenXmlElement>();
                 if (request.PageNumbers is { } pageNumbers)
                 {
@@ -65,9 +66,8 @@ static class FillTocPageNumbersAction
                 {
                     refMissing = PageReferenceBuilder.FillPageNumbers(body, pageRefs, touched);
                 }
-                var validator = new OpenXmlValidator(FileFormatVersions.Microsoft365);
-                var errors = touched.SelectMany(item => validator.Validate(item)).Take(10).ToList();
-                if (errors.Count > 0) throw new InvalidOperationException($"页码 Open XML 校验失败：{string.Join("；", errors.Select(item => item.Description))}");
+                var errors = OriginSafeValidation.ValidateNewErrors(touched, baselineErrors);
+                if (errors.Count > 0) throw new InvalidOperationException($"页码 Open XML 校验失败：{string.Join("；", errors)}");
                 document.MainDocumentPart!.Document.Save();
             }
             File.WriteAllBytes(Path.Combine(jobDirectory, request.Output.Trim()), stream.ToArray());

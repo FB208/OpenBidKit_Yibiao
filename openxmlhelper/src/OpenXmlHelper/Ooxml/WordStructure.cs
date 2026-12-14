@@ -38,11 +38,15 @@ static class WordStructure
     public static void RemoveChildren<T>(OpenXmlElement parent) where T : OpenXmlElement =>
         RemoveCore(parent.Elements<T>().ToList(), null);
 
-    /// <summary>把 parent 下类型为 T 的子元素换成 child，按 schema 顺序放置。</summary>
+    /// <summary>把 parent 下类型为 T 的子元素换成 child，按 schema 顺序放置；原件乱序导致插入失败时先重排再放。</summary>
     public static T SetSingleChild<T>(OpenXmlCompositeElement parent, T child) where T : OpenXmlElement
     {
         RemoveChildren<T>(parent);
-        parent.AddChild(child, throwOnError: true);
+        if (!parent.AddChild(child, throwOnError: false))
+        {
+            OriginSafeValidation.ReorderChildren(parent);
+            parent.AddChild(child, throwOnError: true);
+        }
         return child;
     }
 

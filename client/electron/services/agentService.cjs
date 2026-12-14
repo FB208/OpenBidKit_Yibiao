@@ -4,6 +4,9 @@ const crypto = require('node:crypto');
 const { dialog } = require('electron');
 const { createPiRuntimeService } = require('./pi/piRuntimeService.cjs');
 const { buildPiSelfCheckReportMarkdown } = require('./pi/piSelfCheckService.cjs');
+const { diagnoseFailure: runUniversalDiagnoseFailure, runStepWithDiagnosis: runUniversalStepWithDiagnosis } = require('./pi/piStallDiagnosis.cjs');
+const { ensureDiagnosisSource } = require('./diagnosisSourceService.cjs');
+const { createDeveloperLogger } = require('../utils/developerLog.cjs');
 const { resolveAgentAbortReason } = require('./agent/agentInterruption.cjs');
 const { getAiRequestActivity } = require('../utils/aiRequestActivity.cjs');
 const {
@@ -160,6 +163,7 @@ function createAgentService({ app, configStore, aiService, autoConfirmationServi
   const pendingQuestions = new Map();
   let visibleQuestionId = '';
   let latestPrimaryRequestSequence = 0;
+  const diagnosisLogger = createDeveloperLogger({ app, moduleName: 'task-diagnosis', name: 'diagnosis', daily: true });
   let primarySession = loadPrimaryAgentSession(app);
   if (primarySession) {
     try {
@@ -585,7 +589,10 @@ function createAgentService({ app, configStore, aiService, autoConfirmationServi
     return acquireChildSlot(pool, payload.signal).then(() => {
       let launched;
       try {
-        launched = launchTask({ ...payload, max_turns_per_prompt: CHILD_AGENT_MAX_TURNS_PER_PROMPT });
+        const turnLimit = Number(payload.max_turns_per_prompt) > 0
+          ? Math.min(Number(payload.max_turns_per_prompt), CHILD_AGENT_MAX_TURNS_PER_PROMPT)
+          : CHILD_AGENT_MAX_TURNS_PER_PROMPT;
+        launched = launchTask({ ...payload, max_turns_per_prompt: turnLimit });
       } catch (error) {
         releaseChildSlot(pool);
         throw error;
@@ -721,22 +728,77 @@ function createAgentService({ app, configStore, aiService, autoConfirmationServi
     }
   }
 
+  /** 通用故障诊断入口，供主程序和 Pi 运行时共用；自动绑定只读源码目录与本地诊断日志。 */
+  async function diagnoseFailure(options = {}) {
+    const sourceDir = options.sourceDir || await ensureDiagnosisSource(app);
+    return runUniversalDiagnoseFailure({
+      ...options,
+      sourceDir,
+      runChildTask: options.runChildTask || (childPayload => startTask(childPayload)),
+      onLogError: (event, data) => {
+        diagnosisLogger.write(event, data);
+        options.onLogError?.(event, data);
+      },
+    });
+  }
+
+  /** 主程序独立/并行步骤的故障诊断与重试包装器。 */
+  function runStepWithDiagnosis(options = {}) {
+    return runUniversalStepWithDiagnosis({
+      ...options,
+      diagnose: diagOptions => diagnoseFailure({
+        ...diagOptions,
+        runChildTask: options.runChildTask || (childPayload => startTask(childPayload)),
+      }),
+      onLogError: (event, data) => {
+        diagnosisLogger.write(event, data);
+        options.onLogError?.(event, data);
+      },
+    });
+  }
+
   // 为后台父任务绑定统一 AI 队列作用域、取消信号和主会话标记。
   function bindTaskContext(options = {}) {
     const queueScopeId = safeText(options.queueScopeId || options.queue_scope_id);
     const signal = options.signal;
     const primarySessionRequested = options.primary_session === true;
+    const scopedRunTask = (payload = {}) => {
+      const taskSignal = signal && payload.signal
+        ? AbortSignal.any([signal, payload.signal])
+        : payload.signal || signal;
+      return startTask({
+        ...payload,
+        ...(queueScopeId && !payload.queueScopeId && !payload.queue_scope_id ? { queue_scope_id: queueScopeId } : {}),
+        // 子任务可以显式拒绝继承主会话身份，队列和取消作用域仍照常继承。
+        primary_session: payload.primary_session ?? primarySessionRequested,
+        ...(taskSignal ? { signal: taskSignal } : {}),
+      });
+    };
+    const scopedDiagnoseFailure = (diagOptions = {}) => {
+      const diagSignal = signal && diagOptions.signal
+        ? AbortSignal.any([signal, diagOptions.signal])
+        : diagOptions.signal || signal;
+      return diagnoseFailure({
+        ...diagOptions,
+        signal: diagSignal,
+        runChildTask: childPayload => scopedRunTask({ ...childPayload, primary_session: false }),
+      });
+    };
     return {
-      runTask: (payload = {}) => {
-        const taskSignal = signal && payload.signal
-          ? AbortSignal.any([signal, payload.signal])
-          : payload.signal || signal;
-        return startTask({
-          ...payload,
-          ...(queueScopeId && !payload.queueScopeId && !payload.queue_scope_id ? { queue_scope_id: queueScopeId } : {}),
-          // 子任务可以显式拒绝继承主会话身份，队列和取消作用域仍照常继承。
-          primary_session: payload.primary_session ?? primarySessionRequested,
-          ...(taskSignal ? { signal: taskSignal } : {}),
+      runTask: scopedRunTask,
+      diagnoseFailure: scopedDiagnoseFailure,
+      runStepWithDiagnosis: (stepOptions = {}) => {
+        const stepSignal = signal && stepOptions.signal
+          ? AbortSignal.any([signal, stepOptions.signal])
+          : stepOptions.signal || signal;
+        return runUniversalStepWithDiagnosis({
+          ...stepOptions,
+          signal: stepSignal,
+          diagnose: scopedDiagnoseFailure,
+          onLogError: (event, data) => {
+            diagnosisLogger.write(event, data);
+            stepOptions.onLogError?.(event, data);
+          },
         });
       },
       getStatus,
@@ -849,6 +911,8 @@ function createAgentService({ app, configStore, aiService, autoConfirmationServi
     updatePersistentTask,
     warmup,
     runTask,
+    diagnoseFailure,
+    runStepWithDiagnosis,
     selfCheck,
     getStatus,
     hasPersistentTaskSession,

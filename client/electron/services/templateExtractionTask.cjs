@@ -21,6 +21,8 @@ const {
 } = require('./pi/piOpenXmlTool.cjs');
 const { NATIVE_AGENT_TOOLS } = require('./agent/agentToolEnvironment.cjs');
 const { CREDENTIAL_IMAGE_FIELD_KEYS, CREDENTIAL_IMAGE_FIELD_LABELS } = require('./credentialLibraryService.cjs');
+const { STALL_DIAGNOSIS_LIMIT, shouldSkipDiagnosis } = require('./pi/piStallDiagnosis.cjs');
+const { copyFileToWorkspaceSync } = require('../utils/workspaceFile.cjs');
 
 const TEMPLATE_FIELDS_OUTPUT_FILE = 'bid-template-fields.json';
 const TEMPLATE_FIELDS_VERSION = 2;
@@ -614,6 +616,7 @@ async function runWritingAgent({ agentService, workspaceStore, openXmlHelperServ
     initial_stage: 'template-extraction',
     initial_stage_index: 0,
     active_tools: TEMPLATE_AGENT_TOOLS,
+    diagnosis_editable_files: [workspaceStore.getBidTemplateSourcePath()],
     open_xml_tool: buildOpenXmlToolOptions({
       workspaceStore,
       openXmlHelperService,
@@ -672,8 +675,9 @@ async function runGroupAgent({ agentService, workspaceStore, openXmlHelperServic
     task_id: `${taskId}-g${group.index}`,
     title: `投标模版分类（第 ${group.index}/${groupCount} 组）`,
     primary_session: false,
-    // 任一组失败即整体失败、取消其他组，与单个 Agent 提取失败的处理一致。
+    // 任一组失败即整体失败、取消其他组，由持有共享底稿的父步骤统一诊断，避免多组并发修改同一底稿。
     failure_handled_by_parent: true,
+    delegate_diagnosis_to_parent: true,
     summary_enabled: false,
     is_final_tool_call: (call) => call.name === 'openxml' && call.arguments?.action === CONFIRM_TEMPLATE_FIELDS_ACTION,
     prompt,
@@ -682,6 +686,7 @@ async function runGroupAgent({ agentService, workspaceStore, openXmlHelperServic
     files,
     signal,
     active_tools: TEMPLATE_AGENT_TOOLS,
+    diagnosis_editable_files: [workspaceStore.getBidTemplateSourcePath()],
     open_xml_tool: buildOpenXmlToolOptions({
       workspaceStore,
       openXmlHelperService,
@@ -764,6 +769,7 @@ async function runLocateAgent({ agentService, workspaceStore, openXmlHelperServi
     files: locateFiles,
     signal,
     active_tools: TEMPLATE_AGENT_TOOLS,
+    diagnosis_editable_files: [workspaceStore.getBidTemplateSourcePath()],
     open_xml_tool: buildOpenXmlToolOptions({
       workspaceStore,
       openXmlHelperService,
@@ -819,7 +825,27 @@ async function runTemplateExtractionTask({
   const materials = createMaterialFiles(workspaceStore, items);
   const maxGroups = Math.max(1, Number(aiService?.getTextQueueStatus?.()?.limit) || 1);
   const common = { agentService, workspaceStore, openXmlHelperService, items, taskId, signal, onActivity };
-  const groupRoot = path.join(path.dirname(workspaceStore.getBidTemplatePath()), GROUP_OUTPUT_DIR);
+  const templateDir = path.dirname(workspaceStore.getBidTemplatePath());
+  const groupRoot = path.join(templateDir, GROUP_OUTPUT_DIR);
+  const workSourcesDir = path.join(templateDir, 'bid-template-work-sources');
+  let workSourceRelPaths = null;
+  let workSourceAbsPaths = [];
+  const ensureWorkSourceCopies = () => {
+    if (workSourceRelPaths) return { relPaths: workSourceRelPaths, absPaths: workSourceAbsPaths };
+    fs.mkdirSync(workSourcesDir, { recursive: true });
+    workSourceRelPaths = [];
+    workSourceAbsPaths = [];
+    const workspaceRoot = path.dirname(templateDir);
+    for (const rel of sourcePaths) {
+      const absSrc = path.resolve(workspaceRoot, rel);
+      const destAbs = path.join(workSourcesDir, path.basename(absSrc));
+      copyFileToWorkspaceSync(absSrc, destAbs);
+      workSourceAbsPaths.push(destAbs);
+      workSourceRelPaths.push(path.relative(workspaceRoot, destAbs).replace(/\\/g, '/'));
+    }
+    return { relPaths: workSourceRelPaths, absPaths: workSourceAbsPaths };
+  };
+  const notifyDiagnosis = (message) => onActivity?.({ message, visible: true });
   let boundaryIssues = [];
   let result;
   let writtenByAgent = false;
@@ -829,24 +855,53 @@ async function runTemplateExtractionTask({
       step(1, round ? '修正章节边界并重新识别待填位置' : '抽取章节并识别待填位置');
       // 旧产物会让抽章和写入校验误判完成，每轮先清掉。
       workspaceStore.clearBidTemplate();
-      if (!boundaryIssues.length && hasAllSources(items)) {
-        await extractTemplateChapters({
+      const runExtractAndScan = async () => {
+        const activeSources = workSourceRelPaths || sourcePaths;
+        if (!boundaryIssues.length && hasAllSources(items)) {
+          await extractTemplateChapters({
+            openXmlHelperService,
+            businessSources: activeSources,
+            resolveAgentSources: (hint) => {
+              if (workSourceRelPaths) {
+                const base = path.basename(String(hint || ''));
+                const matched = workSourceRelPaths.find(rel => path.basename(rel) === base);
+                if (matched) return matched;
+              }
+              return workspaceStore.resolveTenderSourceDocxPath(hint);
+            },
+            templateChapters: items,
+            chapters: chaptersFromItems(items),
+            output: workspaceStore.getBidTemplateSourceRelativePath(),
+            signal,
+          });
+        } else {
+          await runLocateAgent({ ...common, files: materials, issues: boundaryIssues });
+        }
+        return scanTemplateFields({
           openXmlHelperService,
-          businessSources: sourcePaths,
-          resolveAgentSources: (hint) => workspaceStore.resolveTenderSourceDocxPath(hint),
-          templateChapters: items,
-          chapters: chaptersFromItems(items),
-          output: workspaceStore.getBidTemplateSourceRelativePath(),
+          input: workspaceStore.getBidTemplateSourceRelativePath(),
           signal,
         });
-      } else {
-        await runLocateAgent({ ...common, files: materials, issues: boundaryIssues });
-      }
-      const { candidateData, templateText } = await scanTemplateFields({
-        openXmlHelperService,
-        input: workspaceStore.getBidTemplateSourceRelativePath(),
-        signal,
-      });
+      };
+      const { candidateData, templateText } = typeof agentService.runStepWithDiagnosis === 'function'
+        ? await agentService.runStepWithDiagnosis({
+          title: '投标模版提取',
+          stage: '抽取章节与扫描待填位置',
+          goal: '从招标 Word 原件抽出已确认目录章节并扫描待填候选',
+          work: runExtractAndScan,
+          getEditableFiles: () => {
+            // 原操作直接读用户原件时，先创建工作副本供诊断修复，不改动用户原件。
+            const copies = ensureWorkSourceCopies();
+            const editable = [...copies.absPaths];
+            if (fs.existsSync(workspaceStore.getBidTemplateSourcePath())) {
+              editable.push(workspaceStore.getBidTemplateSourcePath());
+            }
+            return editable;
+          },
+          signal,
+          notify: notifyDiagnosis,
+        })
+        : await runExtractAndScan();
       const textParts = splitTemplateText(templateText);
       const groups = splitTemplateGroups(items, candidateData.candidates, maxGroups)
         .map((chapters, index) => ({ index: index + 1, chapters }));
@@ -874,52 +929,110 @@ async function runTemplateExtractionTask({
       step(2, `识别到 ${candidateData.candidates.length} 个待填位置，分 ${groups.length} 组并发分类`);
       // 多组时统稿由程序完成，不建持久 Session；清掉上次提取留下的会话，避免被当作本次结果。
       agentService.deletePersistentTask(TEMPLATE_EXTRACTION_AGENT_TASK_KEY);
-      const controller = new AbortController();
-      const groupSignal = AbortSignal.any([signal, controller.signal].filter(Boolean));
-      let firstError = null;
-      let finished = 0;
-      const settled = await Promise.allSettled(groups.map(async (group) => {
-        const chapterIds = group.chapters.map((item) => item.id);
-        const groupText = sliceTemplateText(textParts, chapterIds);
-        const groupCandidates = sliceCandidates(candidateData, chapterIds);
-        const files = [
-          ...materials,
-          { path: AGENT_TEMPLATE_TEXT_FILE, content: templateText },
-          { path: GROUP_TEMPLATE_TEXT_FILE, content: groupText },
-          { path: AGENT_FIELD_CANDIDATES_FILE, content: `${JSON.stringify(groupCandidates, null, 2)}\n` },
-        ];
-        try {
-          const fragment = await runGroupAgent({
-            ...common,
-            signal: groupSignal,
-            group,
-            groupCount: groups.length,
-            files,
-            prompt: createGroupPrompt({
-              files,
-              group,
-              groupCount: groups.length,
-              chapterCount: items.length,
-              templateText: groupText,
-              candidateJson: JSON.stringify(groupCandidates),
-            }),
-          });
-          finished += 1;
-          step(2, `分组分类：已完成 ${finished}/${groups.length} 组`);
-          return fragment;
-        } catch (error) {
-          if (!firstError && !groupSignal.aborted) {
-            firstError = new Error(`第 ${group.index} 组分类失败：${error?.message || String(error)}`);
-            if (error?.code) firstError.code = error.code;
-            controller.abort(firstError);
+      const completedFragments = new Map();
+      const groupDiagnoses = [];
+      let pendingGroupBackups = null;
+      try {
+        while (completedFragments.size < groups.length) {
+          const remainingGroups = groups.filter((group) => !completedFragments.has(group.index));
+          const controller = new AbortController();
+          const groupSignal = AbortSignal.any([signal, controller.signal].filter(Boolean));
+          let firstFailure = null;
+          const settled = await Promise.allSettled(remainingGroups.map(async (group) => {
+            const chapterIds = group.chapters.map((item) => item.id);
+            const groupText = sliceTemplateText(textParts, chapterIds);
+            const groupCandidates = sliceCandidates(candidateData, chapterIds);
+            const files = [
+              ...materials,
+              { path: AGENT_TEMPLATE_TEXT_FILE, content: templateText },
+              { path: GROUP_TEMPLATE_TEXT_FILE, content: groupText },
+              { path: AGENT_FIELD_CANDIDATES_FILE, content: `${JSON.stringify(groupCandidates, null, 2)}\n` },
+            ];
+            try {
+              const fragment = await runGroupAgent({
+                ...common,
+                signal: groupSignal,
+                group,
+                groupCount: groups.length,
+                files,
+                prompt: createGroupPrompt({
+                  files,
+                  group,
+                  groupCount: groups.length,
+                  chapterCount: items.length,
+                  templateText: groupText,
+                  candidateJson: JSON.stringify(groupCandidates),
+                }),
+              });
+              completedFragments.set(group.index, fragment);
+              step(2, `分组分类：已完成 ${completedFragments.size}/${groups.length} 组`);
+              return fragment;
+            } catch (error) {
+              if (!firstFailure && !groupSignal.aborted) {
+                firstFailure = { group, error };
+                controller.abort(error);
+              }
+              throw error;
+            }
+          }));
+          const rejected = settled.find((item) => item.status === 'rejected');
+          if (!rejected) {
+            pendingGroupBackups?.cleanup();
+            pendingGroupBackups = null;
+            break;
           }
-          throw error;
+          const rawError = firstFailure?.error || rejected.reason;
+          const failedGroupIndex = firstFailure?.group?.index;
+          if (pendingGroupBackups) {
+            pendingGroupBackups.restore();
+            pendingGroupBackups = null;
+            if (groupDiagnoses.length > 0) {
+              groupDiagnoses[groupDiagnoses.length - 1].retryError = rawError?.message || String(rawError);
+            }
+          }
+          if (shouldSkipDiagnosis(rawError, signal) || typeof agentService.diagnoseFailure !== 'function') {
+            const wrapped = new Error(failedGroupIndex ? `第 ${failedGroupIndex} 组分类失败：${rawError?.message || String(rawError)}` : (rawError?.message || String(rawError)));
+            if (rawError?.code) wrapped.code = rawError.code;
+            throw wrapped;
+          }
+          // 并行分组已全部停止，先保留分组现场与共享底稿交给父步骤统一诊断。
+          const diagContext = rawError?.diagnosisContext || {};
+          const outcome = await agentService.diagnoseFailure({
+            mode: 'program_failure',
+            title: '投标模版提取',
+            stage: failedGroupIndex ? `分组分类（第 ${failedGroupIndex}/${groups.length} 组）` : '分组分类',
+            goal: '所有分组均通过 apply-template-fields 试写校验并完成分类确认',
+            progress: `已完成 ${completedFragments.size}/${groups.length} 组`,
+            error: rawError,
+            record: diagContext.record || '',
+            toolCall: diagContext.toolName ? { name: diagContext.toolName, params: diagContext.params, consecutiveFailures: diagContext.consecutiveFailures } : null,
+            workspaceDir: diagContext.workspaceDir || '',
+            sessionFile: diagContext.sessionFile || '',
+            readOnlyPaths: [groupRoot].filter(p => fs.existsSync(p)),
+            editableFiles: fs.existsSync(workspaceStore.getBidTemplateSourcePath()) ? [workspaceStore.getBidTemplateSourcePath()] : [],
+            allowGuide: false,
+            allowRetry: fs.existsSync(workspaceStore.getBidTemplateSourcePath()),
+            diagnoses: groupDiagnoses,
+            maxAttempts: STALL_DIAGNOSIS_LIMIT,
+            signal,
+            notify: notifyDiagnosis,
+          });
+          if (outcome.skipped) {
+            const wrapped = new Error(failedGroupIndex ? `第 ${failedGroupIndex} 组分类失败：${rawError?.message || String(rawError)}` : (rawError?.message || String(rawError)));
+            if (rawError?.code) wrapped.code = rawError.code;
+            throw wrapped;
+          }
+          if (outcome.action === 'retry') {
+            pendingGroupBackups = outcome.backups;
+            continue;
+          }
+          throw outcome.error || rawError;
         }
-      }));
-      fs.rmSync(groupRoot, { recursive: true, force: true });
-      const rejected = settled.find((item) => item.status === 'rejected');
-      if (rejected) throw firstError || rejected.reason;
-      const fragments = settled.map((item) => item.value);
+      } finally {
+        pendingGroupBackups?.restore();
+        fs.rmSync(groupRoot, { recursive: true, force: true });
+      }
+      const fragments = groups.map((group) => completedFragments.get(group.index));
 
       const issues = fragments.flatMap((item) => item.classification.boundary_issues || []);
       if (issues.length && round === 0) {
@@ -942,7 +1055,7 @@ async function runTemplateExtractionTask({
         signal,
       });
       step(3, '写入投标模版');
-      await applyTemplateClassification({
+      const writeFinalTemplate = () => applyTemplateClassification({
         openXmlHelperService,
         selections: finalClassification,
         input: workspaceStore.getBidTemplateSourceRelativePath(),
@@ -950,6 +1063,19 @@ async function runTemplateExtractionTask({
         fieldsOutput: workspaceStore.getBidTemplateFieldsRelativePath(),
         signal,
       });
+      if (typeof agentService.runStepWithDiagnosis === 'function') {
+        await agentService.runStepWithDiagnosis({
+          title: '投标模版提取',
+          stage: '写入最终投标模版',
+          goal: '按统稿后的完整分类将全部字段写入最终投标模版 Word 与字段清单',
+          work: writeFinalTemplate,
+          getEditableFiles: () => (fs.existsSync(workspaceStore.getBidTemplateSourcePath()) ? [workspaceStore.getBidTemplateSourcePath()] : []),
+          signal,
+          notify: notifyDiagnosis,
+        });
+      } else {
+        await writeFinalTemplate();
+      }
       if (!workspaceStore.hasBidTemplate()) throw new Error('助手没有同时写出投标模版和字段清单');
       const payload = JSON.parse(fs.readFileSync(workspaceStore.getBidTemplateFieldsPath(), 'utf8'));
       result = { field_count: Array.isArray(payload?.fields) ? payload.fields.length : 0 };
@@ -957,6 +1083,7 @@ async function runTemplateExtractionTask({
     }
   } finally {
     fs.rmSync(groupRoot, { recursive: true, force: true });
+    fs.rmSync(workSourcesDir, { recursive: true, force: true });
   }
 
   // 只有一组时由持久 Session 写入，标记其完成；多组时没有持久 Session。

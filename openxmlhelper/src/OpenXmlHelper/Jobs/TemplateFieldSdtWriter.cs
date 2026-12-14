@@ -152,7 +152,7 @@ static class TemplateFieldSdtWriter
                     var paragraph = new Wp.Paragraph();
                     if (sourceParagraph?.ParagraphProperties is not null)
                     {
-                        paragraph.AppendChild((Wp.ParagraphProperties)sourceParagraph.ParagraphProperties.CloneNode(true));
+                        paragraph.AppendChild(OriginSafeValidation.CloneParagraphProperties(sourceParagraph.ParagraphProperties));
                     }
                     paragraph.AppendChild(CreateValueRun([line], sourceRun));
                     paragraphs.Add(paragraph);
@@ -264,7 +264,7 @@ static class TemplateFieldSdtWriter
                 var paragraph = new Wp.Paragraph();
                 if (sourceParagraph?.ParagraphProperties is not null)
                 {
-                    paragraph.AppendChild((Wp.ParagraphProperties)sourceParagraph.ParagraphProperties.CloneNode(true));
+                    paragraph.AppendChild(OriginSafeValidation.CloneParagraphProperties(sourceParagraph.ParagraphProperties));
                 }
                 paragraph.AppendChild(new Wp.Run(drawing));
                 WordStructure.ReplaceContent(content, [paragraph]);
@@ -355,7 +355,7 @@ static class TemplateFieldSdtWriter
     {
         var properties = sourceRun?.RunProperties is null
             ? new Wp.RunProperties()
-            : (Wp.RunProperties)sourceRun.RunProperties.CloneNode(true);
+            : OriginSafeValidation.CloneRunProperties(sourceRun.RunProperties);
         WordStructure.RemoveChildren<Wp.Shading>(properties);
         if (properties.RunStyle?.Val?.Value == "PlaceholderText") WordStructure.Remove(properties.RunStyle);
         var run = new Wp.Run(properties);
@@ -616,8 +616,9 @@ static class TemplateFieldSdtWriter
     static Wp.Paragraph CreateSlotParagraph(Wp.Paragraph source, OpenXmlElement content)
     {
         var slot = new Wp.Paragraph();
-        if (source.ParagraphProperties?.CloneNode(true) is Wp.ParagraphProperties properties)
+        if (source.ParagraphProperties is { } sourceProps)
         {
+            var properties = OriginSafeValidation.CloneParagraphProperties(sourceProps);
             WordStructure.RemoveChildren<Wp.SectionProperties>(properties);
             WordStructure.RemoveChildren<Wp.NumberingProperties>(properties);
             WordStructure.RemoveChildren<Wp.PageBreakBefore>(properties);
@@ -685,7 +686,7 @@ static class TemplateFieldSdtWriter
     static Wp.Run? SliceRun(Wp.Run run, int runStart, Func<int, bool> keepChar, Func<int, bool> keepZeroWidth)
     {
         var slice = new Wp.Run();
-        if (run.RunProperties is not null) slice.AppendChild((Wp.RunProperties)run.RunProperties.CloneNode(true));
+        if (run.RunProperties is not null) slice.AppendChild(OriginSafeValidation.CloneRunProperties(run.RunProperties));
         var offset = runStart;
         var hasContent = false;
         foreach (var child in run.ChildElements)
@@ -784,7 +785,7 @@ static class TemplateFieldSdtWriter
     {
         var properties = sourceRun?.RunProperties is null
             ? new Wp.RunProperties()
-            : (Wp.RunProperties)sourceRun.RunProperties.CloneNode(true);
+            : OriginSafeValidation.CloneRunProperties(sourceRun.RunProperties);
         WordStructure.RemoveChildren<Wp.Color>(properties);
         WordStructure.RemoveChildren<Wp.Shading>(properties);
         properties.AddChild(new Wp.Color { Val = PlaceholderTextColor }, throwOnError: true);
@@ -806,7 +807,7 @@ static class TemplateFieldSdtWriter
         var run = new Wp.Run();
         if (sourceRun.RunProperties is not null)
         {
-            run.AppendChild((Wp.RunProperties)sourceRun.RunProperties.CloneNode(true));
+            run.AppendChild(OriginSafeValidation.CloneRunProperties(sourceRun.RunProperties));
         }
         run.AppendChild(new Wp.Text(text) { Space = SpaceProcessingModeValues.Preserve });
         return run;

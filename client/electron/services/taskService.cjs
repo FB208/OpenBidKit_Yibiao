@@ -1,4 +1,5 @@
 const crypto = require('node:crypto');
+const { shouldSkipDiagnosis } = require('./pi/piStallDiagnosis.cjs');
 const { runBidSectionExtractionTask } = require('./bidSectionExtractionTask.cjs');
 const { detectBidSectionMode } = require('./bidSectionModeDetection.cjs');
 const { runBidAnalysisTask } = require('./bidAnalysisTask.cjs');
@@ -1084,9 +1085,49 @@ function createTaskService({ app, technicalPlanExport, templateStore, aiService,
       queueScopeId,
       signal: taskControl.signal,
     });
-    runner({ app, technicalPlanExport, templateStore, aiService: runnerAiService, agentService: runnerAgentService, ordinaryAgentService: runnerOrdinaryAgentService, workspaceStore: runnerWorkspaceStore, knowledgeBaseService, openXmlHelperService, credentialLibraryService, updateTask, checkpointTask, payload, taskControl, previousState }).catch((error) => {
+    // 任务级通用诊断助手：可重试步骤调用 runStep，冒泡到顶层的未诊断异常仅生成明确中文说明。
+    const diagnose = {
+      runStep: (stepOptions = {}) => runnerOrdinaryAgentService.runStepWithDiagnosis({
+        ...stepOptions,
+        signal: stepOptions.signal ? AbortSignal.any([taskControl.signal, stepOptions.signal]) : taskControl.signal,
+      }),
+      diagnoseFailure: (diagOptions = {}) => runnerOrdinaryAgentService.diagnoseFailure({
+        ...diagOptions,
+        signal: diagOptions.signal ? AbortSignal.any([taskControl.signal, diagOptions.signal]) : taskControl.signal,
+      }),
+      explainFatal: async (error, context = {}) => {
+        // 导出修复沿用独立授权和验收，不重复接管。
+        if (type === 'bid-document-adjustment' || shouldSkipDiagnosis(error, taskControl.signal)) return error;
+        try {
+          const outcome = await runnerOrdinaryAgentService.diagnoseFailure({
+            mode: 'program_failure',
+            title: context.title || definition.label || type,
+            stage: context.stage || '',
+            error,
+            extraSummary: context.extraSummary || '',
+            readOnlyPaths: context.readOnlyPaths || [],
+            editableFiles: [],
+            allowGuide: false,
+            allowRetry: false,
+            maxAttempts: 1,
+            signal: taskControl.signal,
+            notify: message => {
+              const nextLogs = [...(currentTask.logs || []), message];
+              updateTask({ status: 'running', logs: nextLogs });
+            },
+          });
+          return outcome.error || error;
+        } catch {
+          return error;
+        }
+      },
+    };
+    runner({ app, technicalPlanExport, templateStore, aiService: runnerAiService, agentService: runnerAgentService, ordinaryAgentService: runnerOrdinaryAgentService, workspaceStore: runnerWorkspaceStore, knowledgeBaseService, openXmlHelperService, credentialLibraryService, updateTask, checkpointTask, payload, taskControl, previousState, diagnose }).catch(async (error) => {
       if (!taskControl.signal.aborted) {
-        checkpointTask({ status: 'error', error: error.message || '任务执行失败' });
+        const finalError = await diagnose.explainFatal(error);
+        if (!taskControl.signal.aborted) {
+          checkpointTask({ status: 'error', error: finalError?.message || '任务执行失败' });
+        }
       }
     }).finally(() => {
       const aborted = taskControl.signal.aborted;

@@ -1,20 +1,79 @@
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const Ajv = require('ajv');
 const { STAGE_LOOP_LIMIT } = require('./piStageLoopGuard.cjs');
+const { copyFileToWorkspaceSync } = require('../../utils/workspaceFile.cjs');
 
-// 阶段空转后的诊断：暂停原 Agent，由诊断 Agent 阅读源码资料、原工作区和原会话记录，给出处理结论；
-// Runtime 只按结论分支（发说明继续、停止或调用业务登记的收尾函数），语义判断交给诊断 Agent。
+// 通用任务故障诊断与修复：主程序和 Agent 共用同一规则。
+// 在原流程判定失败前或 Agent 陷入空转时启动诊断 Agent，允许其按现场修复工作副本或指导原 Agent，
+// 再由原流程重试并按原业务标准验收；无法恢复时产出面向普通用户的明确中文说明。
 const AGENT_STALLED_LOOP_CODE = 'AGENT_STALLED_LOOP';
+const TASK_DIAGNOSED_FAILURE_CODE = 'TASK_DIAGNOSED_FAILURE';
 const STALL_DIAGNOSIS_LIMIT = 2;
 const DIAGNOSIS_OUTPUT_FILE = '诊断结论.json';
 const SESSION_RECORD_FILE = '原会话记录.md';
-const DIAGNOSIS_TIMEOUT_MS = 20 * 60 * 1000;
+const PROGRAM_CONTEXT_FILE = '程序执行现场.md';
+const DIAGNOSIS_TIMEOUT_MS = 10 * 60 * 1000;
+const DIAGNOSIS_MAX_TURNS = 30;
 const RECORD_LIMITS = { prompt: 20000, text: 2000, args: 2000, result: 2000, error: 8000, total: 200000 };
-const CATEGORY_LABELS = { guide: '原 Agent 能处理', stop: '需要停止', finish: '执行收尾' };
+const CATEGORY_LABELS = {
+  retry: '已修复工作材料，请重试',
+  guide: '原 Agent 调整操作后继续',
+  stop: '无法自动恢复，需要停止',
+  finish: '执行空转收尾',
+};
+
+// 这些错误属于主动暂停/取消、模型通道不可用或已明确的本机环境占用，不启动诊断 Agent。
+const SHORT_CIRCUIT_ERROR_CODES = new Set([
+  'TASK_CANCELLED',
+  'CONTENT_GENERATION_PAUSED',
+  'AI_QUEUE_SCOPE_PAUSED',
+  'AI_UPSTREAM_UNAVAILABLE',
+  'AI_BALANCE_INSUFFICIENT',
+  'OPENXML_ENVIRONMENT',
+  'BID_TEMPLATE_IN_USE',
+  'AGENT_DISCONNECTED',
+  AGENT_STALLED_LOOP_CODE,
+  TASK_DIAGNOSED_FAILURE_CODE,
+]);
 
 function createStalledLoopError(message) {
   const error = new Error(message);
   error.code = AGENT_STALLED_LOOP_CODE;
+  error.diagnosed = true;
+  error.userMessage = message;
   return error;
+}
+
+/** 构造已由诊断生成的面向用户失败错误，保留原始异常供本地日志排查。 */
+function createDiagnosedFailureError(userMessage, { cause, diagnosis, diagnosisFailed = false } = {}) {
+  const message = String(userMessage || '').trim() || '当前步骤未能完成，请稍后重试或查看本地日志。';
+  const error = new Error(message);
+  error.code = TASK_DIAGNOSED_FAILURE_CODE;
+  error.diagnosed = true;
+  error.userMessage = message;
+  if (diagnosis) error.diagnosis = diagnosis;
+  if (diagnosisFailed) error.diagnosisFailed = true;
+  if (cause) error.originalError = cause;
+  return error;
+}
+
+/** 判断错误是否应跳过诊断直接交回原流程（取消、暂停、余额不足、模型不可用、文件被占用、已诊断等）。 */
+function shouldSkipDiagnosis(error, signal) {
+  if (signal?.aborted) return true;
+  if (!error) return true;
+  if (error.diagnosed === true) return true;
+  if (error.name === 'AbortError') return true;
+  const code = String(error.code || '').trim();
+  if (SHORT_CIRCUIT_ERROR_CODES.has(code)) return true;
+  // 用户在终止确认弹窗中明确选择终止任务时不再诊断。
+  if (code === 'AGENT_REPORTED_FAILURE' && error.userConfirmedTermination === true) return true;
+  // 官方 API 余额不足（HTTP 402）或模型未配置/鉴权失败时，诊断 Agent 同样无法调用模型。
+  if (error.status === 402 || error.statusCode === 402) return true;
+  const message = String(error.message || '');
+  if (/insufficient_balance|余额不足|未配置.*模型|API\s*Key.*未配置|401\s*Unauthorized/i.test(message)) return true;
+  return false;
 }
 
 function clip(value, limit) {
@@ -79,6 +138,95 @@ function extractSessionRecord(sessionManager, fromEntryId, { stage = '', session
   return [header, first, ...(omitted > 0 ? [`…（中间 ${omitted} 条记录已省略，需要时检索完整会话文件）`] : []), ...kept].filter(Boolean).join('\n\n');
 }
 
+/** 组装主程序步骤或工具失败时的执行现场说明，供诊断 Agent 读取。 */
+function buildProgramContextMarkdown({ title, stage, goal, progress, error, toolCall, extraSummary, openxml }) {
+  const lines = [
+    '# 程序执行现场',
+    `- 任务：${title || '未命名任务'}`,
+    ...(stage ? [`- 当前步骤/阶段：${stage}`] : []),
+    ...(goal ? [`- 步骤目标：${goal}`] : []),
+    ...(progress ? [`- 当前进度：${progress}`] : []),
+  ];
+  if (toolCall) {
+    lines.push('', '## 失败的工具调用');
+    lines.push(`- 工具：${toolCall.name || '未知'}`);
+    if (toolCall.params !== undefined) lines.push(`- 参数：${clip(argumentsText(toolCall.params), RECORD_LIMITS.args)}`);
+    if (toolCall.consecutiveFailures) lines.push(`- 连续失败次数：${toolCall.consecutiveFailures}`);
+  }
+  if (error) {
+    lines.push('', '## 原始错误信息');
+    lines.push(`- 消息：${clip(error.message || String(error), RECORD_LIMITS.error)}`);
+    if (error.code) lines.push(`- 错误码：${error.code}`);
+    if (error.stack) lines.push(`- 调用栈：\n\`\`\`\n${clip(error.stack, 4000)}\n\`\`\``);
+  }
+  const ox = openxml || error?.openxml;
+  if (ox) {
+    lines.push('', '## Open XML 助手调用记录');
+    if (ox.action) lines.push(`- 动作：${ox.action}`);
+    if (ox.jobDir) lines.push(`- 任务目录：${ox.jobDir}`);
+    if (ox.requestPath) lines.push(`- 请求文件：${ox.requestPath}`);
+    if (ox.resultPath) lines.push(`- 结果文件：${ox.resultPath}`);
+  }
+  if (extraSummary) {
+    lines.push('', '## 补充现场', clip(extraSummary, 20000));
+  }
+  return lines.join('\n');
+}
+
+/** 为允许诊断 Agent 修改的目标工作副本建立快照；验收失败时自动还原。 */
+function createEditableBackups(editableFiles = []) {
+  const normalized = [...new Set(
+    (Array.isArray(editableFiles) ? editableFiles : [])
+      .map(item => (typeof item === 'string' ? item.trim() : String(item?.path || '').trim()))
+      .filter(Boolean)
+      .map(filePath => path.resolve(filePath)),
+  )];
+  if (!normalized.length) {
+    return {
+      files: [],
+      restore() {},
+      cleanup() {},
+    };
+  }
+  const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'yibiao-diag-bak-'));
+  const entries = normalized.map((targetPath, index) => {
+    const exists = fs.existsSync(targetPath);
+    const stat = exists ? fs.statSync(targetPath) : null;
+    const backupPath = path.join(backupDir, `item-${index}`);
+    if (exists) {
+      if (stat.isDirectory()) {
+        fs.cpSync(targetPath, backupPath, { recursive: true, force: true });
+      } else {
+        copyFileToWorkspaceSync(targetPath, backupPath);
+      }
+    }
+    return { targetPath, backupPath, exists, isDir: Boolean(stat?.isDirectory()) };
+  });
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
+  };
+  const restore = () => {
+    if (cleaned) return;
+    for (const entry of entries) {
+      try {
+        if (!entry.exists) {
+          fs.rmSync(entry.targetPath, { recursive: true, force: true });
+        } else if (entry.isDir) {
+          fs.rmSync(entry.targetPath, { recursive: true, force: true });
+          fs.cpSync(entry.backupPath, entry.targetPath, { recursive: true, force: true });
+        } else {
+          copyFileToWorkspaceSync(entry.backupPath, entry.targetPath);
+        }
+      } catch {}
+    }
+    cleanup();
+  };
+  return { files: normalized, restore, cleanup };
+}
+
 function diagnosisSchema(categories) {
   return {
     type: 'object',
@@ -88,6 +236,7 @@ function diagnosisSchema(categories) {
       category: { type: 'string', enum: categories },
       cause: { type: 'string', minLength: 1 },
       evidence: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
+      repair_summary: { type: 'string' },
       guidance: { type: 'string' },
       user_message: { type: 'string' },
     },
@@ -106,89 +255,213 @@ function parseDiagnosis(content, categories) {
   const validate = new Ajv({ allErrors: true, strict: true }).compile(diagnosisSchema(categories));
   if (!validate(value)) return issue(`${DIAGNOSIS_OUTPUT_FILE} 不符合要求：${validate.errors.map(error => `${error.instancePath || '/'} ${error.message}`).join('；')}`);
   if (value.category === 'guide' && !value.guidance?.trim()) return issue('category 为 guide 时必须填写 guidance：给原 Agent 的具体处理说明。');
-  if (value.category !== 'guide' && !value.user_message?.trim()) return issue(`category 为 ${value.category} 时必须填写 user_message：面向用户的简短说明。`);
+  if (value.category === 'retry' && !value.repair_summary?.trim()) return issue('category 为 retry 时必须填写 repair_summary：简述已对工作副本或中间产物做了什么修复。');
+  if ((value.category === 'stop' || value.category === 'finish') && !value.user_message?.trim()) {
+    return issue(`category 为 ${value.category} 时必须填写 user_message：面向不懂软件开发用户的简短中文说明。`);
+  }
   return { value, issues: [] };
 }
 
 function describePrevious(previous) {
   return previous.map((item, index) => item.diagnosis
-    ? `第 ${index + 1} 次诊断：结论 ${item.diagnosis.category}（${CATEGORY_LABELS[item.diagnosis.category]}）；原因：${item.diagnosis.cause}${item.diagnosis.guidance ? `；发给原 Agent 的处理说明：${item.diagnosis.guidance}` : ''}`
+    ? `第 ${index + 1} 次诊断：结论 ${item.diagnosis.category}（${CATEGORY_LABELS[item.diagnosis.category] || item.diagnosis.category}）；原因：${item.diagnosis.cause}${item.diagnosis.repair_summary ? `；已做修复：${item.diagnosis.repair_summary}` : ''}${item.diagnosis.guidance ? `；给原 Agent 的说明：${item.diagnosis.guidance}` : ''}${item.retryError ? `；重试验收仍失败：${clip(item.retryError, 600)}` : ''}`
     : `第 ${index + 1} 次诊断未能完成：${item.error}`).join('\n');
 }
 
-function buildDiagnosisPrompt({ title, stage, prompt, sourceDir, workspaceDir, sessionFile, stateFile, categories, attempt, previous }) {
-  const finish = categories.includes('finish');
-  const sources = [
-    `1. 当前工作区中的 ${SESSION_RECORD_FILE}：程序从原会话摘录的本阶段记录，逐轮列出程序提示、原 Agent 的工具调用和结果。先读它，重点看最后几轮。`,
-    `2. 诊断资料目录：${sourceDir}。这是本客户端的源码，按仓库原目录结构存放（sql/、client/、openxmlhelper/）。只为确认本阶段的完成条件和相关工具时，按阶段名、工具名和提示中的关键词检索。`,
-    `3. 原任务工作区：${workspaceDir}。`,
-    ...(sessionFile ? [`4. 原会话文件：${sessionFile}。JSONL 格式，内容较大，摘录不够时用 rg 检索。`] : []),
-    ...(stateFile ? [`${sessionFile ? 5 : 4}. 任务状态：${stateFile}。`] : []),
-  ];
-  const categoryRules = [
-    '- guide：原 Agent 用当前阶段已有的工具就能完成。在 guidance 中直接对原 Agent 写处理说明：下一步调用哪个工具、关键参数、完成标记放在哪个调用上，以及要避免的做法；不要让它重做已完成的工作，也不写核对、验证或重新检查一类的步骤。',
-    '- stop：问题出在程序或数据状态上，原 Agent 用现有工具无法处理，或者继续执行会损坏结果。在 user_message 中面向不懂软件开发的用户，简单说明发生了什么、建议怎么做，不出现文件名、字段名、代码等术语。',
-    ...(finish ? ['- finish：本阶段剩余工作对后续流程没有严重影响，可以由程序结束本阶段（程序会代为执行本阶段的程序工具或复核收尾，未完成的部分记为遗留问题），然后进入下一阶段。在 user_message 中面向用户说明哪些工作没有完成、对结果有什么影响，同样不出现软件术语。'] : []),
-  ];
-  return `你的任务是找出原 Agent 卡住的直接原因，给出下一步怎么做。不需要找出程序层面的根本原因。
+function buildDiagnosisPrompt({
+  mode = 'stall',
+  title,
+  stage,
+  prompt,
+  sourceDir,
+  workspaceDir,
+  sessionFile,
+  stateFile,
+  hasSessionRecord = true,
+  hasProgramContext = false,
+  readOnlyPaths = [],
+  editableFiles = [],
+  categories,
+  attempt,
+  previous,
+}) {
+  const allowRetry = categories.includes('retry');
+  const allowGuide = categories.includes('guide');
+  const allowFinish = categories.includes('finish');
 
-完成标准：能说清卡在哪一步、为什么没有满足本阶段的完成条件、下一步怎么做，就立即写结论并结束本任务。依据 1～3 条即可。
-不做：不复现问题，不新建工程或编译程序，不分析与本阶段无关的文件，不验证处理方式一定有效（原 Agent 按结论继续执行就是检验）。
+  const sources = [];
+  let idx = 1;
+  if (hasSessionRecord) {
+    sources.push(`${idx++}. 当前工作区中的 ${SESSION_RECORD_FILE}：程序从原会话摘录的本阶段记录，逐轮列出程序提示、原 Agent 的工具调用和结果。先读它，重点看最后几轮。`);
+  }
+  if (hasProgramContext) {
+    sources.push(`${idx++}. 当前工作区中的 ${PROGRAM_CONTEXT_FILE}：失败步骤的目标、进度、原始错误和调用记录。先读它定位直接故障。`);
+  }
+  if (sourceDir) {
+    sources.push(`${idx++}. 诊断资料目录（只读）：${sourceDir}。这是本客户端的源码，按仓库原目录结构存放（sql/、client/、openxmlhelper/）。需要确认步骤逻辑、校验口径或相关工具时按关键词检索。`);
+  }
+  if (workspaceDir) {
+    sources.push(`${idx++}. 原任务工作区（只读）：${workspaceDir}。`);
+  }
+  if (sessionFile) {
+    sources.push(`${idx++}. 原会话文件（只读）：${sessionFile}。JSONL 格式，摘录不够时用 rg 检索。`);
+  }
+  if (stateFile) {
+    sources.push(`${idx++}. 任务状态（只读）：${stateFile}。`);
+  }
+  for (const extra of readOnlyPaths) {
+    sources.push(`${idx++}. 现场参考路径（只读）：${extra}`);
+  }
+
+  const editableSection = editableFiles.length
+    ? `\n允许直接修复的工作副本 / 中间产物（仅限以下路径，程序已在诊断前做快照备份）：\n${editableFiles.map(item => `- ${item}`).join('\n')}\n你可以在当前诊断工作区编写并执行临时脚本来检查或修复上述工作副本，修复完成后由原程序重新执行并按原业务标准验收。\n`
+    : '\n本次没有开放可写工作副本，请勿修改原任务或工作区外的任何文件。\n';
+
+  const modeDescription = mode === 'stall'
+    ? `另一个 Agent（下称原 Agent）正在执行「${title}」任务，在阶段「${stage}」连续 ${STAGE_LOOP_LIMIT} 轮结束本轮都没有完成阶段要求，程序每轮原样重发了同一条提示。程序已暂停原 Agent。`
+    : mode === 'tool_failure'
+      ? `原 Agent 正在执行「${title}」任务（阶段「${stage || '当前阶段'}」），同一业务工具连续多次执行失败，程序已暂停等待诊断。`
+      : mode === 'agent_failure'
+        ? `原 Agent 正在执行「${title}」任务（阶段「${stage || '当前阶段'}」），在重试或提交校验后仍无法通过，原流程准备判定失败，已先交给你诊断。`
+        : `主程序正在执行「${title}」任务（步骤「${stage || '当前步骤'}」），执行出错并准备判定失败，已先保留现场交给你诊断。`;
+
+  const categoryRules = [
+    ...(allowRetry ? ['- retry：你已直接修复允许修改的工作副本或中间产物，让原程序重新执行该步骤并按原标准验收。在 repair_summary 中写明实际做了什么修改；若同时需要原 Agent 配合调整，可补写 guidance。不要把尚未动手的猜测标为 retry。'] : []),
+    ...(allowGuide ? ['- guide：原 Agent 用当前阶段已有的工具就能解决。在 guidance 中直接对原 Agent 写处理说明：下一步调用哪个工具、关键参数、完成标记放在哪个调用上以及要避免的做法；不要让它重做已完成的工作，也不写核对、验证或重新检查一类的步骤。'] : []),
+    ...(allowFinish ? ['- finish：仅用于空转且剩余工作对后续流程没有严重影响，可由程序执行既定收尾函数。在 user_message 中面向普通用户说明哪些工作没有完成及影响，不出现软件术语。'] : []),
+    '- stop：问题出在无法自动修复的数据、外部条件或程序限制上，继续执行无法通过验收或会损坏结果。在 user_message 中面向不懂软件开发的用户，用普通中文写清：哪一步没完成、原因（未查明就如实说明）、实际影响以及用户可行的下一步操作；不得出现文件名、字段名、XML 标签或代码术语。',
+  ];
+
+  const orderHints = [
+    ...(allowRetry ? ['能通过修复允许修改的工作副本解决时选 retry'] : []),
+    ...(allowGuide ? ['原 Agent 调整操作就能完成时选 guide'] : []),
+    ...(allowFinish ? ['原 Agent 无法处理且剩余工作不影响后续流程时选 finish'] : []),
+    '否则选 stop',
+  ];
+
+  return `你的任务是找出当前任务失败或卡住的直接原因；如果能在允许范围内修复工作副本或指导原 Agent 恢复，就执行并交给原程序重试验收；不能恢复时给用户清晰易懂的中文说明。
+
+完成标准：说清直接原因并给出可执行结论即可提交，依据 1～3 条。
+安全约束：
+- 绝不修改、删除或移动用户原件、已确认的业务内容、数据库（yibiao.sqlite）、源码目录以及程序运行环境；
+- 只能在当前诊断工作区写笔记和临时脚本，且只允许修改“允许直接修复的工作副本 / 中间产物”中明确列出的路径；
+- 不新建工程或重新编译客户端程序；不要替原流程跳过步骤或伪造验收结果。
 
 当前问题：
-另一个 Agent（下称原 Agent）正在执行「${title}」任务，在阶段「${stage}」连续 ${STAGE_LOOP_LIMIT} 轮结束本轮都没有完成阶段要求，程序每轮原样重发了同一条提示。程序已暂停原 Agent。
-
-程序反复发出的提示：
-<<<
-${prompt}
->>>
-
-可以阅读的资料：
+${modeDescription}
+${prompt ? `\n当前阶段/操作提示：\n<<<\n${clip(prompt, 8000)}\n>>>\n` : ''}
+可以阅读的只读资料：
 ${sources.join('\n')}
-这些资料只能阅读和分析，绝不修改、删除或移动其中任何文件；不访问以上路径之外的位置。可以使用全部工具和命令（包括 bash），笔记、脚本和结论只写在当前工作区。
-
+${editableSection}
 分析方式：
-对照本阶段要求和原 Agent 最后几轮的实际操作，指出具体卡在哪里，例如调用了错误的工具、把完成标记放在了别的工具上、工具反复报错、误解了要求，或者程序或数据状态异常。只在需要确认完成条件时查阅源码。依据引用会话记录轮次、工作区文件或源码中的具体位置。
+对照现场记录、原始报错和工作文件定位直接故障；只在需要确认步骤逻辑、校验口径或工具行为时检索只读源码。依据引用具体的会话轮次、报错内容、工作文件或源码位置。
 
 结论要求：
 结论只能选一类（category）：
 ${categoryRules.join('\n')}
-选择顺序：原 Agent 能处理时选 guide；原 Agent 无法处理时，${finish ? '剩余工作不影响后续流程的选 finish，否则选 stop' : '选 stop'}。
-${previous.length ? `\n这是第 ${attempt} 次诊断。之前的情况：\n${describePrevious(previous)}\n程序已按上一次结论处理，但原 Agent 之后仍连续 ${STAGE_LOOP_LIMIT} 轮没有进展，或上一次诊断没有完成。结合前次结论及之后的执行记录，定位本次具体问题，避免重复无效建议。结论类别依据本次查明的原因决定。\n` : ''}
+选择顺序：${orderHints.join('；')}。
+${previous.length ? `\n这是第 ${attempt} 次诊断。之前的情况：\n${describePrevious(previous)}\n请结合上次诊断及之后的实际结果，避免重复无效做法，决定本次结论。\n` : ''}
 输出字段：
 - category：${categories.join('、')} 之一；
-- cause：问题原因，一两句话；
+- cause：问题直接原因，一两句话；
 - evidence：依据数组，每项写明出处和内容；
-- guidance：category 为 guide 时必填；
-- user_message：category 为 ${categories.filter(item => item !== 'guide').join(' 或 ')} 时必填。
+${allowRetry ? '- repair_summary：category 为 retry 时必填；\n' : ''}${allowGuide ? '- guidance：category 为 guide 时必填（retry 时可选）；\n' : ''}- user_message：category 为 ${categories.filter(item => item === 'stop' || item === 'finish').join(' 或 ')} 时必填。
 
 提交与结束：
 将诊断结论写入当前工作区的 ${DIAGNOSIS_OUTPUT_FILE}，用 json-validation 自查。在提交结论的最后一次工具调用中设置 task_complete=true，结束本任务。`;
 }
 
-// 诊断任务的工作区约定例外：允许只读访问工作区外的诊断资料和原任务文件。
-function buildWorkspaceInstructions(readablePaths) {
-  return `本任务例外：除当前工作区外，还可以只读访问以下路径：\n${readablePaths.map(item => `- ${item}`).join('\n')}\n不得修改、删除或移动这些路径中的任何文件；其余约定不变。`;
+// 诊断任务的工作区约定例外：显式区分只读路径与允许修复的工作副本路径。
+function buildWorkspaceInstructions(readablePaths, editableFiles = []) {
+  const sections = [];
+  if (readablePaths.length) {
+    sections.push(`本任务例外（只读）：除当前工作区外，可以只读访问以下路径：\n${readablePaths.map(item => `- ${item}`).join('\n')}\n不得修改、删除或移动这些只读路径中的任何文件。`);
+  }
+  if (editableFiles.length) {
+    sections.push(`本任务例外（可写工作副本）：仅允许直接修改以下工作副本 / 中间产物，供原流程重试验收：\n${editableFiles.map(item => `- ${item}`).join('\n')}\n严禁改动上述列表之外的任何文件、用户原件、数据库或程序运行环境。`);
+  }
+  sections.push('其余工作区约定不变。');
+  return sections.join('\n\n');
 }
 
 // 发给原 Agent 的续接提示：说明程序检测到的情况和诊断结论，最后附上原阶段要求。
-function buildGuidancePrompt(diagnosis, stagePrompt) {
-  return `程序检测到你在当前阶段连续 ${STAGE_LOOP_LIMIT} 轮结束本轮都没有完成阶段要求，已暂停并诊断了原因。\n诊断原因：${diagnosis.cause}\n处理说明：${diagnosis.guidance}\n按处理说明继续完成本阶段，保留已完成的内容。\n\n本阶段要求：\n${stagePrompt}`;
+function buildGuidancePrompt(diagnosis, stagePrompt, { mode = 'stall' } = {}) {
+  const lead = mode === 'stall'
+    ? `程序检测到你在当前阶段连续 ${STAGE_LOOP_LIMIT} 轮结束本轮都没有完成阶段要求，已暂停并诊断了原因。`
+    : '程序检测到当前步骤连续受阻，已通过外部诊断分析现场。';
+  const details = [
+    `诊断原因：${diagnosis.cause}`,
+    ...(diagnosis.repair_summary ? [`外部已做的修复：${diagnosis.repair_summary}`] : []),
+    ...(diagnosis.guidance ? [`处理说明：${diagnosis.guidance}`] : []),
+    '请按上述结论继续完成本阶段，保留已完成的内容，并由程序按原标准验收。',
+  ];
+  return `${lead}\n${details.join('\n')}${stagePrompt ? `\n\n本阶段要求：\n${stagePrompt}` : ''}`;
 }
 
-// 启动一次诊断子任务并返回已校验的结论；子任务失败时抛出错误，由 resolveStall 计次。
-async function runDiagnosisTask({ runChildTask, title, stage, prompt, sourceDir, workspaceDir, sessionFile, stateFile, record, categories, attempt, previous, signal, onActivity }) {
-  const readable = [sourceDir, workspaceDir, sessionFile, stateFile].filter(Boolean);
+// 启动一次诊断子任务并返回已校验的结论；子任务失败时抛出错误，由上层计次。
+async function runDiagnosisTask({
+  runChildTask,
+  mode = 'stall',
+  title,
+  stage,
+  prompt = '',
+  sourceDir,
+  workspaceDir = '',
+  sessionFile = '',
+  stateFile = '',
+  record = '',
+  programContext = '',
+  readOnlyPaths = [],
+  editableFiles = [],
+  categories,
+  attempt,
+  previous,
+  signal,
+  onActivity,
+}) {
+  const editableSet = new Set(editableFiles.map(item => path.resolve(item)));
+  const readable = [...new Set([
+    sourceDir,
+    workspaceDir,
+    sessionFile,
+    stateFile,
+    ...readOnlyPaths,
+  ].filter(Boolean).map(item => path.resolve(item)))]
+    .filter(item => !editableSet.has(item));
+
+  const files = [
+    ...(record ? [{ path: SESSION_RECORD_FILE, content: record }] : []),
+    ...(programContext ? [{ path: PROGRAM_CONTEXT_FILE, content: programContext }] : []),
+  ];
+
   const result = await runChildTask({
-    title: `空转诊断：${title}`,
+    title: `故障诊断：${title}`,
     primary_session: false,
     failure_handled_by_parent: true,
+    is_diagnosis: true,
     summary_enabled: false,
-    prompt: buildDiagnosisPrompt({ title, stage, prompt, sourceDir, workspaceDir, sessionFile, stateFile, categories, attempt, previous }),
-    files: [{ path: SESSION_RECORD_FILE, content: record }],
+    max_turns_per_prompt: DIAGNOSIS_MAX_TURNS,
+    prompt: buildDiagnosisPrompt({
+      mode,
+      title,
+      stage,
+      prompt,
+      sourceDir,
+      workspaceDir,
+      sessionFile,
+      stateFile,
+      hasSessionRecord: Boolean(record),
+      hasProgramContext: Boolean(programContext),
+      readOnlyPaths,
+      editableFiles,
+      categories,
+      attempt,
+      previous,
+    }),
+    files,
     output_file: DIAGNOSIS_OUTPUT_FILE,
     json_validation_schemas: { [DIAGNOSIS_OUTPUT_FILE]: diagnosisSchema(categories) },
-    workspace_instructions: buildWorkspaceInstructions(readable),
+    workspace_instructions: buildWorkspaceInstructions(readable, editableFiles),
     max_retries: 1,
     timeout_ms: DIAGNOSIS_TIMEOUT_MS,
     signal,
@@ -196,6 +469,227 @@ async function runDiagnosisTask({ runChildTask, title, stage, prompt, sourceDir,
     validateOutput: candidate => parseDiagnosis(candidate.output_content, categories),
   });
   return result.validation_result;
+}
+
+/**
+ * 通用故障诊断入口（供 Agent 运行时、工具包装器与主程序步骤共用）。
+ * 返回：
+ * - { skipped: true }：属于取消/暂停/模型不可用/环境占用等短路错误，不介入；
+ * - { action: 'retry', diagnosis, backups }：已修复工作副本，调用方需重调原操作验收，成功后 backups.cleanup()，失败 backups.restore()；
+ * - { action: 'guide', diagnosis }：已生成给原 Agent 的处理说明；
+ * - { action: 'stop', diagnosis?, error }：不可恢复或诊断未完成，error 已携带面向用户的中文 userMessage。
+ */
+async function diagnoseFailure({
+  mode = 'program_failure',
+  title,
+  stage = '',
+  goal = '',
+  progress = '',
+  prompt = '',
+  error,
+  record = '',
+  extraSummary = '',
+  toolCall = null,
+  workspaceDir = '',
+  sessionFile = '',
+  stateFile = '',
+  readOnlyPaths = [],
+  editableFiles = [],
+  allowGuide = false,
+  allowRetry = false,
+  diagnoses = [],
+  maxAttempts = STALL_DIAGNOSIS_LIMIT,
+  runChildTask,
+  sourceDir,
+  signal,
+  notify,
+  onActivity,
+  onLogError,
+}) {
+  if (shouldSkipDiagnosis(error, signal)) return { skipped: true };
+
+  onLogError?.('diagnosis.triggered', {
+    mode,
+    title,
+    stage,
+    error: error?.message || String(error),
+    code: error?.code || '',
+    attempt: diagnoses.length + 1,
+  });
+
+  const categories = [
+    ...(allowRetry && editableFiles.length ? ['retry'] : []),
+    ...(allowGuide ? ['guide'] : []),
+    'stop',
+  ];
+
+  const openxmlPaths = [
+    error?.openxml?.jobDir,
+    error?.openxml?.requestPath,
+    error?.openxml?.resultPath,
+  ].filter(Boolean);
+  const allReadOnly = [...new Set([...readOnlyPaths, ...openxmlPaths].filter(Boolean))];
+  const programContext = buildProgramContextMarkdown({
+    title,
+    stage,
+    goal,
+    progress,
+    error,
+    toolCall,
+    extraSummary,
+    openxml: error?.openxml,
+  });
+
+  if (diagnoses.length >= maxAttempts) {
+    const done = diagnoses.filter(item => item.diagnosis);
+    const lastStop = [...done].reverse().find(item => item.diagnosis?.user_message);
+    const message = lastStop?.diagnosis.user_message
+      || (done.length
+        ? `「${title}」${stage ? `在“${stage}”` : ''}经过 ${diagnoses.length} 次自动诊断与重试后仍未能通过验收，当前步骤已停止。`
+        : `「${title}」${stage ? `在“${stage}”` : ''}执行失败，且自动诊断未能完成，当前步骤已停止。`);
+    return {
+      action: 'stop',
+      error: createDiagnosedFailureError(message, { cause: error, diagnosisFailed: !done.length }),
+    };
+  }
+
+  const attempt = diagnoses.length + 1;
+  notify?.(`「${title}」${stage ? `（${stage}）` : ''}遇到异常，正在自动诊断原因（第 ${attempt}/${maxAttempts} 次）`);
+  const backups = createEditableBackups(allowRetry ? editableFiles : []);
+  let diagnosis = null;
+  try {
+    diagnosis = await runDiagnosisTask({
+      runChildTask,
+      mode,
+      title,
+      stage,
+      prompt,
+      sourceDir,
+      workspaceDir,
+      sessionFile,
+      stateFile,
+      record,
+      programContext,
+      readOnlyPaths: allReadOnly,
+      editableFiles: backups.files,
+      categories,
+      attempt,
+      previous: [...diagnoses],
+      signal,
+      onActivity,
+    });
+    diagnoses.push({ diagnosis });
+  } catch (diagError) {
+    backups.restore();
+    if (signal?.aborted) throw signal.reason || diagError;
+    const reason = diagError?.message || String(diagError);
+    diagnoses.push({ error: reason });
+    onLogError?.('diagnosis.failed', { mode, title, stage, attempt, error: reason });
+    notify?.(`自动诊断未能完成：${reason.slice(0, 160)}`);
+    const message = `「${title}」${stage ? `在“${stage}”` : ''}未能完成，自动诊断也未能完成，当前步骤已停止。请查看本地日志或稍后重试。`;
+    return {
+      action: 'stop',
+      error: createDiagnosedFailureError(message, { cause: error, diagnosisFailed: true }),
+    };
+  }
+
+  if (diagnosis.category === 'retry') {
+    notify?.(`诊断完成：${diagnosis.cause}。已尝试修复工作材料，正在重新执行并验收。`);
+    return { action: 'retry', diagnosis, backups };
+  }
+
+  if (diagnosis.category === 'guide') {
+    backups.restore();
+    notify?.(`诊断完成：${diagnosis.cause}。已将处理说明发给 Agent 继续执行。`);
+    return { action: 'guide', diagnosis };
+  }
+
+  backups.restore();
+  notify?.(`诊断结论：${diagnosis.cause}。当前步骤无法自动恢复。`);
+  return {
+    action: 'stop',
+    diagnosis,
+    error: createDiagnosedFailureError(diagnosis.user_message, { cause: error, diagnosis }),
+  };
+}
+
+/**
+ * 主程序独立步骤/并行步骤的通用故障诊断与重试包装器：
+ * 执行 work() 出错时先保留现场进入诊断；若诊断返回 retry，则重调 work() 按原业务标准验收；
+ * 验收通过清理备份，仍失败则自动回滚该轮修改，最多诊断 maxAttempts 次；不能恢复时抛出面向用户的中文说明。
+ */
+async function runStepWithDiagnosis({
+  title,
+  stage = '',
+  goal = '',
+  progress = '',
+  work,
+  getEditableFiles,
+  getReadOnlyPaths,
+  getExtraSummary,
+  maxAttempts = STALL_DIAGNOSIS_LIMIT,
+  diagnose,
+  signal,
+  notify,
+  onLogError,
+}) {
+  const diagnoses = [];
+  let attemptIndex = 0;
+  let pendingError = null;
+  let lastDiagnosis = null;
+
+  while (true) {
+    if (!pendingError) {
+      try {
+        return await work({ attempt: attemptIndex, diagnoses, diagnosis: lastDiagnosis });
+      } catch (error) {
+        if (shouldSkipDiagnosis(error, signal) || typeof diagnose !== 'function') throw error;
+        pendingError = error;
+      }
+    }
+
+    const error = pendingError;
+    pendingError = null;
+    const editableFiles = typeof getEditableFiles === 'function' ? await getEditableFiles(error) : [];
+    const readOnlyPaths = typeof getReadOnlyPaths === 'function' ? await getReadOnlyPaths(error) : [];
+    const extraSummary = typeof getExtraSummary === 'function' ? await getExtraSummary(error) : '';
+    const outcome = await diagnose({
+      mode: 'program_failure',
+      title,
+      stage,
+      goal,
+      progress,
+      error,
+      extraSummary,
+      readOnlyPaths,
+      editableFiles,
+      allowGuide: false,
+      allowRetry: editableFiles.length > 0,
+      diagnoses,
+      maxAttempts,
+      signal,
+      notify,
+      onLogError,
+    });
+    if (outcome.skipped) throw error;
+    if (outcome.action !== 'retry') throw outcome.error || error;
+
+    attemptIndex += 1;
+    lastDiagnosis = outcome.diagnosis;
+    try {
+      const result = await work({ attempt: attemptIndex, diagnoses, diagnosis: outcome.diagnosis });
+      outcome.backups.cleanup();
+      return result;
+    } catch (retryError) {
+      // 验收未通过时先回滚本次修改，记录失败原因后进入下一轮诊断或停止。
+      outcome.backups.restore();
+      if (shouldSkipDiagnosis(retryError, signal)) throw retryError;
+      if (diagnoses.length > 0) {
+        diagnoses[diagnoses.length - 1].retryError = retryError?.message || String(retryError);
+      }
+      pendingError = retryError;
+    }
+  }
 }
 
 // 判定空转后按诊断结论处理并返回最终续接：guide 换成诊断说明，stop 抛出停止错误，finish 交给本阶段登记的收尾函数。
@@ -226,7 +720,7 @@ async function resolveStall({ continuation, diagnoses, guard, finisher, meta, ru
   if (diagnosis.category === 'guide') {
     notify(`诊断结论：${diagnosis.cause}。已把处理说明发给 Agent 继续执行。`);
     guard.restart();
-    return { ...continuation, prompt: buildGuidancePrompt(diagnosis, continuation.prompt) };
+    return { ...continuation, prompt: buildGuidancePrompt(diagnosis, continuation.prompt, { mode: 'stall' }) };
   }
   if (diagnosis.category === 'finish') {
     notify(`诊断结论：${diagnosis.cause}。由程序结束本阶段：${diagnosis.user_message}`);
@@ -236,7 +730,26 @@ async function resolveStall({ continuation, diagnoses, guard, finisher, meta, ru
 }
 
 module.exports = {
-  AGENT_STALLED_LOOP_CODE, STALL_DIAGNOSIS_LIMIT, DIAGNOSIS_OUTPUT_FILE, SESSION_RECORD_FILE,
-  extractSessionRecord, diagnosisSchema, parseDiagnosis, buildDiagnosisPrompt, buildWorkspaceInstructions,
-  buildGuidancePrompt, runDiagnosisTask, resolveStall,
+  AGENT_STALLED_LOOP_CODE,
+  TASK_DIAGNOSED_FAILURE_CODE,
+  STALL_DIAGNOSIS_LIMIT,
+  DIAGNOSIS_OUTPUT_FILE,
+  SESSION_RECORD_FILE,
+  PROGRAM_CONTEXT_FILE,
+  DIAGNOSIS_MAX_TURNS,
+  createStalledLoopError,
+  createDiagnosedFailureError,
+  shouldSkipDiagnosis,
+  createEditableBackups,
+  extractSessionRecord,
+  buildProgramContextMarkdown,
+  diagnosisSchema,
+  parseDiagnosis,
+  buildDiagnosisPrompt,
+  buildWorkspaceInstructions,
+  buildGuidancePrompt,
+  runDiagnosisTask,
+  diagnoseFailure,
+  runStepWithDiagnosis,
+  resolveStall,
 };

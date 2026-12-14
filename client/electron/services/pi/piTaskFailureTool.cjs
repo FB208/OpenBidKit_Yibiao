@@ -85,7 +85,7 @@ function createPiTaskFailureTool({ Type, reportTaskFailure, requestTerminationDe
         auto_answer: !continued,
       }, signal);
       if (answer.selected_option === TERMINATE_OPTION.label) {
-        reportTaskFailure(`${reason}（已按您的选择终止任务）`);
+        reportTaskFailure(`${reason}（已按您的选择终止任务）`, { userConfirmedTermination: true });
         const result = { terminated: true, reason };
         return {
           content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],

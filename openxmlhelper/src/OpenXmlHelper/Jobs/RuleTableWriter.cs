@@ -175,7 +175,7 @@ static class RuleTableWriter
         WordStructure.RemoveRange(paragraphs.Skip(1).ToList());
         var sourceRun = paragraph.Descendants<Wp.Run>().FirstOrDefault(run => run.Elements<Wp.Text>().Any()) ?? paragraph.Descendants<Wp.Run>().FirstOrDefault();
         var run = new Wp.Run();
-        if (sourceRun?.RunProperties is not null) run.AppendChild((Wp.RunProperties)sourceRun.RunProperties.CloneNode(true));
+        if (sourceRun?.RunProperties is not null) run.AppendChild(OriginSafeValidation.CloneRunProperties(sourceRun.RunProperties));
         AppendLines(run, value);
         WordStructure.ClearContent(paragraph);
         return paragraph.AppendChild(run);
@@ -245,7 +245,7 @@ static class RuleTableWriter
                 var paragraph = new Wp.Paragraph();
                 if (sourceParagraph?.ParagraphProperties is not null)
                 {
-                    paragraph.AppendChild((Wp.ParagraphProperties)sourceParagraph.ParagraphProperties.CloneNode(true));
+                    paragraph.AppendChild(OriginSafeValidation.CloneParagraphProperties(sourceParagraph.ParagraphProperties));
                 }
                 written.Add(paragraph.AppendChild(TemplateFieldSdtWriter.CreateValueRun([line], sourceRun)));
                 replacements.Add(paragraph);

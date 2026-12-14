@@ -24,6 +24,8 @@ const {
 
 const { NATIVE_AGENT_TOOLS } = require('../agent/agentToolEnvironment.cjs');
 const { createPiParallelSearchTools } = require('./piParallelSearchTools.cjs');
+const { shouldSkipDiagnosis } = require('./piStallDiagnosis.cjs');
+const BUSINESS_TOOL_FAILURE_THRESHOLD = 3;
 let piModulesPromise = null;
 const FIXED_TOOL_LIST_INSTRUCTIONS = '工具列表覆盖本任务的全部阶段。read、write、edit、bash、grep、find、ls 全程可用，优先按当前任务指导选择工具；业务工具仍按当前阶段使用。';
 
@@ -49,8 +51,66 @@ function normalizeOutputLimit(contextLength) {
   return Math.min(32768, normalizedContextLength);
 }
 
+/**
+ * 为业务工具统一包装连续失败诊断：
+ * 偶发校验/参数报错仍原样返回原 Agent 自主修正；同一工具动作连续失败达到阈值才交由外部诊断处理。
+ */
+function wrapBusinessToolWithDiagnosis(tool, onBusinessToolFailure) {
+  if (!tool || typeof tool.execute !== 'function' || typeof onBusinessToolFailure !== 'function') return tool;
+  const rawExecute = tool.execute.bind(tool);
+  const failureCounts = new Map();
+  return {
+    ...tool,
+    execute: async (toolCallId, params, signal) => {
+      const actionKey = typeof params?.action === 'string' && params.action.trim()
+        ? `${tool.name}\u0000${params.action.trim()}`
+        : tool.name;
+      try {
+        const result = await rawExecute(toolCallId, params, signal);
+        failureCounts.delete(actionKey);
+        return result;
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        // 本机环境占用（如文件被 Word/WPS 锁定）等短路错误无法靠重调解决，直接通知外层终止当前步骤。
+        if (error?.code === 'OPENXML_ENVIRONMENT' || error?.code === 'BID_TEMPLATE_IN_USE') {
+          await onBusinessToolFailure({
+            toolName: tool.name,
+            params,
+            error,
+            consecutiveFailures: 1,
+            environmentError: true,
+            retryTool: () => rawExecute(toolCallId, params, signal),
+          });
+          throw error;
+        }
+        if (shouldSkipDiagnosis(error, signal)) throw error;
+        const count = (failureCounts.get(actionKey) || 0) + 1;
+        failureCounts.set(actionKey, count);
+        if (count < BUSINESS_TOOL_FAILURE_THRESHOLD) throw error;
+        failureCounts.delete(actionKey);
+        const handled = await onBusinessToolFailure({
+          toolName: tool.name,
+          params,
+          error,
+          consecutiveFailures: count,
+          retryTool: () => rawExecute(toolCallId, params, signal),
+        });
+        if (handled?.action === 'retry_result') return handled.result;
+        if (handled?.action === 'guide') {
+          const message = `工具 ${tool.name} 连续 ${count} 次失败，外部诊断处理说明：${handled.guidance}`;
+          return {
+            content: [{ type: 'text', text: message }],
+            details: { ok: false, diagnosed: true, guidance: handled.guidance },
+          };
+        }
+        throw error;
+      }
+    },
+  };
+}
+
 // 创建隔离的 Pi Session；持久任务可在后续完整执行中重新打开原 Session。
-async function createPiSession({ workspaceDir, sessionsDir, sessionFile, environment, proxyInfo, config, timeoutMs, jsonValidationSchemas, requestUserQuestion, requestTerminationDecision, reportTaskFailure, openXmlTool, createTools, activeTools, beforeToolCall, summaryEnabled = true, isFinalToolCall, fixedToolList = false, baseline, parallelSearch = false, workspaceInstructions = '' }) {
+async function createPiSession({ workspaceDir, sessionsDir, sessionFile, environment, proxyInfo, config, timeoutMs, jsonValidationSchemas, requestUserQuestion, requestTerminationDecision, reportTaskFailure, openXmlTool, createTools, activeTools, beforeToolCall, summaryEnabled = true, isFinalToolCall, fixedToolList = false, baseline, parallelSearch = false, workspaceInstructions = '', onBusinessToolFailure = null }) {
   const { codingAgent, piAi, typebox } = await loadPiModules();
   const credentials = new piAi.InMemoryCredentialStore();
   const modelsStore = new piAi.InMemoryModelsStore();
@@ -142,12 +202,12 @@ async function createPiSession({ workspaceDir, sessionsDir, sessionFile, environ
     requestTerminationDecision,
   }));
   const openXmlCustomTool = openXmlTool
-    ? codingAgent.defineTool(createPiOpenXmlTool({
+    ? codingAgent.defineTool(wrapBusinessToolWithDiagnosis(createPiOpenXmlTool({
       workspaceDir,
       Type: typebox.Type,
       reportTaskFailure,
       ...openXmlTool,
-    }))
+    }), onBusinessToolFailure))
     : null;
   const sessionManager = sessionFile
     ? codingAgent.SessionManager.open(sessionFile, sessionsDir, workspaceDir)
@@ -168,7 +228,7 @@ async function createPiSession({ workspaceDir, sessionsDir, sessionFile, environ
   const taskTools = [
     ...(parallelSearch ? createPiParallelSearchTools({ Type: typebox.Type }) : []),
     ...(createTools?.({ Type: typebox.Type, workspaceDir, setActiveTools, baseline }) || []),
-  ].map(tool => codingAgent.defineTool(tool));
+  ].map(tool => codingAgent.defineTool(wrapBusinessToolWithDiagnosis(tool, onBusinessToolFailure)));
   let customTools = [bashTool, jsonValidationTool, userQuestionTool, taskFailureTool, ...(openXmlCustomTool ? [openXmlCustomTool] : []), ...taskTools];
   if (summaryEnabled === false && !isFinalToolCall) {
     customTools = [

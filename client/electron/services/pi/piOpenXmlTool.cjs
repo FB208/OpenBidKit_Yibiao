@@ -404,23 +404,9 @@ function createPiOpenXmlTool({
   // 分类从模型生成的文件读取，保留原工具参数的结构校验。
   const validateFieldSelections = new Ajv({ allErrors: true, strict: true }).compile(TEMPLATE_FIELD_CLASSIFICATION_SCHEMA);
   const scoped = Array.isArray(scopeChapterIds);
-  let repeatedFailure = { key: '', count: 0 };
   // 最近一次成功应用时分类文件的内容和累计成功次数；确认时要求分类文件此后没有修改。
   let lastApplied = null;
   let appliedCount = 0;
-  // 环境错误或同一动作连续返回相同错误时直接报告失败，避免 Agent 反复重试或自行改动运行环境。
-  const handleFailure = (action, error) => {
-    const message = error?.message || String(error);
-    if (error?.code === OPENXML_ENVIRONMENT_ERROR_CODE) {
-      reportTaskFailure?.(message);
-      return;
-    }
-    const key = `${action}\u0000${message}`;
-    repeatedFailure = { key, count: repeatedFailure.key === key ? repeatedFailure.count + 1 : 1 };
-    if (repeatedFailure.count >= REPEATED_FAILURE_LIMIT) {
-      reportTaskFailure?.(`投标模版提取在“${ACTION_LABELS[action] || action}”这一步连续 ${repeatedFailure.count} 次遇到同一问题：${message}`);
-    }
-  };
   const tool = {
     name: OPENXML_TOOL_NAME,
     label: 'Open XML 助手',
@@ -606,20 +592,7 @@ function createPiOpenXmlTool({
       }
     },
   };
-  return {
-    ...tool,
-    // 成功后清空连续失败计数；失败时判断是否需要直接终止任务。
-    execute: async (toolCallId, params, signal) => {
-      try {
-        const result = await tool.execute(toolCallId, params, signal);
-        repeatedFailure = { key: '', count: 0 };
-        return result;
-      } catch (error) {
-        if (!signal?.aborted) handleFailure(String(params?.action || '').trim(), error);
-        throw error;
-      }
-    },
-  };
+  return tool;
 }
 
 function normalizeChapters(chapters) {

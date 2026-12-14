@@ -333,7 +333,7 @@ function registerWorkspaceDatabaseServices({ app, configStore, aiService, agentS
   const taskLogStore = createTaskLogStore({ db: sqliteDatabase.db });
   const credentialLibraryService = createCredentialLibraryService({ app, db: sqliteDatabase.db });
   const knowledgeBaseStore = createKnowledgeBaseStore({ app, db: sqliteDatabase.db });
-  const knowledgeBaseService = createKnowledgeBaseService({ app, aiService, configStore, knowledgeBaseStore });
+  const knowledgeBaseService = createKnowledgeBaseService({ app, aiService, agentService, configStore, knowledgeBaseStore });
   const templateStore = createTemplateStore({ db: sqliteDatabase.db, configStore });
   // 技术方案初始化会写入默认模板，须先同步模板库并修正失效引用。
   templateStore.syncSystemTemplates();

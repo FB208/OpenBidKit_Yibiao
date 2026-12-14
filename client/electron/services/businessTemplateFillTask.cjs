@@ -1189,11 +1189,26 @@ async function runBusinessTemplateFill({
 
   if (current.phase === 'rendering') {
     signal?.throwIfAborted();
-    const missingImages = await renderBusinessTemplate({
+    const doRender = () => renderBusinessTemplate({
       workspaceStore, credentialLibraryService, openXmlHelperService,
       fields: workspaceStore.readBidTemplateFields().fields || [],
       signal,
     });
+    const missingImages = typeof agentService?.runStepWithDiagnosis === 'function'
+      ? await agentService.runStepWithDiagnosis({
+        title: '商务模版填写',
+        stage: '回填商务模版 Word',
+        goal: '按已确认的字段值将商务模版底稿回填为最终 Word',
+        work: doRender,
+        getEditableFiles: () => {
+          const workspaceRoot = path.dirname(path.dirname(workspaceStore.getBidTemplatePath()));
+          const baseAbs = path.resolve(workspaceRoot, workspaceStore.getBidTemplateBaseRelativePath());
+          return fs.existsSync(baseAbs) ? [baseAbs] : [];
+        },
+        signal,
+        notify: message => onActivity?.({ message, visible: true }),
+      })
+      : await doRender();
     update({ phase: 'completed', ...excludeMissingImages(current, missingImages) });
   }
   return current;
