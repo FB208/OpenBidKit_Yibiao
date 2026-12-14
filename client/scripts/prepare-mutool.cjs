@@ -65,7 +65,7 @@ function buildMac(source, output, arch) {
   }
 }
 
-/** 随包保留许可，并指明官方源码和本版本字号补丁的位置。 */
+/** 随包保留许可，并指明官方源码和本版本 DOCX 补丁的位置。 */
 function writeLicenses(source, output) {
   fs.copyFileSync(path.join(source, 'COPYING'), path.join(output, 'COPYING'));
   const notices = ['thirdparty/libjpeg/README', 'thirdparty/freetype/docs/FTL.TXT'];
@@ -81,7 +81,7 @@ function writeLicenses(source, output) {
   fs.writeFileSync(path.join(output, 'NOTICES.txt'), text, 'utf8');
   fs.writeFileSync(path.join(output, 'SOURCE.txt'), [
     `MuPDF ${VERSION} © 2006-2026 Artifex Software, Inc. AGPL-3.0-or-later`, SOURCE_URL, `SHA-256: ${SHA256}`,
-    '易标修改：将 DOCX 的普通和复杂文字字号按整数半磅输出。',
+    '易标修改：将 DOCX 的普通和复杂文字字号按整数半磅输出，按 PDF 页面显示尺寸嵌入 JPEG 或 PNG 图片，保留跨页和重复引用的图片。',
     '本版本补丁和构建脚本位于安装资源 diagnosis-source/source.zip 的 client/scripts/ 目录：',
     'mutool-docx-half-points.patch、prepare-mutool.cjs。',
   ].join('\n'), 'utf8');

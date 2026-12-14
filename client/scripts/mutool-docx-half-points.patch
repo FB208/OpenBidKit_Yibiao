@@ -17,3 +17,175 @@
  		extract_astring_cat(alloc, output, font_size_text);
  		extract_astring_cat(alloc, output, "\"/>");
  	}
+@@ -233,6 +233,9 @@
+ 		extract_astring_t *output,
+ 		image_t           *image)
+ {
++	/* 图片占位和图形共用页面显示尺寸，1 磅 = 12700 EMU。 */
++	const long cx = lround(image->w * 12700);
++	const long cy = lround(image->h * 12700);
+ 	extract_astring_cat(alloc, output, "\n");
+ 	extract_astring_cat(alloc, output, "     <w:p>\n");
+ 	extract_astring_cat(alloc, output, "       <w:r>\n");
+@@ -241,7 +244,7 @@
+ 	extract_astring_cat(alloc, output, "         </w:rPr>\n");
+ 	extract_astring_cat(alloc, output, "         <w:drawing>\n");
+ 	extract_astring_cat(alloc, output, "           <wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\" wp14:anchorId=\"7057A832\" wp14:editId=\"466EB3FB\">\n");
+-	//extract_astring_cat(alloc, output, "             <wp:extent cx=\"2933700\" cy=\"2200275\"/>\n");
++	extract_astring_catf(alloc, output, "             <wp:extent cx=\"%ld\" cy=\"%ld\"/>\n", cx, cy);
+ 	//extract_astring_cat(alloc, output, "             <wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"9525\"/>\n");
+ 	extract_astring_cat(alloc, output, "             <wp:docPr id=\"1\" name=\"Picture 1\"/>\n");
+ 	extract_astring_cat(alloc, output, "             <wp:cNvGraphicFramePr>\n");
+@@ -272,7 +275,7 @@
+ 	extract_astring_cat(alloc, output, "                   <pic:spPr bwMode=\"auto\">\n");
+ 	extract_astring_cat(alloc, output, "                     <a:xfrm>\n");
+ 	extract_astring_cat(alloc, output, "                       <a:off x=\"0\" y=\"0\"/>\n");
+-	//extract_astring_cat(alloc, output, "                       <a:ext cx=\"2933700\" cy=\"2200275\"/>\n");
++	extract_astring_catf(alloc, output, "                       <a:ext cx=\"%ld\" cy=\"%ld\"/>\n", cx, cy);
+ 	extract_astring_cat(alloc, output, "                     </a:xfrm>\n");
+ 	extract_astring_cat(alloc, output, "                     <a:prstGeom prst=\"rect\">\n");
+ 	extract_astring_cat(alloc, output, "                       <a:avLst/>\n");
+--- a/thirdparty/extract/src/extract.c
++++ b/thirdparty/extract/src/extract.c
+@@ -477,7 +477,8 @@
+ {
+ 	int     e = -1;
+ 	int      p;
+-	images_t images = {0};
++	/* 逐页追加图片和类型，保留前面各页在正文中的图片引用。 */
++	images_t images = *o_images;
+ 
+ 	outf("extract_document_images(): images.images_num=%i", images.images_num);
+ 	for (p=0; p<document->pages_num; ++p)
+@@ -536,16 +537,8 @@
+ 
+ 	e = 0;
+ end:
+-
+-	if (e)
+-	{
+-		extract_free(alloc, &images.images);
+-	}
+-	else
+-	{
+-		*o_images = images;
+-	}
+-
++	/* 已从页面移出的图片统一由整本清单释放。 */
++	*o_images = images;
+ 	return e;
+ }
+ 
+--- a/source/fitz/output-docx.c
++++ b/source/fitz/output-docx.c
+@@ -170,70 +170,60 @@
+ 	fz_free(writer->ctx, image_data);
+ }
+ 
++/* 按 PDF 页面显示尺寸嵌入 Word 能直接解码的图片。 */
+ static void dev_fill_image(fz_context *ctx, fz_device *dev_, fz_image *img, fz_matrix ctm, float alpha, fz_color_params color_params)
+ {
+ 	fz_docx_device *dev = (fz_docx_device*) dev_;
+-	const char *type = NULL;
+ 	fz_compressed_buffer *compressed = fz_compressed_image_buffer(ctx, img);
+-
++	fz_pixmap *pix = NULL;
++	fz_device *draw = NULL;
++
++	fz_var(pix);
++	fz_var(draw);
+ 	assert(!dev->writer->ctx);
+ 	dev->writer->ctx = ctx;
+ 	fz_try(ctx)
+ 	{
+-		if (compressed)
++		const fz_rect bounds = fz_transform_rect(fz_unit_rect, ctm);
++		const char *type = "png";
++		fz_buffer *buffer;
++		unsigned char *data;
++		size_t datasize;
++
++		if (img->mask)
+ 		{
+-			if (0) { /* For alignment */ }
+-			else if (compressed->params.type == FZ_IMAGE_RAW) type = "raw";
+-			else if (compressed->params.type == FZ_IMAGE_FAX) type = "fax";
+-			else if (compressed->params.type == FZ_IMAGE_FLATE) type = "flate";
+-			else if (compressed->params.type == FZ_IMAGE_LZW) type = "lzw";
+-			else if (compressed->params.type == FZ_IMAGE_BROTLI) type = "brotli";
+-			else if (compressed->params.type == FZ_IMAGE_BMP) type = "bmp";
+-			else if (compressed->params.type == FZ_IMAGE_GIF) type = "gif";
+-			else if (compressed->params.type == FZ_IMAGE_JBIG2) type = "jbig2";
+-			else if (compressed->params.type == FZ_IMAGE_JPEG) type = "jpeg";
+-			else if (compressed->params.type == FZ_IMAGE_JPX) type = "jpx";
+-			else if (compressed->params.type == FZ_IMAGE_JXR) type = "jxr";
+-			else if (compressed->params.type == FZ_IMAGE_PNG) type = "png";
+-			else if (compressed->params.type == FZ_IMAGE_PNM) type = "pnm";
+-			else if (compressed->params.type == FZ_IMAGE_TIFF) type = "tiff";
+-
+-			if (type)
+-			{
+-				/* Write out raw data. */
+-				unsigned char *data;
+-				size_t datasize = fz_buffer_extract(ctx, compressed->buffer, &data);
+-				if (extract_add_image(
+-						dev->writer->extract,
+-						type,
+-						ctm.e /*x*/,
+-						ctm.f /*y*/,
+-						img->w /*w*/,
+-						img->h /*h*/,
+-						data,
+-						datasize,
+-						writer_image_free,
+-						dev->writer
+-						))
+-				{
+-					fz_throw(ctx, FZ_ERROR_LIBRARY, "Failed to add image type=%s", type);
+-				}
+-			}
+-			else
+-			{
+-				/* We don't recognise this image type, so ignore. */
+-			}
++			/* PDF 的透明蒙版独立存储，按原图分辨率合成后再编码。 */
++			fz_matrix scale = fz_scale(img->w, img->h);
++			pix = fz_new_pixmap(ctx, fz_device_rgb(ctx), img->w, img->h, NULL, 1);
++			fz_clear_pixmap(ctx, pix);
++			draw = fz_new_draw_device(ctx, fz_identity, pix);
++			fz_clip_image_mask(ctx, draw, img->mask, scale, fz_infinite_rect);
++			fz_fill_image(ctx, draw, img, scale, alpha, color_params);
++			fz_pop_clip(ctx, draw);
++			fz_close_device(ctx, draw);
++			buffer = fz_new_buffer_from_pixmap_as_png(ctx, pix, color_params);
++		}
++		else if (compressed && compressed->params.type == FZ_IMAGE_JPEG &&
++			(fz_colorspace_is_rgb(ctx, img->colorspace) || fz_colorspace_is_gray(ctx, img->colorspace)))
++		{
++			/* 复制 JPEG 原始字节，不取走后续引用还要读取的共享数据。 */
++			type = "jpeg";
++			buffer = fz_clone_buffer(ctx, compressed->buffer);
+ 		}
+ 		else
+-		{
+-			/*
+-			 * Compressed data not available, so we could write out
+-			 * raw pixel values. But for now we ignore.
+-			 */
+-		}
++			buffer = fz_new_buffer_from_image_as_png(ctx, img, color_params);
++
++		datasize = fz_buffer_extract(ctx, buffer, &data);
++		fz_drop_buffer(ctx, buffer);
++		if (extract_add_image(dev->writer->extract, type, ctm.e, ctm.f,
++			bounds.x1 - bounds.x0, bounds.y1 - bounds.y0,
++			data, datasize, writer_image_free, dev->writer))
++			fz_throw(ctx, FZ_ERROR_LIBRARY, "Failed to add image type=%s", type);
+ 	}
+ 	fz_always(ctx)
+ 	{
++		fz_drop_device(ctx, draw);
++		fz_drop_pixmap(ctx, pix);
+ 		dev->writer->ctx = NULL;
+ 	}
+ 	fz_catch(ctx)
