@@ -258,6 +258,7 @@ AI 标书还处于初级阶段，一片蓝海，友商团结起来，才能把 A
 - 感谢所有用户的支持与信任
 - 特别鸣谢 <a href="https://linux.do/" rel="nofollow">linuxdo</a> 佬友们的支持与鼓励
 - 感谢以下开源项目：[antvis/Infographic](https://github.com/antvis/Infographic)、[wheresryan22/anatomy](https://github.com/wheresryan22/anatomy)、[cathrynlavery/diagram-design](https://github.com/cathrynlavery/diagram-design)
+- 招标文件 PDF 转 Word 使用 [ArtifexSoftware/mupdf](https://github.com/ArtifexSoftware/mupdf) 提供的 `mutool` 工具。
 
 
 ### 🦞非开发人员贡献
