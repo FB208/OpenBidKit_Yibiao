@@ -1,36 +1,36 @@
 {
-  "version": "v2.34.3",
-  "name": "v2.34.3",
-  "body": "## 更新内容\n\n- 修复打包报错 (678d3d3f)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.34.2...v2.34.3\n",
-  "released_at": "2026-12-14T10:12:59+08:00",
+  "version": "v2.34.4",
+  "name": "v2.34.4",
+  "body": "## 更新内容\n\n- 修复pdf转word中图片加载不出来的问题 (14134b26)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.34.3...v2.34.4\n",
+  "released_at": "2026-12-14T11:27:03+08:00",
   "files": [
     {
-      "name": "Yibiao-2.34.3-mac-arm64.dmg",
-      "size": 314784909
+      "name": "Yibiao-2.34.4-mac-arm64.dmg",
+      "size": 314788122
     },
     {
-      "name": "Yibiao-2.34.3-mac-arm64.zip",
-      "size": 303540475
+      "name": "Yibiao-2.34.4-mac-arm64.zip",
+      "size": 303542708
     },
     {
-      "name": "Yibiao-2.34.3-mac-x64.dmg",
-      "size": 327371032
+      "name": "Yibiao-2.34.4-mac-x64.dmg",
+      "size": 327374093
     },
     {
-      "name": "Yibiao-2.34.3-mac-x64.zip",
-      "size": 315945573
+      "name": "Yibiao-2.34.4-mac-x64.zip",
+      "size": 315946802
     },
     {
-      "name": "Yibiao-2.34.3-win-x64.exe",
-      "size": 253095116
+      "name": "Yibiao-2.34.4-win-x64.exe",
+      "size": 253092155
     },
     {
-      "name": "Yibiao-2.34.3-win-x64.msi",
-      "size": 271474476
+      "name": "Yibiao-2.34.4-win-x64.msi",
+      "size": 271499052
     },
     {
-      "name": "Yibiao-2.34.3-win-x64.zip",
-      "size": 340438784
+      "name": "Yibiao-2.34.4-win-x64.zip",
+      "size": 340442638
     }
   ]
 }
