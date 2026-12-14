@@ -93,7 +93,7 @@ jobs:
   build-windows:
     name: Build Windows
     needs: create-release
-    runs-on: windows-latest
+    runs-on: windows-2022
 
     defaults:
       run:
