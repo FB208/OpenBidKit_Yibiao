@@ -1,36 +1,36 @@
 {
-  "version": "v2.34.4",
-  "name": "v2.34.4",
-  "body": "## 更新内容\n\n- 修复pdf转word中图片加载不出来的问题 (14134b26)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.34.3...v2.34.4\n",
-  "released_at": "2026-12-14T11:27:03+08:00",
+  "version": "v2.34.5",
+  "name": "v2.34.5",
+  "body": "## 更新内容\n\n- 修复bug (5fc608ca)\n- 第一版实现 (5b05008d)\n- Add MuPDF mutool attribution (c6b4aa44)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.34.4...v2.34.5\n",
+  "released_at": "2026-12-15T10:31:37+08:00",
   "files": [
     {
-      "name": "Yibiao-2.34.4-mac-arm64.dmg",
-      "size": 314788122
+      "name": "Yibiao-2.34.5-mac-arm64.dmg",
+      "size": 314810742
     },
     {
-      "name": "Yibiao-2.34.4-mac-arm64.zip",
-      "size": 303542708
+      "name": "Yibiao-2.34.5-mac-arm64.zip",
+      "size": 303573659
     },
     {
-      "name": "Yibiao-2.34.4-mac-x64.dmg",
-      "size": 327374093
+      "name": "Yibiao-2.34.5-mac-x64.dmg",
+      "size": 327396634
     },
     {
-      "name": "Yibiao-2.34.4-mac-x64.zip",
-      "size": 315946802
+      "name": "Yibiao-2.34.5-mac-x64.zip",
+      "size": 315976376
     },
     {
-      "name": "Yibiao-2.34.4-win-x64.exe",
-      "size": 253092155
+      "name": "Yibiao-2.34.5-win-x64.exe",
+      "size": 253079971
     },
     {
-      "name": "Yibiao-2.34.4-win-x64.msi",
-      "size": 271499052
+      "name": "Yibiao-2.34.5-win-x64.msi",
+      "size": 271453996
     },
     {
-      "name": "Yibiao-2.34.4-win-x64.zip",
-      "size": 340442638
+      "name": "Yibiao-2.34.5-win-x64.zip",
+      "size": 340473882
     }
   ]
 }
