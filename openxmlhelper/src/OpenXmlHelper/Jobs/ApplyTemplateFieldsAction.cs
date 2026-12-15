@@ -42,14 +42,19 @@ static class ApplyTemplateFieldsAction
             {
                 var candidates = TemplateFieldScanner.Scan(document, chapterRanges);
                 var scope = ResolveScope(request.ScopeChapterIds, chapterRanges);
-                // Agent 要去掉的原文、标题段和补充的位置都在同一次扫描的段落上解析，之后与规则候选一样参与校验和写入。
-                var removals = TemplatePositionResolver.ResolveRemovals(request.Removals, candidates);
-                var headings = TemplateHeadings.Resolve(request.Headings, candidates, removals);
-                var positions = TemplatePositionResolver.Resolve(request.Positions, candidates);
-                CheckScope(scope, positions, removals, request.Headings);
+                // Agent 要去掉的原文、标题段、补充位置和候选归类统一收集校验错误，避免多处问题分多轮暴露。
+                var preWriteErrors = new List<string>();
+                var removals = TemplatePositionResolver.ResolveRemovals(request.Removals, candidates, preWriteErrors);
+                var headings = TemplateHeadings.Resolve(request.Headings, candidates, removals, preWriteErrors);
+                var positions = TemplatePositionResolver.Resolve(request.Positions, candidates, preWriteErrors, out var failedPositionIds);
+                CheckScope(scope, positions, removals, request.Headings, preWriteErrors);
                 PlaceTableSlots(candidates, headings);
-                var normalized = NormalizeSelections(request, candidates, scope);
-                CheckSelectedRanges(normalized.Select(item => item.Candidate).Concat(removals));
+                var normalized = NormalizeSelections(request, candidates, scope, failedPositionIds, preWriteErrors);
+                CheckSelectedRanges(normalized.Select(item => item.Candidate).Concat(removals), preWriteErrors);
+                if (preWriteErrors.Count > 0)
+                {
+                    throw new InvalidOperationException(string.Join("\n", preWriteErrors));
+                }
                 // 可重复条目按写入前的位置解析，条目内字段按条编号，写完字段后再加条目书签。
                 var repeats = TemplateRepeats.Resolve(
                     request.Repeats,
@@ -206,7 +211,8 @@ static class ApplyTemplateFieldsAction
         HashSet<string>? scope,
         IReadOnlyList<TemplateFieldCandidate> positions,
         IReadOnlyList<TemplateFieldCandidate> removals,
-        IReadOnlyList<TemplateHeading>? headings)
+        IReadOnlyList<TemplateHeading>? headings,
+        List<string> validationErrors)
     {
         if (scope is null) return;
         var errors = positions.Where(item => !InScope(scope, item.Chapter)).Select(item => $"补充位置 {item.CandidateId}")
@@ -215,7 +221,7 @@ static class ApplyTemplateFieldsAction
             .ToList();
         if (errors.Count > 0)
         {
-            throw new InvalidOperationException($"这些内容不在本组章节内：{string.Join("、", errors.Take(10))}。只处理本组章节，其他章节由别的分组负责。");
+            validationErrors.Add($"这些内容不在本组章节内：{string.Join("、", errors.Take(10))}。只处理本组章节，其他章节由别的分组负责。");
         }
     }
 
@@ -303,7 +309,12 @@ static class ApplyTemplateFieldsAction
 
     sealed record NormalizedField(string Name, string? Instruction, string FillBy);
 
-    static List<NormalizedSelection> NormalizeSelections(ApplyTemplateFieldsRequest request, TemplateFieldCandidateFile candidateFile, HashSet<string>? scope)
+    static List<NormalizedSelection> NormalizeSelections(
+        ApplyTemplateFieldsRequest request,
+        TemplateFieldCandidateFile candidateFile,
+        HashSet<string>? scope,
+        HashSet<string> failedPositionIds,
+        List<string> validationErrors)
     {
         var candidateMap = candidateFile.Candidates.ToDictionary(item => item.CandidateId, StringComparer.Ordinal);
         var ignoredIds = (request.IgnoredCandidateIds ?? [])
@@ -326,14 +337,14 @@ static class ApplyTemplateFieldsAction
         }).ToList();
         if (selections.Any(item => item.CandidateId.Length == 0 || item.Name.Length == 0 || item.Subject.Length == 0))
         {
-            throw new InvalidOperationException("模板字段缺少 candidate_id、name 或 subject");
+            validationErrors.Add("模板字段缺少 candidate_id、name 或 subject");
         }
         if (selections.Any(item => item.FillBy is not ("ai" or "manual" or TemplateFieldKinds.RuleFillBy)))
         {
-            throw new InvalidOperationException("fill_by 只能是 ai、manual 或 rule");
+            validationErrors.Add("fill_by 只能是 ai、manual 或 rule");
         }
 
-        var fieldIds = selections.Select(item => item.CandidateId).ToList();
+        var fieldIds = selections.Select(item => item.CandidateId).Where(item => item.Length > 0).ToList();
         var duplicateFieldIds = fieldIds
             .GroupBy(item => item, StringComparer.Ordinal)
             .Where(group => group.Count() > 1)
@@ -346,7 +357,8 @@ static class ApplyTemplateFieldsAction
             .ToList();
         var overlapIds = fieldIds.Intersect(ignoredIds, StringComparer.Ordinal).ToList();
         var classifiedIds = fieldIds.Concat(ignoredIds).Distinct(StringComparer.Ordinal).ToList();
-        var unknownIds = classifiedIds.Where(item => !candidateMap.ContainsKey(item)).ToList();
+        // 已在 positions 阶段解析失败的补充位置不再重复报“无效候选”。
+        var unknownIds = classifiedIds.Where(item => !candidateMap.ContainsKey(item) && !failedPositionIds.Contains(item)).ToList();
         // 分组校验只要求本组章节的候选全部归类，也不能分类其他章节的候选。
         var outsideIds = classifiedIds.Where(item => candidateMap.TryGetValue(item, out var candidate) && !InScope(scope, candidate.Chapter)).ToList();
         var unclassified = candidateMap.Values
@@ -364,15 +376,18 @@ static class ApplyTemplateFieldsAction
         if (unusedPositionIds.Count > 0) classificationErrors.Add($"补充位置没有对应字段，写入 fields，不需要的从 positions 中删除：{string.Join('、', unusedPositionIds)}");
         if (classificationErrors.Count > 0)
         {
-            throw new InvalidOperationException(
+            validationErrors.Add(
                 $"候选分类未通过（候选总数 {candidateMap.Count}，fields {selections.Count} 项，ignored_candidate_ids {ignoredIds.Count} 项）：{string.Join("；", classificationErrors)}。" +
                 "apply-template-fields 不会记忆或合并前一次失败调用的参数；请重新提交完整 fields 和 ignored_candidate_ids，每个候选必须且只能归入一类（不需要的补充位置可放入 ignored_candidate_ids），禁止增量补交或使用通配符。");
         }
 
+        // 只对已解析到候选的项继续校验规则、附件拆分、同名一致性和段内重叠。
+        var knownSelections = selections.Where(item => candidateMap.ContainsKey(item.CandidateId)).ToList();
+
         // rule 只用于规则和页码章节的表格单元格和表格位置（回填时按表格结构写入），表格位置只能由 rule 编制。
         var ruleErrors = new List<string>();
         bool IsRule(TemplateFieldSelection item) => item.FillBy == TemplateFieldKinds.RuleFillBy;
-        foreach (var item in selections)
+        foreach (var item in knownSelections)
         {
             var candidate = candidateMap[item.CandidateId];
             if (candidate.FromPosition && IsRule(item) && candidate.Kind != TemplateFieldKinds.TableSlot)
@@ -393,13 +408,13 @@ static class ApplyTemplateFieldsAction
             }
         }
         // 规则表的数据行由程序整行替换，同一行中的其他位置也只能是 rule 字段或忽略。
-        var ruleRows = selections
+        var ruleRows = knownSelections
             .Where(IsRule)
             .Select(item => candidateMap[item.CandidateId])
             .Where(candidate => candidate.TableId is not null)
             .Select(candidate => (candidate.TableId, candidate.RowNumber))
             .ToHashSet();
-        foreach (var item in selections.Where(item => !IsRule(item)))
+        foreach (var item in knownSelections.Where(item => !IsRule(item)))
         {
             var candidate = candidateMap[item.CandidateId];
             if (candidate.TableId is not null && ruleRows.Contains((candidate.TableId, candidate.RowNumber)))
@@ -409,12 +424,12 @@ static class ApplyTemplateFieldsAction
         }
         if (ruleErrors.Count > 0)
         {
-            throw new InvalidOperationException($"规则和页码字段无效：{string.Join("；", ruleErrors.Take(10))}");
+            validationErrors.Add($"规则和页码字段无效：{string.Join("；", ruleErrors.Take(10))}");
         }
 
         // parts 只用于附件位置，至少两项且候选内不重名；部分未写 instruction 时沿用所在项。
         var partErrors = new List<string>();
-        foreach (var item in selections.Where(item => item.Parts is not null))
+        foreach (var item in knownSelections.Where(item => item.Parts is not null))
         {
             var candidateKind = candidateMap[item.CandidateId].Kind;
             if (candidateKind is not (TemplateFieldKinds.AttachmentSlot or TemplateFieldKinds.AttachmentNote))
@@ -430,17 +445,17 @@ static class ApplyTemplateFieldsAction
         }
         if (partErrors.Count > 0)
         {
-            throw new InvalidOperationException($"附件拆分无效：{string.Join("；", partErrors)}");
+            validationErrors.Add($"附件拆分无效：{string.Join("；", partErrors)}");
         }
 
         // 非自动填写章节的字段改为人工；同名字段在自动填写章节中由程序填写时，这些位置沿用同一个值。拆分的附件按各部分名称分别判断。
         IEnumerable<string> SelectionNames(TemplateFieldSelection item) => item.Parts?.Select(part => part.Name) ?? [item.Name];
-        var autoFilledNames = selections
+        var autoFilledNames = knownSelections
             .Where(item => candidateMap[item.CandidateId].Chapter?.AutoFill != false && item.FillBy == "ai")
             .SelectMany(SelectionNames)
             .ToHashSet(StringComparer.Ordinal);
 
-        var normalized = selections.Select(item =>
+        var normalized = knownSelections.Select(item =>
         {
             var manualChapter = candidateMap[item.CandidateId].Chapter?.AutoFill == false;
             NormalizedField ToField(string name, string? instruction) => new(
@@ -469,7 +484,7 @@ static class ApplyTemplateFieldsAction
             .FirstOrDefault(group => group.Select(item => $"{item.Subject}\u0000{item.FillBy}\u0000{item.Instruction ?? ""}").Distinct(StringComparer.Ordinal).Count() > 1);
         if (inconsistent is not null)
         {
-            throw new InvalidOperationException($"同名字段的 subject、fill_by 和 instruction 必须一致：{inconsistent.Key}");
+            validationErrors.Add($"同名字段的 subject、fill_by 和 instruction 必须一致：{inconsistent.Key}");
         }
 
         var mixedKinds = expanded
@@ -477,15 +492,17 @@ static class ApplyTemplateFieldsAction
             .FirstOrDefault(group => group.Select(item => item.Kind).Distinct(StringComparer.Ordinal).Count() > 1);
         if (mixedKinds is not null)
         {
-            throw new InvalidOperationException($"同名字段的类型必须一致（文本、勾选项、附件不能同名）：{mixedKinds.Key}，涉及 {string.Join('、', mixedKinds.Select(item => item.CandidateId).Distinct(StringComparer.Ordinal))}");
+            validationErrors.Add($"同名字段的类型必须一致（文本、勾选项、附件不能同名）：{mixedKinds.Key}，涉及 {string.Join('、', mixedKinds.Select(item => item.CandidateId).Distinct(StringComparer.Ordinal))}");
         }
 
         return normalized;
     }
 
     /// <summary>同一段内选用的字段和去掉的原文不能重叠，否则写入时位置会互相破坏。</summary>
-    static void CheckSelectedRanges(IEnumerable<TemplateFieldCandidate> selected)
+    static void CheckSelectedRanges(IEnumerable<TemplateFieldCandidate> selected, List<string> validationErrors)
     {
+        static bool IsRemoval(TemplateFieldCandidate item) => item.Kind == TemplateFieldKinds.FormatText;
+        static bool IsPosition(TemplateFieldCandidate item) => item.FromPosition && !IsRemoval(item);
         var conflicts = new List<string>();
         foreach (var group in selected
             .Where(item => item.Target is Wp.Paragraph && item.TargetGroup is null)
@@ -496,16 +513,20 @@ static class ApplyTemplateFieldsAction
             {
                 for (var other = index + 1; other < items.Count; other += 1)
                 {
-                    if (TemplateFieldScanner.RangesOverlap(items[index].Start, items[index].Length, items[other].Start, items[other].Length))
+                    var left = items[index];
+                    var right = items[other];
+                    // 补充位置之间、去掉原文之间的重叠已在解析阶段报出，这里避免重复报告。
+                    if ((IsPosition(left) && IsPosition(right)) || (IsRemoval(left) && IsRemoval(right))) continue;
+                    if (TemplateFieldScanner.RangesOverlap(left.Start, left.Length, right.Start, right.Length))
                     {
-                        conflicts.Add($"{items[index].CandidateId} 与 {items[other].CandidateId}");
+                        conflicts.Add($"{left.CandidateId} 与 {right.CandidateId}");
                     }
                 }
             }
         }
         if (conflicts.Count > 0)
         {
-            throw new InvalidOperationException(
+            validationErrors.Add(
                 $"这些位置在同一段内重叠，只能写入其中一个：{string.Join("、", conflicts.Take(10))}。" +
                 "要改变已有候选的处理方式，把该候选放入 ignored_candidate_ids；不需要的补充位置从 positions 中删除；去掉的文字（rm…）不要与字段重叠。");
         }

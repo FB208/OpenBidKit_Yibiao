@@ -919,7 +919,7 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
         beforeToolCall: payload.before_tool_call,
         workspaceInstructions: payload.workspace_instructions,
         baseline,
-        onBusinessToolFailure: isDiagnosis ? null : async ({ toolName, params, error, consecutiveFailures, environmentError, retryTool }) => {
+        onBusinessToolFailure: isDiagnosis ? null : async ({ toolName, params, error, consecutiveFailures, sameErrorFailures, recentErrors, environmentError, retryTool }) => {
           if (environmentError) {
             if (!activeController.signal.aborted) activeController.abort(error);
             return null;
@@ -929,6 +929,8 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
               toolName,
               params,
               consecutiveFailures,
+              sameErrorFailures,
+              recentErrors,
               workspaceDir,
               sessionFile: session?.sessionFile || '',
               record: extractSessionRecord(session?.sessionManager, stageStartEntryId, { stage: activeTask.workflow_stage, sessionFile: session?.sessionFile || '' }),
@@ -939,7 +941,7 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
           const outcome = await runAgentDiagnosis({
             mode: 'tool_failure',
             error,
-            toolCall: { name: toolName, params, consecutiveFailures },
+            toolCall: { name: toolName, params, consecutiveFailures, sameErrorFailures, recentErrors },
             allowRetry: true,
           });
           if (outcome.skipped) return null;

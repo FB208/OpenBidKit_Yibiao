@@ -25,7 +25,9 @@ const {
 const { NATIVE_AGENT_TOOLS } = require('../agent/agentToolEnvironment.cjs');
 const { createPiParallelSearchTools } = require('./piParallelSearchTools.cjs');
 const { shouldSkipDiagnosis } = require('./piStallDiagnosis.cjs');
-const BUSINESS_TOOL_FAILURE_THRESHOLD = 3;
+// 业务工具连续失败诊断阈值：相同报错连续 3 次判定卡死；每次报错不同时允许推进修复，累计 6 次仍未成功再介入诊断。
+const BUSINESS_TOOL_SAME_ERROR_THRESHOLD = 3;
+const BUSINESS_TOOL_TOTAL_FAILURE_THRESHOLD = 6;
 let piModulesPromise = null;
 const FIXED_TOOL_LIST_INSTRUCTIONS = '工具列表覆盖本任务的全部阶段。read、write、edit、bash、grep、find、ls 全程可用，优先按当前任务指导选择工具；业务工具仍按当前阶段使用。';
 
@@ -53,12 +55,12 @@ function normalizeOutputLimit(contextLength) {
 
 /**
  * 为业务工具统一包装连续失败诊断：
- * 偶发校验/参数报错仍原样返回原 Agent 自主修正；同一工具动作连续失败达到阈值才交由外部诊断处理。
+ * 偶发校验/参数报错仍原样返回原 Agent 自主修正；同一工具动作连续报相同错误达 3 次或累计连续失败达 6 次时，交由外部诊断处理。
  */
 function wrapBusinessToolWithDiagnosis(tool, onBusinessToolFailure) {
   if (!tool || typeof tool.execute !== 'function' || typeof onBusinessToolFailure !== 'function') return tool;
   const rawExecute = tool.execute.bind(tool);
-  const failureCounts = new Map();
+  const failureStates = new Map();
   return {
     ...tool,
     execute: async (toolCallId, params, signal) => {
@@ -67,7 +69,7 @@ function wrapBusinessToolWithDiagnosis(tool, onBusinessToolFailure) {
         : tool.name;
       try {
         const result = await rawExecute(toolCallId, params, signal);
-        failureCounts.delete(actionKey);
+        failureStates.delete(actionKey);
         return result;
       } catch (error) {
         if (signal?.aborted) throw error;
@@ -78,26 +80,36 @@ function wrapBusinessToolWithDiagnosis(tool, onBusinessToolFailure) {
             params,
             error,
             consecutiveFailures: 1,
+            sameErrorFailures: 1,
+            recentErrors: [String(error?.message || error || '').trim()],
             environmentError: true,
             retryTool: () => rawExecute(toolCallId, params, signal),
           });
           throw error;
         }
         if (shouldSkipDiagnosis(error, signal)) throw error;
-        const count = (failureCounts.get(actionKey) || 0) + 1;
-        failureCounts.set(actionKey, count);
-        if (count < BUSINESS_TOOL_FAILURE_THRESHOLD) throw error;
-        failureCounts.delete(actionKey);
+        const errorMessage = String(error?.message || error || '').trim();
+        const prev = failureStates.get(actionKey);
+        const total = (prev?.total || 0) + 1;
+        const sameError = prev && prev.lastErrorKey === errorMessage ? prev.sameError + 1 : 1;
+        const recentErrors = [...(prev?.recentErrors || []), errorMessage];
+        failureStates.set(actionKey, { total, sameError, lastErrorKey: errorMessage, recentErrors });
+        if (sameError < BUSINESS_TOOL_SAME_ERROR_THRESHOLD && total < BUSINESS_TOOL_TOTAL_FAILURE_THRESHOLD) {
+          throw error;
+        }
+        failureStates.delete(actionKey);
         const handled = await onBusinessToolFailure({
           toolName: tool.name,
           params,
           error,
-          consecutiveFailures: count,
+          consecutiveFailures: total,
+          sameErrorFailures: sameError,
+          recentErrors,
           retryTool: () => rawExecute(toolCallId, params, signal),
         });
         if (handled?.action === 'retry_result') return handled.result;
         if (handled?.action === 'guide') {
-          const message = `工具 ${tool.name} 连续 ${count} 次失败，外部诊断处理说明：${handled.guidance}`;
+          const message = `工具 ${tool.name} 连续 ${total} 次失败，外部诊断处理说明：${handled.guidance}`;
           return {
             content: [{ type: 'text', text: message }],
             details: { ok: false, diagnosed: true, guidance: handled.guidance },
@@ -305,6 +317,9 @@ async function createPiSession({ workspaceDir, sessionsDir, sessionFile, environ
 }
 
 module.exports = {
+  BUSINESS_TOOL_SAME_ERROR_THRESHOLD,
+  BUSINESS_TOOL_TOTAL_FAILURE_THRESHOLD,
+  wrapBusinessToolWithDiagnosis,
   createPiSession,
   loadPiModules,
 };

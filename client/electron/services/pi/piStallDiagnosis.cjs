@@ -16,7 +16,8 @@ const SESSION_RECORD_FILE = '原会话记录.md';
 const PROGRAM_CONTEXT_FILE = '程序执行现场.md';
 const DIAGNOSIS_TIMEOUT_MS = 10 * 60 * 1000;
 const DIAGNOSIS_MAX_TURNS = 30;
-const RECORD_LIMITS = { prompt: 20000, text: 2000, args: 2000, result: 2000, error: 8000, total: 200000 };
+// 摘录总字数控制在单次 read 工具 50KB 上限内，避免首轮长提示把末尾真实报错挤出视野。
+const RECORD_LIMITS = { prompt: 2500, text: 1200, args: 1500, result: 1200, error: 4000, total: 15000 };
 const CATEGORY_LABELS = {
   retry: '已修复工作材料，请重试',
   guide: '原 Agent 调整操作后继续',
@@ -151,7 +152,18 @@ function buildProgramContextMarkdown({ title, stage, goal, progress, error, tool
     lines.push('', '## 失败的工具调用');
     lines.push(`- 工具：${toolCall.name || '未知'}`);
     if (toolCall.params !== undefined) lines.push(`- 参数：${clip(argumentsText(toolCall.params), RECORD_LIMITS.args)}`);
-    if (toolCall.consecutiveFailures) lines.push(`- 连续失败次数：${toolCall.consecutiveFailures}`);
+    if (toolCall.consecutiveFailures) {
+      const sameNote = toolCall.sameErrorFailures
+        ? `（其中相同报错连续 ${toolCall.sameErrorFailures} 次）`
+        : '';
+      lines.push(`- 连续失败次数：${toolCall.consecutiveFailures}${sameNote}`);
+    }
+    if (Array.isArray(toolCall.recentErrors) && toolCall.recentErrors.length > 1) {
+      lines.push('- 最近连续失败报错记录：');
+      toolCall.recentErrors.forEach((item, index) => {
+        lines.push(`  ${index + 1}. ${clip(item, 500)}`);
+      });
+    }
   }
   if (error) {
     lines.push('', '## 原始错误信息');
@@ -449,13 +461,19 @@ async function runDiagnosisTask({
   signal,
   onActivity,
 }) {
+  // 临时子会话结束后工作区可能已清理，只向诊断 Agent 暴露实际存在的只读路径。
+  const existingPath = value => (value && fs.existsSync(value) ? value : '');
+  const activeWorkspaceDir = existingPath(workspaceDir);
+  const activeSessionFile = existingPath(sessionFile);
+  const activeStateFile = existingPath(stateFile);
+  const activeReadOnlyPaths = (Array.isArray(readOnlyPaths) ? readOnlyPaths : []).filter(existingPath);
   const editableSet = new Set(editableFiles.map(item => path.resolve(item)));
   const readable = [...new Set([
     sourceDir,
-    workspaceDir,
-    sessionFile,
-    stateFile,
-    ...readOnlyPaths,
+    activeWorkspaceDir,
+    activeSessionFile,
+    activeStateFile,
+    ...activeReadOnlyPaths,
   ].filter(Boolean).map(item => path.resolve(item)))]
     .filter(item => !editableSet.has(item));
 
@@ -477,12 +495,12 @@ async function runDiagnosisTask({
       stage,
       prompt,
       sourceDir,
-      workspaceDir,
-      sessionFile,
-      stateFile,
+      workspaceDir: activeWorkspaceDir,
+      sessionFile: activeSessionFile,
+      stateFile: activeStateFile,
       hasSessionRecord: Boolean(record),
       hasProgramContext: Boolean(programContext),
-      readOnlyPaths,
+      readOnlyPaths: activeReadOnlyPaths,
       editableFiles,
       categories,
       attempt,

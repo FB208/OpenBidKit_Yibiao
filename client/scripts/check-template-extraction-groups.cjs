@@ -278,3 +278,93 @@ test('全部条目带原文位置时直接得到抽章参数', () => {
     { id: 'b', title: '授权书', startBlock: 5, endBlock: 9, source: '招标文件.docx' },
   ]);
 });
+
+test('业务工具连续失败诊断阈值与诊断现场记录：不同报错不 3 次误杀，相同报错 3 次触发，总失败 6 次触发', async () => {
+  const {
+    wrapBusinessToolWithDiagnosis,
+    BUSINESS_TOOL_SAME_ERROR_THRESHOLD,
+    BUSINESS_TOOL_TOTAL_FAILURE_THRESHOLD,
+  } = require('../electron/services/pi/piSessionFactory.cjs');
+  const {
+    buildProgramContextMarkdown,
+    extractSessionRecord,
+  } = require('../electron/services/pi/piStallDiagnosis.cjs');
+
+  assert.equal(BUSINESS_TOOL_SAME_ERROR_THRESHOLD, 3);
+  assert.equal(BUSINESS_TOOL_TOTAL_FAILURE_THRESHOLD, 6);
+
+  // 1. 连续 3 次不同报错不触发诊断；第 4 次成功后清零。
+  const calls1 = [];
+  const errors1 = ['补充位置 p6 找不到', '补充位置 p1 与 p2 重叠', '尚未分类：c_1'];
+  let idx1 = 0;
+  const tool1 = wrapBusinessToolWithDiagnosis({
+    name: 'openxml',
+    async execute() {
+      if (idx1 < errors1.length) throw new Error(errors1[idx1++]);
+      return { ok: true };
+    },
+  }, (payload) => { calls1.push(payload); return null; });
+  for (let i = 0; i < 3; i += 1) {
+    await assert.rejects(() => tool1.execute('id', { action: 'apply-template-fields' }));
+  }
+  assert.equal(calls1.length, 0, '3 次不同报错不应提前熔断');
+  assert.deepEqual(await tool1.execute('id', { action: 'apply-template-fields' }), { ok: true });
+
+  // 2. 相同报错连续 3 次立即触发诊断并带完整历史。
+  const calls2 = [];
+  const tool2 = wrapBusinessToolWithDiagnosis({
+    name: 'openxml',
+    async execute() { throw new Error('同一个错误'); },
+  }, (payload) => { calls2.push(payload); return { action: 'guide', guidance: '按提示修复' }; });
+  await assert.rejects(() => tool2.execute('id', { action: 'apply-template-fields' }));
+  await assert.rejects(() => tool2.execute('id', { action: 'apply-template-fields' }));
+  const guided = await tool2.execute('id', { action: 'apply-template-fields' });
+  assert.equal(calls2.length, 1);
+  assert.equal(calls2[0].consecutiveFailures, 3);
+  assert.equal(calls2[0].sameErrorFailures, 3);
+  assert.deepEqual(calls2[0].recentErrors, ['同一个错误', '同一个错误', '同一个错误']);
+  assert.equal(guided.details.diagnosed, true);
+
+  // 3. 每次报错都不同，累计 6 次触发诊断。
+  const calls3 = [];
+  let idx3 = 0;
+  const tool3 = wrapBusinessToolWithDiagnosis({
+    name: 'openxml',
+    async execute() { throw new Error(`不同错误-${++idx3}`); },
+  }, (payload) => { calls3.push(payload); return null; });
+  for (let i = 0; i < 6; i += 1) {
+    await assert.rejects(() => tool3.execute('id', { action: 'apply-template-fields' }));
+  }
+  assert.equal(calls3.length, 1);
+  assert.equal(calls3[0].consecutiveFailures, 6);
+  assert.equal(calls3[0].sameErrorFailures, 1);
+  assert.equal(calls3[0].recentErrors.length, 6);
+
+  // 4. 程序执行现场包含逐次报错摘要；原会话记录在超长首轮提示下仍控制在 50KB 内且保留末尾报错。
+  const ctxMd = buildProgramContextMarkdown({
+    title: '投标模版提取',
+    stage: '分组分类（第 6/16 组）',
+    error: new Error('不同错误-6'),
+    toolCall: {
+      name: 'openxml',
+      params: { action: 'apply-template-fields' },
+      consecutiveFailures: 6,
+      sameErrorFailures: 1,
+      recentErrors: calls3[0].recentErrors,
+    },
+  });
+  assert.match(ctxMd, /连续失败次数：6（其中相同报错连续 1 次）/);
+  assert.match(ctxMd, /最近连续失败报错记录/);
+  assert.match(ctxMd, /1\. 不同错误-1/);
+  assert.match(ctxMd, /6\. 不同错误-6/);
+
+  const hugePrompt = '中文长提示内容'.repeat(4000);
+  const fakeBranch = [
+    { type: 'message', id: '1', message: { role: 'user', content: [{ type: 'text', text: hugePrompt }] } },
+    { type: 'message', id: '2', message: { role: 'assistant', content: [{ type: 'toolCall', name: 'openxml', arguments: { action: 'apply-template-fields' } }] } },
+    { type: 'message', id: '3', message: { role: 'toolResult', toolName: 'openxml', isError: true, content: [{ type: 'text', text: '最终关键报错：尚未分类 c_demo' }] } },
+  ];
+  const record = extractSessionRecord({ getBranch: () => fakeBranch }, null, { stage: 'test' });
+  assert.ok(Buffer.byteLength(record, 'utf8') < 50 * 1024, '原会话记录应小于 50KB 单次读取上限');
+  assert.match(record, /最终关键报错：尚未分类 c_demo/);
+});

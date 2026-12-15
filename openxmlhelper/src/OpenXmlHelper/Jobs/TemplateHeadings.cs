@@ -17,11 +17,12 @@ static class TemplateHeadings
     const int MatchScore = 60;
     static readonly Regex TopLevelPattern = new(@"^body/\d+:p$", RegexOptions.CultureInvariant);
 
-    /// <summary>按章节顺序返回各章标题段，null 为没有标题段；指定有问题时汇总后一次报错。</summary>
+    /// <summary>按章节顺序返回各章标题段，null 为没有标题段；问题收集到 validationErrors，不提前中断后续校验。</summary>
     public static List<TemplateParagraphEntry?> Resolve(
         IReadOnlyList<TemplateHeading>? headings,
         TemplateFieldCandidateFile scan,
-        IReadOnlyList<TemplateFieldCandidate> removals)
+        IReadOnlyList<TemplateFieldCandidate> removals,
+        List<string> validationErrors)
     {
         var errors = new List<string>();
         var specified = new Dictionary<string, TemplateHeading>(StringComparer.Ordinal);
@@ -70,7 +71,7 @@ static class TemplateHeadings
         }
         if (errors.Count > 0)
         {
-            throw new InvalidOperationException($"headings 无效：{string.Join("；", errors.Take(10))}。请修改分类文件后重新提交。");
+            validationErrors.Add($"headings 无效：{string.Join("；", errors.Take(10))}。请修改分类文件后重新提交。");
         }
         return result;
     }

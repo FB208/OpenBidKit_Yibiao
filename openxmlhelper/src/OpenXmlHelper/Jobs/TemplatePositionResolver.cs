@@ -17,8 +17,12 @@ static class TemplatePositionResolver
     /// <summary>去掉的原文写成格式文字控件，id 由程序按顺序编号。</summary>
     public const string RemovalIdPrefix = "rm";
 
-    /// <summary>解析全部补充位置并追加到扫描结果的候选中；有问题时汇总后一次报错。</summary>
-    public static List<TemplateFieldCandidate> Resolve(IReadOnlyList<TemplatePosition>? positions, TemplateFieldCandidateFile scan)
+    /// <summary>解析全部补充位置并追加到扫描结果的候选中；问题收集到 validationErrors，不提前中断后续校验。</summary>
+    public static List<TemplateFieldCandidate> Resolve(
+        IReadOnlyList<TemplatePosition>? positions,
+        TemplateFieldCandidateFile scan,
+        List<string> validationErrors,
+        out HashSet<string> failedIds)
     {
         var entries = new Dictionary<string, TemplateParagraphEntry>(StringComparer.Ordinal);
         foreach (var entry in scan.Paragraphs) entries.TryAdd(entry.Locator, entry);
@@ -27,6 +31,7 @@ static class TemplatePositionResolver
         var order = scan.Candidates.Select(item => item.Order).DefaultIfEmpty(-1).Max() + 1;
         var errors = new List<string>();
         var resolved = new List<TemplateFieldCandidate>();
+        failedIds = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var position in positions ?? [])
         {
@@ -37,11 +42,12 @@ static class TemplatePositionResolver
             if (id.Length == 0) { errors.Add($"{label}：每个补充位置都要有 id"); continue; }
             if (!usedIds.Add(id)) { errors.Add($"{id}：id 重复"); continue; }
             if (candidateIds.Contains(id)) { errors.Add($"{id}：与已有候选 id 相同，请换一个（如 p1、p2）"); continue; }
-            if (!entries.TryGetValue(at, out var entry)) { errors.Add($"{id}：定位号“{at}”不在投标模版正文中"); continue; }
-            if (entry.Chapter is null) { errors.Add($"{id}：{at} 不在已确认的章节内"); continue; }
+            if (!entries.TryGetValue(at, out var entry)) { errors.Add($"{id}：定位号“{at}”不在投标模版正文中"); failedIds.Add(id); continue; }
+            if (entry.Chapter is null) { errors.Add($"{id}：{at} 不在已确认的章节内"); failedIds.Add(id); continue; }
             if (!entry.Writable)
             {
                 errors.Add($"{id}：{at} 标有〔不可标记〕（含域、图片、修订或已有控件），不能补充位置");
+                failedIds.Add(id);
                 continue;
             }
 
@@ -54,7 +60,11 @@ static class TemplatePositionResolver
                 TableOp => ResolveTable(position, entry, out var candidate) ?? Add(candidate),
                 _ => $"op 只能是 {InsertOp}、{SpanOp}、{ChooseOp}、{AttachmentOp} 或 {TableOp}",
             };
-            if (problem is not null) errors.Add($"{id}：{problem}");
+            if (problem is not null)
+            {
+                errors.Add($"{id}：{problem}");
+                failedIds.Add(id);
+            }
 
             string? Add(TemplateFieldCandidate? candidate)
             {
@@ -67,7 +77,7 @@ static class TemplatePositionResolver
 
         if (errors.Count > 0)
         {
-            throw new InvalidOperationException($"补充位置无效：{string.Join("；", errors.Take(10))}。请修改分类文件中的 positions 后重新提交。");
+            validationErrors.Add($"补充位置无效：{string.Join("；", errors.Take(10))}。请修改分类文件中的 positions 后重新提交。");
         }
 
         // 补充位置之间不能重叠；与规则候选的冲突只在两者都被选用时才有影响，交给写入前的重叠检查。
@@ -79,7 +89,7 @@ static class TemplatePositionResolver
             .ToList();
         if (overlaps.Count > 0)
         {
-            throw new InvalidOperationException($"补充位置无效：这些补充位置在同一段内重叠，只保留一个：{string.Join("、", overlaps.Take(10))}。");
+            validationErrors.Add($"补充位置无效：这些补充位置在同一段内重叠，只保留一个：{string.Join("、", overlaps.Take(10))}。");
         }
 
         scan.Candidates.AddRange(resolved);
@@ -176,9 +186,12 @@ static class TemplatePositionResolver
 
     /// <summary>
     /// 解析要去掉的原文：同段内唯一的一段原文，生成格式文字候选（id 为 rm1、rm2…），写入时包进格式文字控件，导出和预览时去掉。
-    /// 文本框中的文字有兼容显示副本无法同步，不能去掉。有问题时汇总后一次报错。
+    /// 文本框中的文字有兼容显示副本无法同步，不能去掉。问题收集到 validationErrors，不提前中断后续校验。
     /// </summary>
-    public static List<TemplateFieldCandidate> ResolveRemovals(IReadOnlyList<TemplateRemoval>? removals, TemplateFieldCandidateFile scan)
+    public static List<TemplateFieldCandidate> ResolveRemovals(
+        IReadOnlyList<TemplateRemoval>? removals,
+        TemplateFieldCandidateFile scan,
+        List<string> validationErrors)
     {
         var entries = new Dictionary<string, TemplateParagraphEntry>(StringComparer.Ordinal);
         foreach (var entry in scan.Paragraphs) entries.TryAdd(entry.Locator, entry);
@@ -201,7 +214,7 @@ static class TemplatePositionResolver
         }
         if (errors.Count > 0)
         {
-            throw new InvalidOperationException($"removals 无效：{string.Join("；", errors.Take(10))}。请修改分类文件后重新提交。");
+            validationErrors.Add($"removals 无效：{string.Join("；", errors.Take(10))}。请修改分类文件后重新提交。");
         }
         var overlaps = resolved
             .SelectMany((item, index) => resolved.Skip(index + 1)
@@ -211,7 +224,7 @@ static class TemplatePositionResolver
             .ToList();
         if (overlaps.Count > 0)
         {
-            throw new InvalidOperationException($"removals 无效：同一段内去掉的文字重叠，合并成一项：{string.Join("、", overlaps.Take(10))}。");
+            validationErrors.Add($"removals 无效：同一段内去掉的文字重叠，合并成一项：{string.Join("、", overlaps.Take(10))}。");
         }
         return resolved;
     }

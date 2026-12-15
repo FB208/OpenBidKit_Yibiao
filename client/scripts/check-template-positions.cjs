@@ -189,6 +189,21 @@ test('只做可执行性校验：定位不唯一、找不到、补充位置没�
   assert.match(await message({ removals: [...REMOVALS, { at: 'b0', text: '法定代表人资格证明书' }], headings: [{ chapter_id: 'n1', at: 'b0' }] }), /文字全部被去掉了/);
   // 补充位置不需要时可以放入忽略。
   await apply({ ...ok, positions: [...POSITIONS, { id: 'p9', at: 'b8', op: 'insert', after: '天津' }], ignored_candidate_ids: [...ok.ignored_candidate_ids, 'p9'] });
+  // 多类前置校验错误同轮汇总返回：补充位置锚点失败 + 补充位置同段重叠 + 扫描候选漏分类，同时不把解析失败的补充位置误报为无效候选。
+  const firstScanned = ok.fields.find((item) => /^c_/.test(item.candidate_id));
+  const combinedError = await message({
+    fields: ok.fields.filter((item) => item.candidate_id !== firstScanned.candidate_id),
+    positions: [
+      ...POSITIONS,
+      { id: 'p9', at: 'b1', op: 'span', text: '不存在的文字' },
+      { id: 'p10', at: 'b8', op: 'attachment' },
+      { id: 'p11', at: 'b8', op: 'attachment' },
+    ],
+  });
+  assert.match(combinedError, /p9：在 b1 中找不到/);
+  assert.match(combinedError, /p10 与 p11/);
+  assert.match(combinedError, new RegExp(`尚未分类：${firstScanned.candidate_id}`));
+  assert.doesNotMatch(combinedError, /无效候选：.*p9/);
 });
 
 test('写入：补充位置、去掉的原文、择一和附件位生成对应控件，标题段写书签，效果正文按分类显示，回填择一，截章去掉原文', async () => {
@@ -1166,6 +1181,53 @@ test('分组提取走通（假 Agent）：程序抽章扫描、按章节分组�
   assert.deepEqual(tasks, ['投标模版提取']);
   assert.deepEqual(persistent, ['update:success']);
   assert.equal(single.field_count, readJson('technical-plan/flow-fields.json').fields.length);
+
+  // 分组诊断返回 guide 时：保留已完成分组，仅重跑失败分组并把诊断说明带入提示词。
+  const guidedRuns = [];
+  const diagCalls = [];
+  let failGroup2Once = true;
+  const guidedAgentService = {
+    deletePersistentTask() {},
+    async diagnoseFailure(options) {
+      diagCalls.push(options);
+      assert.equal(options.allowGuide, true);
+      assert.equal(options.toolCall.sameErrorFailures, 3);
+      assert.equal(options.toolCall.recentErrors.length, 3);
+      return {
+        action: 'guide',
+        diagnosis: { category: 'guide', cause: '第 2 组漏分类了一个候选', guidance: '补齐漏掉的候选后重新应用并确认' },
+      };
+    },
+    async runTask(payload) {
+      guidedRuns.push({ title: payload.title, prompt: payload.prompt });
+      if (payload.title.includes('第 2/2 组') && failGroup2Once) {
+        failGroup2Once = false;
+        const err = new Error('候选分类未通过：尚未分类：c_demo');
+        err.diagnosisContext = {
+          toolName: 'openxml',
+          params: { action: 'apply-template-fields' },
+          consecutiveFailures: 3,
+          sameErrorFailures: 3,
+          recentErrors: ['错误1', '错误2', '候选分类未通过：尚未分类：c_demo'],
+          workspaceDir: path.join(planDir, 'nonexistent-workspace'),
+        };
+        throw err;
+      }
+      return agentService.runTask(payload);
+    },
+  };
+  await runTemplateExtractionTask({
+    agentService: guidedAgentService,
+    aiService: aiService(4),
+    workspaceStore: store,
+    openXmlHelperService: service,
+    taskId: 'flow-guide',
+    items,
+  });
+  assert.equal(diagCalls.length, 1);
+  assert.equal(guidedRuns.filter((item) => item.title.includes('第 2/2 组')).length, 2, '第 2 组带指导重跑一次');
+  const retryGroup2 = guidedRuns.filter((item) => item.title.includes('第 2/2 组'))[1];
+  assert.match(retryGroup2.prompt, /补齐漏掉的候选后重新应用并确认/);
 });
 
 // 结构规则回归：单元格里唯一的段落整段是格式文字时，截章和整本导出都要留下这个段落（Word 要求单元格以段落结尾），书签不只剩一半。

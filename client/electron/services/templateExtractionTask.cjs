@@ -950,6 +950,7 @@ async function runTemplateExtractionTask({
       // 多组时统稿由程序完成，不建持久 Session；清掉上次提取留下的会话，避免被当作本次结果。
       agentService.deletePersistentTask(TEMPLATE_EXTRACTION_AGENT_TASK_KEY);
       const completedFragments = new Map();
+      const groupGuidance = new Map();
       const groupDiagnoses = [];
       let pendingGroupBackups = null;
       try {
@@ -968,6 +969,18 @@ async function runTemplateExtractionTask({
               { path: GROUP_TEMPLATE_TEXT_FILE, content: groupText },
               { path: AGENT_FIELD_CANDIDATES_FILE, content: `${JSON.stringify(groupCandidates, null, 2)}\n` },
             ];
+            const basePrompt = createGroupPrompt({
+              files,
+              group,
+              groupCount: groups.length,
+              chapterCount: items.length,
+              templateText: groupText,
+              candidateJson: JSON.stringify(groupCandidates),
+            });
+            const priorDiagnosis = groupGuidance.get(group.index);
+            const groupPrompt = priorDiagnosis
+              ? `上一次本组分类未通过，诊断结论如下：\n- 原因：${priorDiagnosis.cause}\n- 处理说明：${priorDiagnosis.guidance}\n本次为重新发起的全新会话，工作区已重置，请按上述说明完整写出本组分类文件并通过校验。\n\n${basePrompt}`
+              : basePrompt;
             try {
               const fragment = await runGroupAgent({
                 ...common,
@@ -975,15 +988,9 @@ async function runTemplateExtractionTask({
                 group,
                 groupCount: groups.length,
                 files,
-                prompt: createGroupPrompt({
-                  files,
-                  group,
-                  groupCount: groups.length,
-                  chapterCount: items.length,
-                  templateText: groupText,
-                  candidateJson: JSON.stringify(groupCandidates),
-                }),
+                prompt: groupPrompt,
               });
+              groupGuidance.delete(group.index);
               completedFragments.set(group.index, fragment);
               step(2, `分组分类：已完成 ${completedFragments.size}/${groups.length} 组`);
               return fragment;
@@ -1026,12 +1033,21 @@ async function runTemplateExtractionTask({
             progress: `已完成 ${completedFragments.size}/${groups.length} 组`,
             error: rawError,
             record: diagContext.record || '',
-            toolCall: diagContext.toolName ? { name: diagContext.toolName, params: diagContext.params, consecutiveFailures: diagContext.consecutiveFailures } : null,
+            extraSummary: '如果共享底稿本身无异常、只是该分组分类写法有误，可选 guide 并写明具体处理说明；程序会保留已完成分组，重新启动该失败分组的全新会话按说明写出完整分类文件。',
+            toolCall: diagContext.toolName
+              ? {
+                name: diagContext.toolName,
+                params: diagContext.params,
+                consecutiveFailures: diagContext.consecutiveFailures,
+                sameErrorFailures: diagContext.sameErrorFailures,
+                recentErrors: diagContext.recentErrors,
+              }
+              : null,
             workspaceDir: diagContext.workspaceDir || '',
             sessionFile: diagContext.sessionFile || '',
             readOnlyPaths: [groupRoot].filter(p => fs.existsSync(p)),
             editableFiles: fs.existsSync(workspaceStore.getBidTemplateSourcePath()) ? [workspaceStore.getBidTemplateSourcePath()] : [],
-            allowGuide: false,
+            allowGuide: true,
             allowRetry: fs.existsSync(workspaceStore.getBidTemplateSourcePath()),
             diagnoses: groupDiagnoses,
             maxAttempts: STALL_DIAGNOSIS_LIMIT,
@@ -1044,7 +1060,16 @@ async function runTemplateExtractionTask({
             throw wrapped;
           }
           if (outcome.action === 'retry') {
+            if (failedGroupIndex && outcome.diagnosis?.guidance) {
+              groupGuidance.set(failedGroupIndex, outcome.diagnosis);
+            }
             pendingGroupBackups = outcome.backups;
+            continue;
+          }
+          if (outcome.action === 'guide') {
+            if (failedGroupIndex && outcome.diagnosis?.guidance) {
+              groupGuidance.set(failedGroupIndex, outcome.diagnosis);
+            }
             continue;
           }
           throw outcome.error || rawError;
