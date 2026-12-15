@@ -464,7 +464,11 @@ function createTaskService({ app, technicalPlanExport, templateStore, aiService,
     if (exportFailureId) {
       const { snapshot } = readExportFailure(app, exportFailureId);
       startBidDocumentAdjustment({ origin: 'export', failureId: exportFailureId,
-        exportOptions: { exportFormat: snapshot.export_format, exportTemplateScope: snapshot.export_template_scope } });
+        exportOptions: {
+          exportFormat: snapshot.export_format,
+          exportTemplateScope: snapshot.export_template_scope,
+          unifyHeadingNumbering: snapshot.unify_heading_numbering,
+        } });
     }
     return technicalPlanStore.loadTechnicalPlan();
   }

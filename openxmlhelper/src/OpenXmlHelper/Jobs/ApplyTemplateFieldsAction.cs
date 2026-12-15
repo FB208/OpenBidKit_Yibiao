@@ -501,7 +501,7 @@ static class ApplyTemplateFieldsAction
     /// <summary>同一段内选用的字段和去掉的原文不能重叠，否则写入时位置会互相破坏。</summary>
     static void CheckSelectedRanges(IEnumerable<TemplateFieldCandidate> selected, List<string> validationErrors)
     {
-        static bool IsRemoval(TemplateFieldCandidate item) => item.Kind == TemplateFieldKinds.FormatText;
+        static bool IsRemoval(TemplateFieldCandidate item) => item.Kind is TemplateFieldKinds.FormatText or TemplateFieldKinds.HeadingNumber;
         static bool IsPosition(TemplateFieldCandidate item) => item.FromPosition && !IsRemoval(item);
         var conflicts = new List<string>();
         foreach (var group in selected

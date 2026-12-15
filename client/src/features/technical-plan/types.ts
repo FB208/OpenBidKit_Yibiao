@@ -99,6 +99,7 @@ export interface TechnicalPlanGenerationConfig {
   globalFactsMode: GlobalFactsMode;
   exportTemplateId: string;
   exportTemplateScope: ExportTemplateScope;
+  unifyHeadingNumbering: boolean;
   contentGenerationOptions: ContentGenerationOptions;
 }
 
@@ -586,6 +587,7 @@ export interface TechnicalPlanState {
   documentAdjustmentEnabled?: boolean;
   exportTemplateId: string;
   exportTemplateScope: ExportTemplateScope;
+  unifyHeadingNumbering: boolean;
   contentGenerationOptions?: ContentGenerationOptions;
   contentGenerationSections: ContentGenerationSections;
   contentGenerationPlans: ContentGenerationPlans;

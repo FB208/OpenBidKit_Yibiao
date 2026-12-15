@@ -968,6 +968,12 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
     setState((prev) => ({ ...prev, exportTemplateScope: saved.exportTemplateScope }));
   };
 
+  // 独立保存按模板统一标题序号开关，导出时实时生效。
+  const saveGenerationUnifyHeadingNumbering = async (unifyHeadingNumbering: boolean) => {
+    const saved = await window.yibiao!.technicalPlan.saveGenerationConfig({ unifyHeadingNumbering });
+    setState((prev) => ({ ...prev, unifyHeadingNumbering: saved.unifyHeadingNumbering }));
+  };
+
   const handleExportTemplateSaved = async (template: ExportTemplateRecord) => {
     await loadExportTemplates();
     try {
@@ -1249,6 +1255,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
           globalFactsMode={state.globalFactsMode || 'fabricate'}
           exportTemplateId={state.exportTemplateId}
           exportTemplateScope={state.exportTemplateScope}
+          unifyHeadingNumbering={state.unifyHeadingNumbering}
           exportTemplates={exportTemplates}
           exportTemplatesLoading={exportTemplatesLoading}
           contentGenerationOptions={state.contentGenerationOptions}
@@ -1265,6 +1272,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
           onGlobalFactsModeChange={saveGenerationGlobalFactsMode}
           onExportTemplateIdChange={saveGenerationExportTemplate}
           onExportTemplateScopeChange={saveGenerationExportTemplateScope}
+          onUnifyHeadingNumberingChange={saveGenerationUnifyHeadingNumbering}
           onCreateExportTemplate={createExportTemplate}
           onContentGenerationOptionsChange={saveContentGenerationOptions}
         />

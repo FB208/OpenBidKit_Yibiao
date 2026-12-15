@@ -117,7 +117,7 @@ static class TemplatePositionResolver
         if (text.Length == 0) return kind switch
         {
             TemplateFieldKinds.Alternatives => $"{ChooseOp} 必须给出 text",
-            TemplateFieldKinds.FormatText => "必须给出要去掉的 text",
+            TemplateFieldKinds.FormatText or TemplateFieldKinds.HeadingNumber => "必须给出要去掉的 text",
             _ => $"{SpanOp} 必须给出 text",
         };
         if (kind != TemplateFieldKinds.Alternatives && position.Options is not null) return "span 不写 options";
@@ -206,8 +206,23 @@ static class TemplatePositionResolver
             if (entry.Chapter is null) { errors.Add($"{label}：不在已确认的章节内"); continue; }
             if (!entry.Writable) { errors.Add($"{label}：该段标有〔不可标记〕，不能去掉其中的文字"); continue; }
             if (entry.InTextBox) { errors.Add($"{label}：文本框中的文字不能去掉"); continue; }
+            var rawKind = (removal.Kind ?? "").Trim();
+            string candidateKind;
+            if (rawKind.Length == 0 || rawKind == TemplateFieldKinds.FormatText)
+            {
+                candidateKind = TemplateFieldKinds.FormatText;
+            }
+            else if (rawKind == TemplateFieldKinds.HeadingNumber)
+            {
+                candidateKind = TemplateFieldKinds.HeadingNumber;
+            }
+            else
+            {
+                errors.Add($"{label}：不支持的 kind“{rawKind}”，只支持省略或 heading-number");
+                continue;
+            }
             var position = new TemplatePosition { Before = removal.Before, After = removal.After, Text = removal.Text ?? "" };
-            var problem = ResolveRange(position, entry, TemplateFieldKinds.FormatText, out var candidate);
+            var problem = ResolveRange(position, entry, candidateKind, out var candidate);
             if (problem is not null) { errors.Add($"{label}：{problem}"); continue; }
             candidate!.CandidateId = $"{RemovalIdPrefix}{index + 1}";
             resolved.Add(candidate);

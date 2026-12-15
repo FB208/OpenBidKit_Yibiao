@@ -67,6 +67,7 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
         outline: state.outlineData.outline,
         export_format: exportFormat || template.config,
         export_template_scope: state.exportTemplateScope,
+        unify_heading_numbering: state.unifyHeadingNumbering,
         workspaceDir: task?.paths.workspaceDir,
       };
     },
@@ -95,7 +96,11 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
       // 调整暂不能启动时，原导出错误和原因一起交给用户。
       try {
         startAdjustment({ origin: 'export', failureId,
-          exportOptions: { exportFormat: snapshot.export_format, exportTemplateScope: snapshot.export_template_scope } });
+          exportOptions: {
+            exportFormat: snapshot.export_format,
+            exportTemplateScope: snapshot.export_template_scope,
+            unifyHeadingNumbering: snapshot.unify_heading_numbering,
+          } });
         return { started: true };
       } catch (startError) {
         throw new Error(`${error.message}\n无法自动修复：${startError.message}`, { cause: error });
@@ -224,9 +229,10 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
           if (level > 6) throw new Error('当前转换器最多支持六级章节标题');
           const label = `${item.number} ${item.title}`;
           if (businessIds.has(item.id)) {
-            // 模版章节使用自带的标题段，不另写程序标题；有商务生成模板时终点锚点移到最后一个生成章节上。
+            // 模版章节使用自带的标题段，不另写程序标题；关闭按模板统一标题序号时，已提取商务模版章节不加导出编号，其余章节编号仍按目录顺延。
             const generated = generatedByNode.get(item.id) || [];
-            ranges.push({ business: { id: item.id, title: item.title, level, number: exportNumbers[index], anchorStart: anchorStarts.get(index) || [], anchorEnd: generated.length ? [] : anchorEnds.get(index) || [], front: index <= tocTopIndex }, useTemplate, pageKind: 'business' });
+            const number = snapshot.unify_heading_numbering === false ? '' : exportNumbers[index];
+            ranges.push({ business: { id: item.id, title: item.title, level, number, anchorStart: anchorStarts.get(index) || [], anchorEnd: generated.length ? [] : anchorEnds.get(index) || [], front: index <= tocTopIndex }, useTemplate, pageKind: 'business' });
             pushGenerated(generated, { index, level, useTemplate, pageKind: 'business' });
             reportEntry(index, label);
             continue;

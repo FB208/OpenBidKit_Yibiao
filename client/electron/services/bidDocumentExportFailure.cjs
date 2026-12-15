@@ -41,6 +41,7 @@ function captureExportFailure(app, snapshot, error, details = {}) {
       project_name: snapshot.project_name,
       export_format: snapshot.export_format,
       export_template_scope: snapshot.export_template_scope,
+      unify_heading_numbering: snapshot.unify_heading_numbering,
       workspaceDir: snapshot.workspaceDir,
     },
     details: rest, artifacts, openxml: error.openxml,

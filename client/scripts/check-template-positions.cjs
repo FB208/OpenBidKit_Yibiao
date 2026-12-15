@@ -183,6 +183,11 @@ test('只做可执行性校验：定位不唯一、找不到、补充位置没�
   assert.match(await message({ positions: [...POSITIONS, { id: 'p9', at: 'b7', op: 'insert', before: '甲' }] }), /p9：b7 标有〔不可标记〕/);
   assert.match(await message({ removals: [...REMOVALS, { at: 'b10', text: '不存在' }] }), /removals 第 3 项（b10）：在 b10 中找不到/);
   assert.match(await message({ removals: [...REMOVALS, { at: 'b5', text: '所属行业' }] }), /同一段内重叠/);
+  assert.match(await message({
+    removals: [...REMOVALS, { at: 'b0', text: '法定代表人', kind: 'heading-number' }],
+    positions: [...POSITIONS, { id: 'p_overlap', at: 'b0', op: 'span', text: '法定代表人' }],
+    fields: [...baseClassification().fields, ...POSITION_FIELDS, { candidate_id: 'p_overlap', name: '标题测试', subject: '投标人', fill_by: 'ai' }],
+  }), /同一段内重叠/);
   assert.match(await message({ headings: [{ chapter_id: 'n9', at: null }] }), /chapter_id“n9”不是已确认目录的 id/);
   assert.match(await message({ headings: [{ chapter_id: 'n1', at: 'b10' }] }), /标题段 b10 不是该章的段落/);
   assert.match(await message({ headings: [{ chapter_id: 'n1', at: 'b4.r1.c1.p1' }] }), /必须是正文顶层段落/);
@@ -810,51 +815,111 @@ test('整本导出分页：商务生成模板附在商务章节和技术小节�
   assert.ok(on.breakBefore('附录二'), '样式范围外的一级标题同样另起一页');
 });
 
-test('各级标题样式全文生效：商务章节标题段和样式范围外标题套用模板标题样式，封面等前置页保持模版原样', async () => {
-  samples.buildDocx(planDir, 'heading-style-source.docx', [
-    para([run('投标文件', '<w:sz w:val="52"/>')], '<w:jc w:val="center"/>'), para('封面正文'),
-    para('授权书', '<w:ind w:firstLine="420"/>'), para('授权书正文'),
+test('标题样式遵循模板样式范围，按模板统一标题序号独立控制商务模版编号与标题原编号保留', async () => {
+  const { candidates } = await scanFile('heading-style-source', [
+    para([run('投标文件', '<w:sz w:val="52"/>')], '<w:jc w:val="center"/>'),
+    para('封面正文'),
+    para('附件1：授权书', '<w:ind w:firstLine="420"/>'),
+    para('（按招标文件格式填写）'),
+    para('授权书正文：____'),
     sectPr(),
-  ].join(''));
-  const chapters = [
+  ].join(''), [
     { id: 'c0', title: '投标文件封面', auto_fill: true, start_block: 0, end_block: 2 },
-    { id: 'c1', title: '授权书', auto_fill: true, start_block: 2, end_block: 4 },
-  ];
-  const chapter = (id, title, number) => `<section data-yb-business-chapter="${id}" data-yb-business-level="1" data-yb-business-title="${title}"${number ? ` data-yb-outline-number="${number}"` : ' data-yb-front-page="true"'} data-yb-anchor-start="" data-yb-anchor-end="" data-yb-export-template="false" data-yb-export-page-template="business"></section>`;
-  const html = [
-    chapter('c0', '投标文件封面'),
-    chapter('c1', '授权书', '2'),
-    '<section data-yb-export-template="false" data-yb-export-page-template="false"><h1 data-yb-outline-number="3">附录</h1><p>正文</p></section>',
-  ].join('\n');
+    { id: 'c1', title: '授权书', auto_fill: true, start_block: 2, end_block: 5 },
+  ]);
+  const blank = candidates.find((item) => item.kind === 'text-placeholder');
+  assert.ok(blank, '扫描到授权书正文空位');
+  const applied = await service.runJob({
+    action: 'apply-template-fields',
+    request: {
+      input: 'technical-plan/heading-style-source.docx',
+      output: 'technical-plan/heading-style-template.docx',
+      fields_output: 'technical-plan/heading-style-fields.json',
+      fields: [{ candidate_id: blank.candidate_id, name: '授权内容', subject: '投标人', fill_by: 'ai' }],
+      ignored_candidate_ids: [],
+      removals: [
+        { at: 'b2', text: '附件1：', kind: 'heading-number' },
+        { at: 'b3', text: '（按招标文件格式填写）' },
+      ],
+    },
+  });
+  const preview = fs.readFileSync(path.join(applied.jobDir, 'template-preview.txt'), 'utf8');
+  assert.match(preview, /〔标题原编号：附件1：〕/, '效果正文区分显示标题原编号');
+  assert.match(preview, /〔已去掉：（按招标文件格式填写）〕/, '效果正文正常显示普通格式移除');
+  const chapters = JSON.parse(fs.readFileSync(path.join(planDir, 'heading-style-fields.json'), 'utf8')).chapters;
+
+  // 单章预览去掉普通格式说明，保留标题原编号并解壳。
+  const sliced = await service.runJob({
+    action: 'slice-template-chapter',
+    request: {
+      input: 'technical-plan/heading-style-template.docx',
+      start_block: chapters[1].start_block,
+      end_block: chapters[1].end_block,
+    },
+  });
+  const slicedXml = new AdmZip(path.join(sliced.jobDir, 'chapter.docx')).readAsText('word/document.xml');
+  assert.match(slicedXml, /附件1：/, '单章预览保留标题原编号');
+  assert.doesNotMatch(slicedXml, /yibiao:heading-number:/, '单章预览解壳不留标题原编号控件');
+  assert.doesNotMatch(slicedXml, /按招标文件格式填写/, '单章预览仍去掉普通格式说明');
+
   const format = {
     ...defaultExportFormat,
     headings: defaultExportFormat.headings.map((heading, index) => (index === 0
       ? { ...heading, font: '楷体', size: '三号', alignment: '左对齐', bold: true, text_color: '#FF0000', spacing_before_pt: 24, first_line_indent_chars: 2, numbering_format: 'custom', numbering_template: '第{zh}章' }
       : heading)),
   };
-  const converted = await service.createRestrictedHtmlDocx(html, format, {
-    copyAssets: true,
-    wholeDocument: true,
-    businessTemplate: { input: 'technical-plan/heading-style-source.docx', chapters },
-  });
-  const zip = new AdmZip(Buffer.from(converted.bytes));
-  const paragraphs = [...zip.readAsText('word/document.xml').matchAll(/<w:p[ >][\s\S]*?<\/w:p>/g)].map((match) => match[0]);
-  const find = (value) => paragraphs.find((paragraph) => [...paragraph.matchAll(/<w:t(?: [^>]*)?>([^<]*)<\/w:t>/g)].map((match) => match[1]).join('') === value);
-  const styled = (paragraph) => paragraph.includes('w:eastAsia="楷体"') && /<w:color w:val="FF0000" ?\/>/.test(paragraph);
+  const renderCase = async ({ useTemplate, unifyNumber }) => {
+    const chapter = (id, title, number) => `<section data-yb-business-chapter="${id}" data-yb-business-level="1" data-yb-business-title="${title}"${number ? ` data-yb-outline-number="${number}"` : (id === 'c0' ? ' data-yb-front-page="true"' : '')} data-yb-anchor-start="" data-yb-anchor-end="" data-yb-export-template="${useTemplate}" data-yb-export-page-template="business"></section>`;
+    const html = [
+      chapter('c0', '投标文件封面', ''),
+      chapter('c1', '授权书', unifyNumber ? '2' : ''),
+      `<section data-yb-export-template="${useTemplate}" data-yb-export-page-template="${useTemplate}"><h1 data-yb-outline-number="3">附录</h1><p>正文</p></section>`,
+    ].join('\n');
+    const converted = await service.createRestrictedHtmlDocx(html, format, {
+      copyAssets: true,
+      wholeDocument: true,
+      businessTemplate: { input: 'technical-plan/heading-style-template.docx', chapters },
+    });
+    const zip = new AdmZip(Buffer.from(converted.bytes));
+    const docXml = zip.readAsText('word/document.xml');
+    const paragraphs = [...docXml.matchAll(/<w:p[ >][\s\S]*?<\/w:p>/g)].map((match) => match[0]);
+    const find = (value) => paragraphs.find((paragraph) => [...paragraph.matchAll(/<w:t(?: [^>]*)?>([^<]*)<\/w:t>/g)].map((match) => match[1]).join('') === value);
+    const styled = (paragraph) => Boolean(paragraph) && paragraph.includes('w:eastAsia="楷体"') && /<w:color w:val="FF0000" ?\/>/.test(paragraph);
+    return { zip, docXml, find, styled };
+  };
 
-  const title = find('第二章 授权书');
-  assert.ok(title, '商务章节标题按模板格式编号');
-  assert.ok(styled(title) && /<w:sz w:val="32" ?\/>/.test(title) && /<w:b ?\/>/.test(title), '字体、字号、颜色、加粗套用一级标题样式');
-  assert.match(title, /<w:jc w:val="left" ?\/>/);
-  assert.match(title, /w:before="480"/);
-  assert.match(title, /<w:ind w:firstLine="420" ?\/>/, '首行缩进保留模版原样');
-  assert.ok(!find('授权书正文').includes('楷体'), '表单正文保持模版原样');
-  assert.ok(!styled(find('投标文件')), '前置页的封面标题保持模版原样');
+  // 1. 仅技术方案 + 开启统一标题序号：商务保留原模板标题外观，但去掉原编号并套用导出模板编号。
+  const aiOnlyUnified = await renderCase({ useTemplate: false, unifyNumber: true });
+  const aiOnlyTitle = aiOnlyUnified.find('第二章 授权书');
+  assert.ok(aiOnlyTitle, '仅技术方案且开启统一序号时，去掉原标题编号并按模板编号');
+  assert.ok(!aiOnlyUnified.styled(aiOnlyTitle), '仅技术方案时，商务标题外观保留原模版不套用导出模板');
+  assert.doesNotMatch(aiOnlyUnified.docXml, /按招标文件格式填写/, '普通格式说明始终去掉');
+  const aiOnlyAppendix = aiOnlyUnified.find('第三章 附录');
+  assert.ok(aiOnlyAppendix && !aiOnlyUnified.styled(aiOnlyAppendix), '样式范围外程序标题保持基础外观，但编号格式仍与模板一致');
+  assert.doesNotMatch(aiOnlyUnified.zip.readAsText('word/styles.xml'), /楷体/, '基础默认标题样式不混入模板外观');
 
-  const appendix = find('第三章 附录');
-  assert.ok(appendix && styled(appendix), '样式范围外的标题同样套用并按模板格式编号');
-  assert.doesNotMatch(appendix, /w:firstLine=/, '首行缩进按样式范围，范围外不缩进');
-  assert.match(zip.readAsText('word/styles.xml'), /楷体/, 'Word 的标题样式同样取模板标题样式');
+  // 2. 整个文件 + 开启统一标题序号：商务标题同时套用模板外观与编号，前置页仍保持原样。
+  const docUnified = await renderCase({ useTemplate: true, unifyNumber: true });
+  const docTitle = docUnified.find('第二章 授权书');
+  assert.ok(docTitle && docUnified.styled(docTitle) && /<w:sz w:val="32" ?\/>/.test(docTitle) && /<w:b ?\/>/.test(docTitle), '整个文件时商务标题套用一级标题外观');
+  assert.match(docTitle, /<w:jc w:val="left" ?\/>/);
+  assert.match(docTitle, /w:before="480"/);
+  assert.match(docTitle, /<w:ind w:firstLine="420" ?\/>/, '首行缩进保留模版原样');
+  assert.ok(!docUnified.styled(docUnified.find('投标文件')), '前置页封面标题始终保持模版原样');
+
+  // 3. 仅技术方案 + 关闭统一标题序号：商务保留原模板标题和原编号且解壳，后续章节顺延为第三章。
+  const aiOnlyOriginal = await renderCase({ useTemplate: false, unifyNumber: false });
+  const originalTitle = aiOnlyOriginal.find('附件1：授权书');
+  assert.ok(originalTitle, '关闭统一序号时保留招标原模板标题与原编号');
+  assert.ok(!aiOnlyOriginal.styled(originalTitle), '仅技术方案下商务标题外观保持原模版');
+  assert.doesNotMatch(aiOnlyOriginal.docXml, /yibiao:heading-number:/, '保留原编号时已解壳，不残留内容控件');
+  assert.doesNotMatch(aiOnlyOriginal.docXml, /按招标文件格式填写/, '关闭统一序号时普通格式说明仍去掉');
+  assert.ok(aiOnlyOriginal.find('第三章 附录'), '关闭统一序号后，其余章节编号按整本目录顺延');
+
+  // 4. 整个文件 + 关闭统一标题序号：商务保留原编号，同时套用导出模板标题外观。
+  const docOriginal = await renderCase({ useTemplate: true, unifyNumber: false });
+  const docOriginalTitle = docOriginal.find('附件1：授权书');
+  assert.ok(docOriginalTitle && docOriginal.styled(docOriginalTitle), '整个文件且关闭统一序号时，保留原编号但套用模板标题外观');
 });
 
 test('回填不改取值文字：后文是另一个标签时只补空格，取值与后文重复的字由填写 Agent 按原句处理', async () => {

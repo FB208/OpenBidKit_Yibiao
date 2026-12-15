@@ -92,6 +92,8 @@ CREATE TABLE IF NOT EXISTS technical_plan_generation_config (
   export_template_id TEXT NOT NULL DEFAULT '',
   -- v32 模板样式范围：ai-only 仅 AI 生成目录，document 整个文件；页面基础布局始终全文件。
   export_template_scope TEXT NOT NULL DEFAULT 'ai-only',
+  -- v48 按模板统一标题序号：1 开启（商务模版章节按导出模板统一编号），0 关闭（商务模版章节保留原模板标题和序号）。
+  unify_heading_numbering INTEGER NOT NULL DEFAULT 1,
   use_ai_images INTEGER NOT NULL DEFAULT 1,
   use_html_images INTEGER NOT NULL DEFAULT 1,
   table_requirement TEXT NOT NULL DEFAULT 'heavy',

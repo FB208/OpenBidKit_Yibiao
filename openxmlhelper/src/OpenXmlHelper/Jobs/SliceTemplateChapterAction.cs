@@ -53,8 +53,8 @@ static class SliceTemplateChapterAction
                 // 抽章已把内部分节改为分页，模版只有末尾 sectPr，删除区间外的块即可。
                 // 取子集：跨区间的书签、域、批注由结构层按整批处理，整对在区间外的书签随之删除。
                 WordStructure.RemoveRange(blocks.Where((_, index) => index < request.StartBlock || index >= request.EndBlock).ToList(), keepEnclosedBookmarks: false);
-                // 与整本导出一致：先去掉 Agent 选定的格式文字和标为待删的条目，再去掉开头分页。
-                BusinessTemplateMerger.RemoveFormatText(body);
+                // 与整本导出一致：先去掉 Agent 选定的格式文字（单章预览保留标题原编号并解壳）和标为待删的条目，再去掉开头分页。
+                BusinessTemplateMerger.RemoveFormatText(body, removeHeadingNumbers: false);
                 TemplateRepeats.RemoveIdle(body);
                 BusinessTemplateMerger.StripLeadingPageBreak(body);
                 document.MainDocumentPart!.Document.Save();

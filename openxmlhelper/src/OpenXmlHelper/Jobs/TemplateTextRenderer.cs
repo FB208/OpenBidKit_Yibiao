@@ -56,16 +56,19 @@ static class TemplateTextRenderer
     {
         var intro = $"投标模版效果正文：按当前分类显示导出后的样子，每行一个段落，格式为“定位号  文字”，定位号与投标模版正文相同。{LocatorNote}\n"
             + "【字段名】为填写位置，【字段名←原文】为替换该原文的填写位置，〔择一 字段名：原文〕〔勾选 字段名：原文〕保留原文供选择，〔附件 字段名〕为图片位置，"
-            + $"〔规则 列名〕〔规则表 名称〕由规则和页码编制，〔已去掉：原文〕为导出时去掉的文字；{MarkNote}\n"
+            + $"〔规则 列名〕〔规则表 名称〕由规则和页码编制，〔已去掉：原文〕为导出时去掉的文字，〔标题原编号：原文〕为按模板统一编号时去掉、关闭时保留的标题原编号；{MarkNote}\n"
             + "〔条目 清单id·第N条〕标出可重复条目中的段落，填写时按实际条数使用，未用到的条目导出时删除。\n"
             + "每章标题行给出导出时加章节编号的标题段。\n";
         var shown = labels.Keys.Concat(removals).ToList();
         return RenderCore(
             scan,
             shown,
-            (candidate, original) => candidate.Kind == TemplateFieldKinds.FormatText
-                ? $"〔已去掉：{original}〕"
-                : string.Format(labels[candidate], original),
+            (candidate, original) => candidate.Kind switch
+            {
+                TemplateFieldKinds.FormatText => $"〔已去掉：{original}〕",
+                TemplateFieldKinds.HeadingNumber => $"〔标题原编号：{original}〕",
+                _ => string.Format(labels[candidate], original),
+            },
             (chapter, index) => $"【章节 {chapter.Id}：{chapter.Title}】标题段：{HeadingLabel(headings[index], chapter.Title)}",
             intro,
             showWritable: false,

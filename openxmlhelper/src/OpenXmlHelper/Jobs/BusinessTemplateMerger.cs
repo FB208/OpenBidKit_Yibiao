@@ -112,7 +112,8 @@ sealed class BusinessTemplateMerger : IDisposable
         string numberText = "",
         Action<Wp.Paragraph>? styleTitle = null,
         bool withTitle = true,
-        bool trimTrailingBlank = false)
+        bool trimTrailingBlank = false,
+        bool removeHeadingNumbers = false)
     {
         if (!_chapters.TryGetValue(chapterId, out var chapter))
         {
@@ -127,7 +128,7 @@ sealed class BusinessTemplateMerger : IDisposable
             .Skip(chapter.StartBlock)
             .Take(chapter.EndBlock - chapter.StartBlock)
             .Select(block => block.CloneNode(true)));
-        RemoveFormatText(container);
+        RemoveFormatText(container, removeHeadingNumbers);
         TemplateRepeats.RemoveIdle(container);
         var heading = TakeHeading(container, chapter.Heading, title);
         UnwrapFieldControls(container);
@@ -528,22 +529,31 @@ sealed class BusinessTemplateMerger : IDisposable
     }
 
     /// <summary>
-    /// 去掉模版提取时 Agent 选定的格式文字（表单编号、格式名称、格式说明，见 TemplateFieldScanner.AddFormatTexts）。
-    /// 因此变空的段落一并删除，段前分页移到下一段；删除经结构层，段内书签保留并移到相邻段落，单元格仍以段落结尾。
+    /// 去掉模版提取时 Agent 选定的格式文字（填写说明、格式使用说明）；标题原编号（yibiao:heading-number:）在 removeHeadingNumbers 为 true 时一并去掉，
+    /// 为 false 时只解壳保留原文和格式。因此变空的段落一并删除，段前分页移到下一段；删除经结构层，段内书签保留并移到相邻段落，单元格仍以段落结尾。
     /// 整本导出并入章节和正文页单章预览都最先调用。
     /// </summary>
-    internal static void RemoveFormatText(Wp.Body container)
+    internal static void RemoveFormatText(Wp.Body container, bool removeHeadingNumbers = false)
     {
         var touched = new List<Wp.Paragraph>();
         var controls = new List<OpenXmlElement>();
+        var unwraps = new List<Wp.SdtRun>();
         foreach (var control in container.Descendants<Wp.SdtRun>().ToList())
         {
             var tag = control.SdtProperties?.GetFirstChild<Wp.Tag>()?.Val?.Value ?? "";
-            if (!tag.StartsWith(TemplateFieldSdtWriter.FormatTagPrefix, StringComparison.Ordinal)) continue;
+            var isFormat = tag.StartsWith(TemplateFieldSdtWriter.FormatTagPrefix, StringComparison.Ordinal);
+            var isHeadingNumber = !isFormat && tag.StartsWith(TemplateFieldSdtWriter.HeadingNumberTagPrefix, StringComparison.Ordinal);
+            if (!isFormat && !isHeadingNumber) continue;
+            if (isHeadingNumber && !removeHeadingNumbers)
+            {
+                unwraps.Add(control);
+                continue;
+            }
             if (control.Ancestors<Wp.Paragraph>().FirstOrDefault() is { } owner && !touched.Contains(owner)) touched.Add(owner);
             controls.Add(control);
         }
         WordStructure.RemoveRange(controls);
+        foreach (var control in unwraps) WordStructure.Unwrap(control);
         foreach (var paragraph in touched)
         {
             if (paragraph.Parent is null

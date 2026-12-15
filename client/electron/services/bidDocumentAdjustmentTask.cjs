@@ -87,6 +87,7 @@ async function runBidDocumentAdjustmentTask({ app, agentService, aiService, work
             phase('verifying', '正在按原导出配置转换整本 Word');
             const snapshot = technicalPlanExport.prepare({ exportFormat: payload.exportOptions.exportFormat });
             snapshot.export_template_scope = payload.exportOptions.exportTemplateScope;
+            snapshot.unify_heading_numbering = payload.exportOptions.unifyHeadingNumbering;
             const issues = technicalPlanExport.inspect(snapshot);
             if (issues.length) {
               const error = new Error(issues.flatMap(issue => issue.problems.map(problem => `${issue.section}：${problem}`)).join('\n'));

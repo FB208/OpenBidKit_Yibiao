@@ -30,6 +30,7 @@ interface GenerationSettingsPageProps {
   globalFactsMode: GlobalFactsMode;
   exportTemplateId: string;
   exportTemplateScope: ExportTemplateScope;
+  unifyHeadingNumbering: boolean;
   exportTemplates: ExportTemplateRecord[];
   exportTemplatesLoading: boolean;
   contentGenerationOptions?: ContentGenerationOptions;
@@ -46,6 +47,7 @@ interface GenerationSettingsPageProps {
   onGlobalFactsModeChange: (globalFactsMode: GlobalFactsMode) => Promise<void>;
   onExportTemplateIdChange: (templateId: string) => Promise<void>;
   onExportTemplateScopeChange: (scope: ExportTemplateScope) => Promise<void>;
+  onUnifyHeadingNumberingChange: (enabled: boolean) => Promise<void>;
   onCreateExportTemplate?: () => void;
   onContentGenerationOptionsChange: (options: ContentGenerationOptions) => Promise<void>;
 }
@@ -246,6 +248,7 @@ function GenerationSettingsPage({
   globalFactsMode,
   exportTemplateId,
   exportTemplateScope,
+  unifyHeadingNumbering,
   exportTemplates,
   exportTemplatesLoading,
   contentGenerationOptions,
@@ -262,6 +265,7 @@ function GenerationSettingsPage({
   onGlobalFactsModeChange,
   onExportTemplateIdChange,
   onExportTemplateScopeChange,
+  onUnifyHeadingNumberingChange,
   onCreateExportTemplate,
   onContentGenerationOptionsChange,
 }: GenerationSettingsPageProps) {
@@ -282,6 +286,7 @@ function GenerationSettingsPage({
   const [exportTemplateBusy, setExportTemplateBusy] = useState(false);
   const [defaultExportTemplateId, setDefaultExportTemplateId] = useState<string>();
   const [exportTemplateScopeBusy, setExportTemplateScopeBusy] = useState(false);
+  const [unifyHeadingNumberingBusy, setUnifyHeadingNumberingBusy] = useState(false);
   const [imageModelStatus, setImageModelStatus] = useState<ImageModelStatus>('untested');
   const [draftTableRequirement, setDraftTableRequirement] = useState<ContentTableRequirement>(() => (
     normalizeContentGenerationOptions(contentGenerationOptions, false).tableRequirement
@@ -602,6 +607,20 @@ function GenerationSettingsPage({
       showToast(error instanceof Error ? error.message : '保存模板样式范围失败', 'error');
     } finally {
       setExportTemplateScopeBusy(false);
+    }
+  };
+
+  // 保存按模板统一标题序号开关，正文任务开始后仍可随时切换。
+  const saveUnifyHeadingNumbering = async (enabled: boolean) => {
+    if (enabled === unifyHeadingNumbering || unifyHeadingNumberingBusy) return;
+    try {
+      setUnifyHeadingNumberingBusy(true);
+      await onUnifyHeadingNumberingChange(enabled);
+      showToast('保存成功', 'success');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '保存标题序号设置失败', 'error');
+    } finally {
+      setUnifyHeadingNumberingBusy(false);
     }
   };
 
@@ -1235,7 +1254,7 @@ function GenerationSettingsPage({
               <section className="generation-settings-export-template-section">
                 <div className="generation-settings-appearance-head">
                   <strong id="generation-settings-export-template-scope-label">模板样式范围</strong>
-                  <span id="generation-settings-export-template-scope-description">纸张、方向、双栏、页边距、一级标题另起页和各级标题样式（首行缩进除外）始终应用于整个文件；其余样式（包括页眉页脚、页码和首页不同）遵循所选范围。选择仅技术方案时，AI 与非 AI 范围交界处另起页。</span>
+                  <span id="generation-settings-export-template-scope-description">纸张、方向、双栏、页边距和一级标题另起页始终应用于整个文件；其余样式（包括各级标题样式、页眉页脚、页码和首页不同）遵循所选范围。选择仅技术方案时，AI 与非 AI 范围交界处另起页。</span>
                 </div>
                 <div className="generation-settings-export-template-control">
                   <select
@@ -1248,6 +1267,20 @@ function GenerationSettingsPage({
                     <option value="ai-only">仅技术方案（AI 生成目录）</option>
                     <option value="document">整个文件</option>
                   </select>
+                </div>
+              </section>
+              <section className="generation-settings-export-template-section">
+                <div className="generation-settings-appearance-head">
+                  <strong>按模板统一标题序号</strong>
+                  <span>开启后，商务模版章节按导出模板的标题编号格式统一编号；关闭时保留招标原模板的标题和序号，其余章节编号按目录顺序顺延。</span>
+                </div>
+                <div className="generation-settings-export-template-control">
+                  <AppSwitch
+                    checked={unifyHeadingNumbering}
+                    disabled={unifyHeadingNumberingBusy}
+                    onCheckedChange={(checked) => void saveUnifyHeadingNumbering(checked)}
+                    aria-label="按模板统一标题序号"
+                  />
                 </div>
               </section>
               <section className="generation-settings-export-template-section">

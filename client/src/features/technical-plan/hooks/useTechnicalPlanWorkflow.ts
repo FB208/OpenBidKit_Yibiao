@@ -39,6 +39,7 @@ const initialState: TechnicalPlanState = {
   documentAdjustmentEnabled: false,
   exportTemplateId: '',
   exportTemplateScope: 'ai-only',
+  unifyHeadingNumbering: true,
   contentGenerationSections: {},
   contentGenerationPlans: {},
   contentGenerationRuntime: undefined,

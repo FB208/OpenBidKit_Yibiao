@@ -137,7 +137,7 @@ static class RestrictedHtmlDocumentRenderer
     static RenderResult RenderWholeDocument(string assetRoot, string outputPath, string html, JsonElement exportFormat, ChromeAssets chrome, FigureAssets assets, BusinessTemplateSource? businessTemplate)
     {
         var format = new FormatReader(exportFormat);
-        // 纸张、方向、双栏、页边距、一级标题另起页和各级标题样式（首行缩进除外）始终全文生效，样式范围外的段落也按这些设置排版。
+        // 纸张、方向、双栏、页边距和一级标题另起页始终全文生效；各级标题外观由模板样式范围控制，基础配置仅保留编号格式以与整本目录序号一致。
         var basicPage = new Dictionary<string, JsonElement>();
         foreach (var name in new[] { "paper_size", "orientation", "two_column", "margin_top_cm", "margin_bottom_cm", "margin_left_cm", "margin_right_cm" })
         {
@@ -147,7 +147,9 @@ static class RestrictedHtmlDocumentRenderer
         var basicHeadings = format.Root.TryGetProperty("headings", out var headingList) && headingList.ValueKind == JsonValueKind.Array
             ? headingList.EnumerateArray()
                 .Select(heading => heading.ValueKind == JsonValueKind.Object
-                    ? heading.EnumerateObject().Where(item => item.Name != "first_line_indent_chars").ToDictionary(item => item.Name, item => item.Value)
+                    ? heading.EnumerateObject()
+                        .Where(item => item.Name is "numbering_format" or "numbering_template")
+                        .ToDictionary(item => item.Name, item => item.Value)
                     : [])
                 .ToList()
             : [];
@@ -201,9 +203,13 @@ static class RestrictedHtmlDocumentRenderer
                     // 组首或父目录标题之后的章节去掉开头分页；相邻章节之间保留模版自带的分页。
                     // attach 另起一页，body 紧接所挂章节；商务生成模板之后的章节，以及开启一级标题另起页时的一级章节，章首另起一页。
                     // 下一个范围是商务生成模板时去掉章末空段，避免空白页、正文不接在标题后。
-                    // 标题段按导出模板的标题样式排版；封面等前置页保持模版原样。
+                    // 标题段外观跟随模板样式范围（data-yb-export-template）；封面等前置页和无标题正文始终保持模版原样。
+                    // 商务章节编号由 data-yb-outline-number 控制：非空时去掉原模板标题编号并按导出模板前插统一编号，为空时保留原模板标题编号。
                     var level = int.TryParse(range.GetAttribute("data-yb-business-level"), out var parsedLevel) ? parsedLevel : 1;
                     var front = range.GetAttribute("data-yb-front-page") == "true";
+                    var useTemplate = range.GetAttribute("data-yb-export-template") == "true";
+                    var outlineNumber = range.GetAttribute("data-yb-outline-number");
+                    var unifyNumber = !front && generated is null && !string.IsNullOrWhiteSpace(outlineNumber);
                     var startOnNewPage = generated switch
                     {
                         "attach" => pageElements.Count > 0,
@@ -220,10 +226,11 @@ static class RestrictedHtmlDocumentRenderer
                             SplitAnchorIds(range.GetAttribute("data-yb-anchor-start")),
                             SplitAnchorIds(range.GetAttribute("data-yb-anchor-end")),
                             NextAnchorId),
-                        OutlineNumberText(range.GetAttribute("data-yb-outline-number"), format, level),
-                        front || generated == "body" ? null : title => ApplyHeadingLook(title, format, level, firstLineTwips: -1),
+                        OutlineNumberText(outlineNumber, format, level),
+                        !useTemplate || front || generated == "body" ? null : title => ApplyHeadingLook(title, format, level, firstLineTwips: -1),
                         withTitle: generated != "body",
-                        trimTrailingBlank: index < ranges.Count && ranges[index].GetAttribute("data-yb-generated") is not null));
+                        trimTrailingBlank: index < ranges.Count && ranges[index].GetAttribute("data-yb-generated") is not null,
+                        removeHeadingNumbers: unifyNumber));
                     afterChapter = true;
                     afterGenerated = generated is not null;
                     continue;

@@ -12,6 +12,7 @@ static class TemplateFieldSdtWriter
 {
     public const string TagPrefix = "yibiao:field:";
     public const string FormatTagPrefix = "yibiao:format:";
+    public const string HeadingNumberTagPrefix = "yibiao:heading-number:";
     public const string PlaceholderFill = "FCE8E6";
     public const string PlaceholderTextColor = "000000";
 
@@ -487,16 +488,19 @@ static class TemplateFieldSdtWriter
             written);
     }
 
-    /// <summary>格式文字保留原文和格式，只把范围包进格式文字控件，导出和预览时由 BusinessTemplateMerger.RemoveFormatText 去掉。</summary>
+    /// <summary>格式文字与标题原编号保留原文和格式，分别包进对应内容控件，导出和预览时由 BusinessTemplateMerger.RemoveFormatText 处理。</summary>
     public static IReadOnlyList<OpenXmlElement> MarkFormatText(TemplateFieldCandidate candidate, int wordId)
     {
         if (candidate.Target is not Wp.Paragraph paragraph) throw new InvalidOperationException($"候选位置已失效：{candidate.CandidateId}");
+        var isHeadingNumber = candidate.Kind == TemplateFieldKinds.HeadingNumber;
+        var alias = isHeadingNumber ? "标题原编号" : "格式文字";
+        var prefix = isHeadingNumber ? HeadingNumberTagPrefix : FormatTagPrefix;
         var written = new List<OpenXmlElement>();
         WrapRange(
             paragraph,
             candidate.Start,
             candidate.Length,
-            [new Wp.SdtAlias { Val = "格式文字" }, new Wp.SdtId { Val = wordId }, new Wp.Tag { Val = $"{FormatTagPrefix}{candidate.CandidateId}" }],
+            [new Wp.SdtAlias { Val = alias }, new Wp.SdtId { Val = wordId }, new Wp.Tag { Val = $"{prefix}{candidate.CandidateId}" }],
             candidate.CandidateId,
             written);
         return written;

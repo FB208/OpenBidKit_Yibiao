@@ -30,7 +30,7 @@ const ACTION_LABELS = {
   [APPLY_TEMPLATE_FIELDS_ACTION]: '写入字段',
   [CONFIRM_TEMPLATE_FIELDS_ACTION]: '确认模版',
 };
-const CLASSIFICATION_FILE_DESCRIPTION = 'apply-template-fields 必填，当前工作区内的分类 JSON 文件路径。顶层为 fields 和 ignored_candidate_ids 数组，可选 positions、removals、headings、repeats 和 boundary_issues 数组；fields 每项是一个字段，包含 name、subject、fill_by（ai、manual 或 rule）和 candidate_ids（该字段全部位置的候选或补充位置 id），可选 instruction，附件需要多张图片时用 parts 拆分，字段名在文件中唯一；positions 每项包含 id、at（投标模版正文中的定位号）、op（insert、span、choose、attachment 或 table），按 op 填写 before、after、text、options；removals 每项包含 at、text，可选 before、after；headings 每项包含 chapter_id 和 at（定位号或 null）；repeats 每项包含 entries（至少两条，每条 from 和可选 to 为首末段落定位号）。';
+const CLASSIFICATION_FILE_DESCRIPTION = 'apply-template-fields 必填，当前工作区内的分类 JSON 文件路径。顶层为 fields 和 ignored_candidate_ids 数组，可选 positions、removals、headings、repeats 和 boundary_issues 数组；fields 每项是一个字段，包含 name、subject、fill_by（ai、manual 或 rule）和 candidate_ids（该字段全部位置的候选或补充位置 id），可选 instruction，附件需要多张图片时用 parts 拆分，字段名在文件中唯一；positions 每项包含 id、at（投标模版正文中的定位号）、op（insert、span、choose、attachment 或 table），按 op 填写 before、after、text、options；removals 每项包含 at、text，可选 before、after 和 kind（标题原编号/附件号填 heading-number，其余省略）；headings 每项包含 chapter_id 和 at（定位号或 null）；repeats 每项包含 entries（至少两条，每条 from 和可选 to 为首末段落定位号）。';
 const TEMPLATE_FIELD_CLASSIFICATION_SCHEMA = {
   type: 'object',
   required: ['fields', 'ignored_candidate_ids'],
@@ -86,7 +86,7 @@ const TEMPLATE_FIELD_CLASSIFICATION_SCHEMA = {
       },
     },
     ignored_candidate_ids: { type: 'array', items: { type: 'string', minLength: 1 } },
-    // 导出时去掉的原文：at 为段落定位号，text 为段内原文，before/after 在段内不唯一时区分；未列入的保留。
+    // 导出时去掉的原文：at 为段落定位号，text 为段内原文，before/after 在段内不唯一时区分，kind='heading-number' 表示标题原编号；未列入的保留。
     removals: {
       type: 'array',
       items: {
@@ -98,6 +98,7 @@ const TEMPLATE_FIELD_CLASSIFICATION_SCHEMA = {
           text: { type: 'string', minLength: 1 },
           before: { type: 'string' },
           after: { type: 'string' },
+          kind: { type: 'string', enum: ['heading-number'] },
         },
       },
     },
@@ -665,13 +666,14 @@ function normalizePositions(positions) {
   }));
 }
 
-// 去掉的原文同样保留锚点原样，只去掉 at 两端的空白。
+// 去掉的原文同样保留锚点原样，只去掉 at 两端的空白，透传可选的标题原编号标记。
 function normalizeRemovals(removals) {
   return (Array.isArray(removals) ? removals : []).map((item) => ({
     at: String(item?.at || '').trim(),
     text: String(item?.text ?? ''),
     ...(typeof item?.before === 'string' ? { before: item.before } : {}),
     ...(typeof item?.after === 'string' ? { after: item.after } : {}),
+    ...(typeof item?.kind === 'string' && item.kind.trim() ? { kind: item.kind.trim() } : {}),
   }));
 }
 

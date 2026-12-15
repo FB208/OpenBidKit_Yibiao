@@ -3,7 +3,7 @@ const path = require('node:path');
 const Database = require('better-sqlite3');
 const { getWorkspaceDatabasePath } = require('../utils/paths.cjs');
 
-const schemaVersion = 47;
+const schemaVersion = 48;
 
 // 保存当前工作区的一份开票信息。
 function createOfficialInvoiceSchema(db) {
@@ -1563,6 +1563,7 @@ function removeKnowledgeMigrationMeta(db) {
 }
 
 const schemaHealthColumnGroups = [
+  { version: 48, table: 'technical_plan_generation_config', columns: { unify_heading_numbering: 'INTEGER NOT NULL DEFAULT 1' } },
   { version: 47, table: 'technical_plan_generation_config', columns: { coding_image_optimization: 'INTEGER NOT NULL DEFAULT 0' } },
   { version: 46, table: 'technical_plan_meta', columns: { bid_section_auto_result_json: 'TEXT' } },
   { version: 46, table: 'technical_plan_generation_config', columns: { bid_section_auto_enabled: 'INTEGER NOT NULL DEFAULT 0' } },
@@ -2138,6 +2139,13 @@ const migrations = [
     version: 47,
     description: '技术方案移除 Mermaid 与 HTML 允许类型配置，合并 Coding 绘图优化开关',
     up: migrateTechnicalPlanCodingImageConfig,
+  },
+  {
+    version: 48,
+    description: '技术方案新增按模板统一标题序号开关',
+    up(db) {
+      addColumnIfMissing(db, 'technical_plan_generation_config', 'unify_heading_numbering', 'INTEGER NOT NULL DEFAULT 1');
+    },
   },
 ];
 

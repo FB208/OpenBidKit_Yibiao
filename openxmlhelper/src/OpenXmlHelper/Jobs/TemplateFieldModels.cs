@@ -282,6 +282,8 @@ static class TemplateFieldKinds
     public const string TableSlot = "table-slot";
     /// <summary>Agent 确定导出时去掉的原文（removals），不是字段。</summary>
     public const string FormatText = "format-text";
+    /// <summary>章节标题原有的编号/附件号（removals.kind=heading-number），开启按模板统一编号时去掉，关闭时保留。</summary>
+    public const string HeadingNumber = "heading-number";
     /// <summary>Agent 补充的插入点（空位缺失处）。</summary>
     public const string InsertedBlank = "inserted-blank";
     /// <summary>Agent 补充的一段原文（示例文字、填写说明、普通空白），作为字段时替换为填写值。</summary>
@@ -414,13 +416,14 @@ sealed class TemplateRepeatEntry
     public string? To { get; set; }
 }
 
-/// <summary>导出时去掉的一段原文：at 为段落定位号，text 为段内原文，before/after 在段内不唯一时区分。</summary>
+/// <summary>导出时去掉的一段原文：at 为段落定位号，text 为段内原文，before/after 在段内不唯一时区分，kind 为 heading-number 时表示标题原编号。</summary>
 sealed class TemplateRemoval
 {
     public string At { get; set; } = "";
     public string Text { get; set; } = "";
     public string? Before { get; set; }
     public string? After { get; set; }
+    public string? Kind { get; set; }
 }
 
 /// <summary>章节标题段：at 为该章顶层段落的定位号，null 表示本章没有标题段、导出时按目录标题插入。</summary>
