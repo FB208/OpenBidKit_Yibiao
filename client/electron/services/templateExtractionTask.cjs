@@ -537,13 +537,13 @@ function createMaterialFiles(workspaceStore, items) {
 }
 
 // 工具绑定当前业务工作区的原件和输出位置；分组时产物写到该组的临时目录，只校验本组章节。
-function buildOpenXmlToolOptions({ workspaceStore, openXmlHelperService, items, actions, scope }) {
+function buildOpenXmlToolOptions({ workspaceStore, openXmlHelperService, items, actions, scope, listBusinessSources, resolveAgentSources }) {
   return {
     openXmlHelperService,
     templateChapters: items,
     actions,
-    listBusinessSources: () => workspaceStore.listTenderSourceDocxRelativePaths(),
-    resolveAgentSources: (hint) => workspaceStore.resolveTenderSourceDocxPath(hint),
+    listBusinessSources: listBusinessSources || (() => workspaceStore.listTenderSourceDocxRelativePaths()),
+    resolveAgentSources: resolveAgentSources || ((hint) => workspaceStore.resolveTenderSourceDocxPath(hint)),
     bidTemplateSourcePath: workspaceStore.getBidTemplateSourcePath(),
     bidTemplateSourceRelativePath: workspaceStore.getBidTemplateSourceRelativePath(),
     bidTemplatePath: scope?.templatePath || workspaceStore.getBidTemplatePath(),
@@ -749,10 +749,11 @@ async function runNamingStep({ aiService, classification, fieldList, conflicts, 
 }
 
 /** 条目缺原文位置或分类发现边界错误时，由临时 Agent 定位并抽章；成功以章节范围文件存在为准。 */
-async function runLocateAgent({ agentService, workspaceStore, openXmlHelperService, items, taskId, files, issues, signal, onActivity }) {
+async function runLocateAgent({ agentService, workspaceStore, openXmlHelperService, items, taskId, files, issues, signal, onActivity, listBusinessSources, resolveAgentSources }) {
+  const activeListSources = listBusinessSources || (() => workspaceStore.listTenderSourceDocxRelativePaths());
   const blocks = await readTenderBlockOutline({
     openXmlHelperService,
-    sources: workspaceStore.listTenderSourceDocxRelativePaths(),
+    sources: activeListSources(),
     signal,
   });
   const locateFiles = [...files, { path: AGENT_BLOCKS_FILE, content: blocks.text }];
@@ -762,6 +763,8 @@ async function runLocateAgent({ agentService, workspaceStore, openXmlHelperServi
     title: '投标模版抽章',
     primary_session: false,
     failure_handled_by_parent: true,
+    // 抽章失败时统一交由外层抽章步骤创建并修复招标 Word 工作副本，避免内层误改尚未生成的底稿。
+    delegate_diagnosis_to_parent: true,
     summary_enabled: false,
     is_final_tool_call: (call) => call.name === 'openxml' && call.arguments?.action === EXTRACT_CHAPTERS_ACTION,
     prompt: createLocatePrompt({ issues, files: locateFiles }),
@@ -769,12 +772,13 @@ async function runLocateAgent({ agentService, workspaceStore, openXmlHelperServi
     files: locateFiles,
     signal,
     active_tools: TEMPLATE_AGENT_TOOLS,
-    diagnosis_editable_files: [workspaceStore.getBidTemplateSourcePath()],
     open_xml_tool: buildOpenXmlToolOptions({
       workspaceStore,
       openXmlHelperService,
       items,
       actions: [LIST_BLOCKS_ACTION, EXTRACT_CHAPTERS_ACTION],
+      listBusinessSources: activeListSources,
+      resolveAgentSources,
     }),
     max_retries: 1,
     onActivity,
@@ -845,6 +849,18 @@ async function runTemplateExtractionTask({
     }
     return { relPaths: workSourceRelPaths, absPaths: workSourceAbsPaths };
   };
+  // 统一读取当前有效来源列表（诊断建立工作副本后优先使用工作副本，不改动用户原件）。
+  const listActiveSources = () => workSourceRelPaths || sourcePaths;
+  // 按与 resolveTenderSourceDocxPath 一致的口径解析来源，始终返回路径数组。
+  const resolveActiveSources = (sourceHint) => {
+    if (!workSourceRelPaths) return workspaceStore.resolveTenderSourceDocxPath(sourceHint);
+    const hint = String(sourceHint || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+    if (!hint || hint === '招标原件') return workSourceRelPaths;
+    const fileName = path.posix.basename(hint);
+    if (!fileName || fileName === '招标原件') return workSourceRelPaths;
+    const matched = workSourceRelPaths.find((item) => path.posix.basename(item) === fileName || item === hint);
+    return matched ? [matched] : [];
+  };
   const notifyDiagnosis = (message) => onActivity?.({ message, visible: true });
   let boundaryIssues = [];
   let result;
@@ -855,53 +871,57 @@ async function runTemplateExtractionTask({
       step(1, round ? '修正章节边界并重新识别待填位置' : '抽取章节并识别待填位置');
       // 旧产物会让抽章和写入校验误判完成，每轮先清掉。
       workspaceStore.clearBidTemplate();
-      const runExtractAndScan = async () => {
-        const activeSources = workSourceRelPaths || sourcePaths;
+      const runExtractChapters = async () => {
         if (!boundaryIssues.length && hasAllSources(items)) {
           await extractTemplateChapters({
             openXmlHelperService,
-            businessSources: activeSources,
-            resolveAgentSources: (hint) => {
-              if (workSourceRelPaths) {
-                const base = path.basename(String(hint || ''));
-                const matched = workSourceRelPaths.find(rel => path.basename(rel) === base);
-                if (matched) return matched;
-              }
-              return workspaceStore.resolveTenderSourceDocxPath(hint);
-            },
+            businessSources: listActiveSources(),
+            resolveAgentSources: resolveActiveSources,
             templateChapters: items,
             chapters: chaptersFromItems(items),
             output: workspaceStore.getBidTemplateSourceRelativePath(),
             signal,
           });
         } else {
-          await runLocateAgent({ ...common, files: materials, issues: boundaryIssues });
+          await runLocateAgent({
+            ...common,
+            files: materials,
+            issues: boundaryIssues,
+            listBusinessSources: listActiveSources,
+            resolveAgentSources: resolveActiveSources,
+          });
         }
-        return scanTemplateFields({
-          openXmlHelperService,
-          input: workspaceStore.getBidTemplateSourceRelativePath(),
-          signal,
-        });
       };
+      if (typeof agentService.runStepWithDiagnosis === 'function') {
+        await agentService.runStepWithDiagnosis({
+          title: '投标模版提取',
+          stage: '抽取章节',
+          goal: '从招标 Word 原件抽出已确认目录章节，生成模版底稿',
+          work: runExtractChapters,
+          getEditableFiles: () => ensureWorkSourceCopies().absPaths,
+          signal,
+          notify: notifyDiagnosis,
+        });
+      } else {
+        await runExtractChapters();
+      }
+      // 抽章与扫描分开包装，扫描失败修复底稿后直接重扫，不再重新抽章覆盖底稿。
+      const runScanTemplateFields = () => scanTemplateFields({
+        openXmlHelperService,
+        input: workspaceStore.getBidTemplateSourceRelativePath(),
+        signal,
+      });
       const { candidateData, templateText } = typeof agentService.runStepWithDiagnosis === 'function'
         ? await agentService.runStepWithDiagnosis({
           title: '投标模版提取',
-          stage: '抽取章节与扫描待填位置',
-          goal: '从招标 Word 原件抽出已确认目录章节并扫描待填候选',
-          work: runExtractAndScan,
-          getEditableFiles: () => {
-            // 原操作直接读用户原件时，先创建工作副本供诊断修复，不改动用户原件。
-            const copies = ensureWorkSourceCopies();
-            const editable = [...copies.absPaths];
-            if (fs.existsSync(workspaceStore.getBidTemplateSourcePath())) {
-              editable.push(workspaceStore.getBidTemplateSourcePath());
-            }
-            return editable;
-          },
+          stage: '扫描待填位置',
+          goal: '扫描已抽出的模版底稿，识别待填候选位置与正文文本',
+          work: runScanTemplateFields,
+          getEditableFiles: () => (fs.existsSync(workspaceStore.getBidTemplateSourcePath()) ? [workspaceStore.getBidTemplateSourcePath()] : []),
           signal,
           notify: notifyDiagnosis,
         })
-        : await runExtractAndScan();
+        : await runScanTemplateFields();
       const textParts = splitTemplateText(templateText);
       const groups = splitTemplateGroups(items, candidateData.candidates, maxGroups)
         .map((chapters, index) => ({ index: index + 1, chapters }));
@@ -984,8 +1004,9 @@ async function runTemplateExtractionTask({
           const rawError = firstFailure?.error || rejected.reason;
           const failedGroupIndex = firstFailure?.group?.index;
           if (pendingGroupBackups) {
-            pendingGroupBackups.restore();
+            const backups = pendingGroupBackups;
             pendingGroupBackups = null;
+            backups.restore();
             if (groupDiagnoses.length > 0) {
               groupDiagnoses[groupDiagnoses.length - 1].retryError = rawError?.message || String(rawError);
             }
@@ -1029,7 +1050,11 @@ async function runTemplateExtractionTask({
           throw outcome.error || rawError;
         }
       } finally {
-        pendingGroupBackups?.restore();
+        if (pendingGroupBackups) {
+          const backups = pendingGroupBackups;
+          pendingGroupBackups = null;
+          backups.restore();
+        }
         fs.rmSync(groupRoot, { recursive: true, force: true });
       }
       const fragments = groups.map((group) => completedFragments.get(group.index));

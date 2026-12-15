@@ -831,6 +831,7 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
     // 受保护文件原件放在工作区外；持久任务随任务目录保存，普通任务每次重新登记。
     const baselineDir = persistentTask ? path.join(persistentTask.paths.taskRoot, 'baseline') : path.join(transientTaskDir, 'baseline');
     let baseline = null;
+    let pendingRepairBackups = null;
     // Agent 结果文件不登记保护，其余由 Runtime 写入的输入文件被改动后在提交校验前还原。
     const agentOutputFiles = [outputFile, ...(payload.prepare_output_files || []), ...Object.keys(payload.json_validation_schemas || {})];
     const writeInputFiles = async (files = [], outputFiles = []) => {
@@ -852,7 +853,6 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
       let stagePrompt = prompt;
       let stallDiagnoses = [];
       let stageStartEntryId = null;
-      let pendingRepairBackups = null;
       const resolveEditableFiles = async (error) => {
         if (typeof payload.diagnosis_editable_files === 'function') return await payload.diagnosis_editable_files(error);
         return Array.isArray(payload.diagnosis_editable_files) ? payload.diagnosis_editable_files : [];
@@ -1463,12 +1463,19 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
       trackAgentRuntime(app, configStore, 'success', { modelRetryCount: modelRetryStats.count });
       return result;
     } catch (error) {
-      if (pendingRepairBackups) {
-        pendingRepairBackups.restore();
-        pendingRepairBackups = null;
-      }
       if (activeController.signal.aborted && activeController.signal.reason instanceof Error) {
         error = activeController.signal.reason;
+      }
+      if (pendingRepairBackups) {
+        const backups = pendingRepairBackups;
+        pendingRepairBackups = null;
+        try {
+          backups.restore();
+        } catch (restoreError) {
+          const mergedError = new Error(`${error?.message || String(error)}；${restoreError.message}`, { cause: error });
+          mergedError.backupDir = restoreError.backupDir;
+          error = mergedError;
+        }
       }
       let output = { path: '', content: '' };
       try { output = await readOutputAsync(workspaceDir, outputFile); } catch {}

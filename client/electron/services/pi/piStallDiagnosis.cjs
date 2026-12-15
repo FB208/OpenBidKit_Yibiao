@@ -210,17 +210,47 @@ function createEditableBackups(editableFiles = []) {
   };
   const restore = () => {
     if (cleaned) return;
+    const failures = [];
     for (const entry of entries) {
       try {
         if (!entry.exists) {
           fs.rmSync(entry.targetPath, { recursive: true, force: true });
         } else if (entry.isDir) {
-          fs.rmSync(entry.targetPath, { recursive: true, force: true });
-          fs.cpSync(entry.backupPath, entry.targetPath, { recursive: true, force: true });
+          // 同级目录先完整复制再切换，避免半途失败破坏原目录或跨盘符 rename 失败。
+          const parentDir = path.dirname(entry.targetPath);
+          fs.mkdirSync(parentDir, { recursive: true });
+          const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          const stagingDir = path.join(parentDir, `.yibiao-restore-${stamp}`);
+          const oldDir = path.join(parentDir, `.yibiao-restore-old-${stamp}`);
+          let movedOld = false;
+          try {
+            fs.cpSync(entry.backupPath, stagingDir, { recursive: true, force: true });
+            if (fs.existsSync(entry.targetPath)) {
+              fs.renameSync(entry.targetPath, oldDir);
+              movedOld = true;
+            }
+            fs.renameSync(stagingDir, entry.targetPath);
+            if (movedOld) {
+              try { fs.rmSync(oldDir, { recursive: true, force: true }); } catch {}
+            }
+          } catch (dirError) {
+            try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
+            if (movedOld && !fs.existsSync(entry.targetPath) && fs.existsSync(oldDir)) {
+              try { fs.renameSync(oldDir, entry.targetPath); } catch {}
+            }
+            throw dirError;
+          }
         } else {
           copyFileToWorkspaceSync(entry.backupPath, entry.targetPath);
         }
-      } catch {}
+      } catch (error) {
+        failures.push(`${entry.targetPath}（${error?.message || String(error)}）`);
+      }
+    }
+    if (failures.length) {
+      const restoreError = new Error(`自动诊断修改回滚失败，原始备份已保留在 ${backupDir}：${failures.join('；')}`);
+      restoreError.backupDir = backupDir;
+      throw restoreError;
     }
     cleanup();
   };

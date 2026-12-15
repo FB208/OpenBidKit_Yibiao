@@ -2754,7 +2754,8 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
           contentGenerationRuntime: syncRuntime(),
         }, { technicalPlanPatch: { contentGenerationSections: sections } });
       }
-      const runWordConversion = () => convertContentSections({
+      // 按失败小节粒度隔离诊断，仅允许修复当前失败小节的 HTML 文件，避免跨节回滚与 Word 检查点不一致。
+      const wordSections = await convertContentSections({
         result, outputDir: contentRuntime.html_output.word_output_dir,
         openXmlHelperService, signal, completed: contentRuntime.html_output.word_sections, onActivity: handleContentActivity,
         // 修复记录随紧接着的 Word 保存检查点一起写入任务日志。
@@ -2768,25 +2769,25 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
           logs = [...logs, `Word 已保存：${wordSections.at(-1).file}（${wordSections.length}/${result.sections.length}）。`];
           saveConvertedSections(wordSections);
         },
+        runSectionStep: diagnose?.runStep
+          ? (section, work) => diagnose.runStep({
+            title: '正文生成',
+            stage: `小节正文转 Word（${section.number} ${section.title}）`,
+            goal: `将小节「${section.number} ${section.title}」的正文 HTML 转换为正式 Word 文件`,
+            work,
+            getEditableFiles: () => {
+              const htmlPath = path.join(result.workspaceDir, section.file);
+              return fs.existsSync(htmlPath) ? [htmlPath] : [];
+            },
+            getReadOnlyPaths: () => [result.workspaceDir].filter(Boolean),
+            signal,
+            notify: (message) => {
+              logs = [...logs, message];
+              publishTaskUpdate({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() });
+            },
+          })
+          : undefined,
       });
-      const wordSections = diagnose?.runStep
-        ? await diagnose.runStep({
-          title: '正文生成',
-          stage: '小节正文转 Word',
-          goal: '将所有已完成的正文 HTML 小节转换为正式 Word 文件',
-          work: runWordConversion,
-          getEditableFiles: () => {
-            const htmlDir = path.join(contentRuntime.html_output.workspace_dir, '正文');
-            return fs.existsSync(htmlDir) ? [htmlDir] : [];
-          },
-          getReadOnlyPaths: () => [contentRuntime.html_output.workspace_dir].filter(Boolean),
-          signal,
-          notify: (message) => {
-            logs = [...logs, message];
-            publishTaskUpdate({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() });
-          },
-        })
-        : await runWordConversion();
       // 重试时复用的 Word 不触发转换回调，同样恢复其成功状态。
       saveConvertedSections(wordSections);
       abortOnPause();
