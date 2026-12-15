@@ -422,10 +422,14 @@
 }
 
 .generation-settings-existing-upload.upload-row {
-  grid-template-columns: 168px minmax(180px, 1fr) auto;
+  grid-template-columns: auto minmax(180px, 1fr) auto;
   background: transparent;
   border: 0;
   border-radius: 0;
+}
+
+.generation-settings-existing-upload .upload-label strong {
+  white-space: nowrap;
 }
 
 .generation-settings-stack .generation-settings-config-section {
@@ -2775,6 +2779,13 @@
   display: grid;
   gap: 3px;
   line-height: 1.55;
+}
+
+.generation-settings-length-section .outline-word-control-help,
+.generation-settings-panel .generation-settings-warning-note {
+  color: var(--yb-danger);
+  font-size: 13px;
+  font-weight: 600;
 }
 
 .outline-word-control-highlight {

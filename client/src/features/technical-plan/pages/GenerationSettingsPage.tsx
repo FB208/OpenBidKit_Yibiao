@@ -60,11 +60,12 @@ interface WordControlDraft {
 
 const emptyKnowledgeIndex: KnowledgeBaseIndex = { folders: [], documents: [] };
 
-const documentOptions: Array<{ value: OutlineMode; title: string; description: string }> = [
+const documentOptions: Array<{ value: OutlineMode; title: string; description: string; warning?: string }> = [
   {
     value: 'response-file',
     title: '完整投标文件',
     description: '按照招标文件响应要求完整生成',
+    warning: '商务部分不稳定，务必人工检查',
   },
   {
     value: 'standalone-technical',
@@ -75,6 +76,7 @@ const documentOptions: Array<{ value: OutlineMode; title: string; description: s
     value: 'standalone-business',
     title: '商务标独立成册',
     description: '按照招标文件响应要求仅生成商务部分',
+    warning: '商务部分不稳定，务必人工检查',
   },
 ];
 const outlineExpansionModeLabels: Record<OutlineExpansionMode, string> = {
@@ -878,6 +880,7 @@ function GenerationSettingsPage({
                   />
                   <strong>{option.title}</strong>
                   <small>{option.description}</small>
+                  {option.warning && <small className="generation-settings-warning-note">{option.warning}</small>}
                 </label>
               ))}
               <div className="generation-settings-option-status" role="status" aria-live="polite">
@@ -916,7 +919,7 @@ function GenerationSettingsPage({
                     removeDisabled={originalPlanBusy}
                   />
                 ) : (
-                  <UploadEmpty title="等待已有技术方案" hint="上传后将在目录和正文阶段保留、优化并扩充原方案内容。">
+                  <UploadEmpty>
                     <button type="button" className="text-button" onClick={() => void importOriginalPlan()} disabled={generationConfigLocked || originalPlanBusy}>选择已有方案</button>
                   </UploadEmpty>
                 )}
@@ -955,7 +958,6 @@ function GenerationSettingsPage({
               <div className="content-generation-config-row">
                 <span>
                   <strong>全文字数/页数预设</strong>
-                  <small>在目录生成阶段，就要预设好全文生成的字数，默认0表示不控制</small>
                 </span>
               </div>
               <div className="outline-word-control-options">
@@ -990,8 +992,7 @@ function GenerationSettingsPage({
                   </label>
                 </div>
                 <small className="outline-word-control-help">
-                  <span>填2代表20000字，0.15代表1500字，默认0表示不限制；每小节建议字数用于目录规模估算；设置全文字数时，正文按编排分配的小节目标生成，未设置全文字数时沿用本节建议。</span>
-
+                  <span>注意单位是万，填0表示不限制</span>
                 </small>
                 <div className="outline-word-control-estimate">
                   <div className="outline-word-control-estimate-label">预估页数</div>
@@ -1014,7 +1015,6 @@ function GenerationSettingsPage({
                 <label className="content-generation-config-row">
                   <span>
                     <strong>表格需求</strong>
-                    <small>设置正文编排时需要安排的表格数量倾向。</small>
                   </span>
                   <select
                     value={draftTableRequirement}
@@ -1030,7 +1030,7 @@ function GenerationSettingsPage({
               </div>
               <div className="content-generation-config-group">
                 <div className="content-generation-config-row">
-                  <span><strong>字数不达标修复</strong><small>开启后，正文生成完成时按全文字数范围进行扩缩写；关闭时只统计字数。</small></span>
+                  <span><strong>字数不达标修复</strong><small className="generation-settings-warning-note">开启后保障字数在预设范围内，但速度会变慢</small></span>
                   <AppSwitch
                     checked={draftIllustrationOptions.wordCountRepair}
                     disabled={contentConfigLocked || contentOptionsBusy}
@@ -1054,7 +1054,7 @@ function GenerationSettingsPage({
               <div className="content-generation-config-list">
                 <div className="content-generation-config-group">
                   <label className="content-generation-config-row">
-                    <span><strong>配图比例</strong><small>参与配图的小节数占 AI 生成小节总数的目标百分比</small></span>
+                    <span><strong>配图比例</strong></span>
                     <select
                       value={draftIllustrationOptions.imageQuantity}
                       disabled={contentConfigLocked || contentOptionsBusy}
@@ -1069,7 +1069,6 @@ function GenerationSettingsPage({
                 <div className="content-generation-config-group generation-settings-image-layout-group">
                   <div className="generation-settings-image-layout-head">
                     <strong>配图布局</strong>
-                    <small>参与配图的小节按以下占比分配布局；关闭某类布局后，其占比均分给其他开启的布局。</small>
                   </div>
                   {IMAGE_LAYOUTS.map(({ key, optionKey }) => {
                     const { label, src } = imageLayoutExamples[key];
@@ -1078,7 +1077,7 @@ function GenerationSettingsPage({
                     const checked = imageLayoutShares[key] > 0;
                     const available = defaultImageLayoutShares[key] > 0;
                     const isLastEnabled = checked && enabledImageLayoutCount === 1;
-                    const hint = !available ? '当前配图比例下不使用' : isLastEnabled ? '至少保留一种布局' : '';
+                    const hint = isLastEnabled ? '至少保留一种布局' : '';
                     return (
                       <div className="content-generation-config-row" key={key}>
                         <div>
@@ -1166,7 +1165,7 @@ function GenerationSettingsPage({
                 </div>
                 <div className="content-generation-config-group">
                   <div className="content-generation-config-row">
-                    <span><strong>Coding 绘图优化</strong><small>开启后检查 HTML 与 SVG 绘图的字号、越界、重叠等排版问题，并由 Agent 修复。</small></span>
+                    <span><strong>Coding 绘图优化</strong><small className="generation-settings-warning-note">开启后HTML与SVG图片质量会更高，生成速度变慢</small></span>
                     <AppSwitch
                       checked={draftIllustrationOptions.codingImageOptimization}
                       disabled={contentConfigLocked || contentOptionsBusy}
@@ -1208,7 +1207,6 @@ function GenerationSettingsPage({
               <section className="generation-settings-export-template-section">
                 <div className="generation-settings-appearance-head">
                   <strong>导出模板选择</strong>
-                  <span>决定预览和最终 Word 的纸张、页眉页脚、字体、标题、表格及图片样式。</span>
                 </div>
                 <div className="generation-settings-export-template-control">
                   <select
@@ -1254,7 +1252,6 @@ function GenerationSettingsPage({
               <section className="generation-settings-export-template-section">
                 <div className="generation-settings-appearance-head">
                   <strong id="generation-settings-export-template-scope-label">模板样式范围</strong>
-                  <span id="generation-settings-export-template-scope-description">纸张、方向、双栏、页边距和一级标题另起页始终应用于整个文件；其余样式（包括各级标题样式、页眉页脚、页码和首页不同）遵循所选范围。选择仅技术方案时，AI 与非 AI 范围交界处另起页。</span>
                 </div>
                 <div className="generation-settings-export-template-control">
                   <select
@@ -1262,45 +1259,40 @@ function GenerationSettingsPage({
                     disabled={exportTemplateScopeBusy}
                     onChange={(event) => void saveExportTemplateScope(event.target.value as ExportTemplateScope)}
                     aria-labelledby="generation-settings-export-template-scope-label"
-                    aria-describedby="generation-settings-export-template-scope-description"
                   >
                     <option value="ai-only">仅技术方案（AI 生成目录）</option>
                     <option value="document">整个文件</option>
                   </select>
                 </div>
               </section>
-              <section className="generation-settings-export-template-section">
-                <div className="generation-settings-appearance-head">
+              <div className="content-generation-config-row">
+                <span>
                   <strong>按模板统一标题序号</strong>
-                  <span>开启后，商务模版章节按导出模板的标题编号格式统一编号；关闭时保留招标原模板的标题和序号，其余章节编号按目录顺序顺延。</span>
-                </div>
-                <div className="generation-settings-export-template-control">
-                  <AppSwitch
-                    checked={unifyHeadingNumbering}
-                    disabled={unifyHeadingNumberingBusy}
-                    onCheckedChange={(checked) => void saveUnifyHeadingNumbering(checked)}
-                    aria-label="按模板统一标题序号"
-                  />
-                </div>
-              </section>
-              <section className="generation-settings-export-template-section">
-                <div className="generation-settings-appearance-head">
+                  <small className="generation-settings-warning-note">开启后按所选模板，统一标题风格；关闭则直接使用招标文件中的标题</small>
+                </span>
+                <AppSwitch
+                  checked={unifyHeadingNumbering}
+                  disabled={unifyHeadingNumberingBusy}
+                  onCheckedChange={(checked) => void saveUnifyHeadingNumbering(checked)}
+                  aria-label="按模板统一标题序号"
+                />
+              </div>
+              <div className="content-generation-config-row">
+                <span>
                   <strong>格式自检及修复</strong>
-                  <span>开启后，正文完成时按所选模板导出并检测页栏留白，对留白过多的小节补写；关闭则跳过，直接转换 Word。正文任务开始后锁定。</span>
-                </div>
-                <div className="generation-settings-export-template-control">
-                  <AppSwitch
-                    checked={draftIllustrationOptions.layoutCheck}
-                    disabled={contentConfigLocked || contentOptionsBusy}
-                    onCheckedChange={(checked) => void saveContentOptions({
-                      ...draftIllustrationOptions,
-                      tableRequirement: draftTableRequirement,
-                      layoutCheck: checked,
-                    })}
-                    aria-label="格式自检及修复"
-                  />
-                </div>
-              </section>
+                  <small className="generation-settings-warning-note">有效修复格式错误、遮挡、白页，但速度变很慢</small>
+                </span>
+                <AppSwitch
+                  checked={draftIllustrationOptions.layoutCheck}
+                  disabled={contentConfigLocked || contentOptionsBusy}
+                  onCheckedChange={(checked) => void saveContentOptions({
+                    ...draftIllustrationOptions,
+                    tableRequirement: draftTableRequirement,
+                    layoutCheck: checked,
+                  })}
+                  aria-label="格式自检及修复"
+                />
+              </div>
             </section>
           ) : (
             <div className="generation-settings-placeholder" role="status">

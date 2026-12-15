@@ -132,7 +132,7 @@ export function UploadFilePill({ badge, name, meta, onRemove, removeLabel = '删
 }
 
 export interface UploadEmptyProps {
-  title: string;
+  title?: string;
   hint?: string;
   /** 可选的引导操作，例如直接触发上传的按钮 */
   children?: ReactNode;
@@ -142,7 +142,7 @@ export interface UploadEmptyProps {
 export function UploadEmpty({ title, hint, children }: UploadEmptyProps) {
   return (
     <div className="upload-empty">
-      <strong>{title}</strong>
+      {title ? <strong>{title}</strong> : null}
       {hint ? <span>{hint}</span> : null}
       {children}
     </div>
