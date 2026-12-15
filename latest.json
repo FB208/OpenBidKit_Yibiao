@@ -1,36 +1,36 @@
 {
-  "version": "v2.34.5",
-  "name": "v2.34.5",
-  "body": "## 更新内容\n\n- 修复bug (5fc608ca)\n- 第一版实现 (5b05008d)\n- Add MuPDF mutool attribution (c6b4aa44)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.34.4...v2.34.5\n",
-  "released_at": "2026-12-15T10:31:37+08:00",
+  "version": "v2.34.6",
+  "name": "v2.34.6",
+  "body": "## 更新内容\n\n- 优化生成设置的提示说明 (9937d560)\n- 增加选型-从招标文件提取的模板，标题可以选择不应用自设模板的样式和序号 (515ecfbb)\n- openxml格式检验报错，一次报全，避免多轮重试；优化诊断agent失败重跑机制 (7845ad77)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.34.5...v2.34.6\n",
+  "released_at": "2026-12-15T15:26:43+08:00",
   "files": [
     {
-      "name": "Yibiao-2.34.5-mac-arm64.dmg",
-      "size": 314810742
+      "name": "Yibiao-2.34.6-mac-arm64.dmg",
+      "size": 314821422
     },
     {
-      "name": "Yibiao-2.34.5-mac-arm64.zip",
-      "size": 303573659
+      "name": "Yibiao-2.34.6-mac-arm64.zip",
+      "size": 303583782
     },
     {
-      "name": "Yibiao-2.34.5-mac-x64.dmg",
-      "size": 327396634
+      "name": "Yibiao-2.34.6-mac-x64.dmg",
+      "size": 327386270
     },
     {
-      "name": "Yibiao-2.34.5-mac-x64.zip",
-      "size": 315976376
+      "name": "Yibiao-2.34.6-mac-x64.zip",
+      "size": 315987748
     },
     {
-      "name": "Yibiao-2.34.5-win-x64.exe",
-      "size": 253079971
+      "name": "Yibiao-2.34.6-win-x64.exe",
+      "size": 253088768
     },
     {
-      "name": "Yibiao-2.34.5-win-x64.msi",
-      "size": 271453996
+      "name": "Yibiao-2.34.6-win-x64.msi",
+      "size": 271474476
     },
     {
-      "name": "Yibiao-2.34.5-win-x64.zip",
-      "size": 340473882
+      "name": "Yibiao-2.34.6-win-x64.zip",
+      "size": 340485216
     }
   ]
 }
