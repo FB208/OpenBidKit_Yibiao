@@ -2,6 +2,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const Ajv = require('ajv');
+const { MARKDOWN_MISSING_RESULT } = require('./bidAnalysisTask.cjs');
 const { BUSINESS_TEMPLATE_FILL_AGENT_TASK_KEY } = require('./businessTemplateFillAgentConfig.cjs');
 const { CONTINUE_PROMPT, wasStagePrompted } = require('./contentGenerationAgent.cjs');
 const { CREDENTIAL_IMAGE_FIELD_LABELS } = require('./credentialLibraryService.cjs');
@@ -14,12 +15,25 @@ const FIELDS_INPUT_FILE = '商务模版待填字段.json';
 const CREDENTIAL_INPUT_FILE = '资信库.json';
 const TENDER_INPUT_FILE = '招标文件.md';
 const BID_INFO_INPUT_FILE = '招标关键信息.md';
+const BUSINESS_REQUIREMENTS_INPUT_FILE = '商务招标要求.md';
 const GLOBAL_FACTS_INPUT_FILE = '全局事实设定.md';
 const OUTLINE_INPUT_FILE = '投标文件目录.md';
 const FILL_OUTPUT_FILE = '商务模版填写结果.json';
+const VALIDATE_BUSINESS_FILL_TOOL_NAME = 'validate-business-fill';
 const FILL_AGENT_TIMEOUT_MS = 30 * 60 * 1000;
 const FILL_RENDER_TIMEOUT_MS = 5 * 60 * 1000;
 const PROJECT_TYPE_LABELS = { service: '服务', goods: '货物', construction: '工程' };
+// 标书分析阶段已解析的商务相关项，汇总写入工作区减少对招标原文的重复搜索。
+const BUSINESS_ANALYSIS_REFERENCES = [
+  { id: 'responseFileRequirements', label: '响应文件要求' },
+  { id: 'businessScoring', label: '商务评分要求' },
+  { id: 'qualificationReview', label: '资格性审查' },
+  { id: 'complianceCheck', label: '符合性检查' },
+  { id: 'keyInfo', label: '投标关键节点' },
+  { id: 'agentInfo', label: '代理机构信息' },
+  { id: 'signingProcess', label: '合同授予与签订' },
+  { id: 'discardedBids', label: '无效标与废标项' },
+];
 
 const nonEmptyString = { type: 'string', minLength: 1 };
 const FILL_VALUE_ITEM_SCHEMA = {
@@ -376,19 +390,98 @@ function buildCredentialLibraryInput(snapshot = {}) {
   };
 }
 
-function buildBusinessTemplateFillFiles({ units, chapters, credentialLibrary, tenderMarkdown, bidKeyInfoText, globalFactsText, outline }) {
+// 汇总标书分析中已解析成功的商务相关项，排除空结果和缺失占位。
+function formatBusinessAnalysisReferences(bidAnalysisTasks = {}) {
+  return BUSINESS_ANALYSIS_REFERENCES.map(({ id, label }) => {
+    const task = bidAnalysisTasks?.[id];
+    const content = task?.status === 'success' ? textOf(task.content) : '';
+    return content && content !== MARKDOWN_MISSING_RESULT ? `## ${label}\n${content}` : '';
+  }).filter(Boolean).join('\n\n');
+}
+
+// 保持标准 JSON 结构，按条目单行排版以大幅减少行数，便于 Agent 一次读完。
+function formatFieldsInputJson(input) {
+  const sections = [];
+  if (input.chapters?.length) {
+    sections.push(`  "chapters": [\n${input.chapters.map(item => `    ${JSON.stringify(item)}`).join(',\n')}\n  ]`);
+  }
+  sections.push(`  "fields": [\n${(input.fields || []).map(item => `    ${JSON.stringify(item)}`).join(',\n')}\n  ]`);
+  sections.push(`  "tables": [\n${(input.tables || []).map(item => `    ${JSON.stringify(item)}`).join(',\n')}\n  ]`);
+  return `{\n${sections.join(',\n')}\n}\n`;
+}
+
+function buildBusinessTemplateFillFiles({ units, chapters, credentialLibrary, tenderMarkdown, bidKeyInfoText, businessRequirementsText, globalFactsText, outline }) {
   return [
-    { path: FIELDS_INPUT_FILE, content: `${JSON.stringify(buildFieldsInput(units, chapters), null, 2)}\n` },
+    { path: FIELDS_INPUT_FILE, content: formatFieldsInputJson(buildFieldsInput(units, chapters)) },
     { path: CREDENTIAL_INPUT_FILE, content: `${JSON.stringify(buildCredentialLibraryInput(credentialLibrary), null, 2)}\n` },
     { path: OUTLINE_INPUT_FILE, content: `${buildOutlineInput(outline)}\n` },
     { path: TENDER_INPUT_FILE, content: `${textOf(tenderMarkdown) || '未提供'}\n` },
     { path: BID_INFO_INPUT_FILE, content: `${textOf(bidKeyInfoText) || '未提供'}\n` },
+    ...(textOf(businessRequirementsText) ? [{ path: BUSINESS_REQUIREMENTS_INPUT_FILE, content: `${textOf(businessRequirementsText)}\n` }] : []),
     // 目录没有 AI 小节时不设全局事实，只按招标文件和招标关键信息填写。
     ...(textOf(globalFactsText) ? [{ path: GLOBAL_FACTS_INPUT_FILE, content: `${textOf(globalFactsText)}\n` }] : []),
   ];
 }
 
-function createBusinessTemplateFillPrompt({ resume = false, hasGlobalFacts = false } = {}) {
+// 为商务模版填写 Agent 提供与提交验收一致的自检工具；校验不通过时正常返回报告，不抛错以免触发故障诊断。
+function createBusinessFillValidationTool({ Type, workspaceDir, validate }) {
+  return {
+    name: VALIDATE_BUSINESS_FILL_TOOL_NAME,
+    label: '校验商务模版填写结果',
+    description: `使用与程序提交完全一致的规则校验当前工作区的 ${FILL_OUTPUT_FILE}，返回所有阻塞项、质量提示和统计；发现问题时直接据此修正，不要自行编写临时校验脚本。`,
+    promptSnippet: `校验当前工作区的 ${FILL_OUTPUT_FILE} 是否通过全部业务规则。`,
+    parameters: Type.Object({}, { additionalProperties: false }),
+    execute: async () => {
+      const targetPath = path.join(workspaceDir, FILL_OUTPUT_FILE);
+      if (!fs.existsSync(targetPath)) {
+        const payload = {
+          valid: false,
+          blocking_count: 1,
+          quality_count: 0,
+          issues: [{ severity: 'blocking', message: `${FILL_OUTPUT_FILE} 不存在，请先写入结果文件。` }],
+          message: `未找到 ${FILL_OUTPUT_FILE}，请先写入后再校验。`,
+        };
+        return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }], details: payload };
+      }
+      const content = fs.readFileSync(targetPath, 'utf8');
+      if (!content.trim()) {
+        const payload = {
+          valid: false,
+          blocking_count: 1,
+          quality_count: 0,
+          issues: [{ severity: 'blocking', message: `${FILL_OUTPUT_FILE} 内容为空，请先写入完整结果 JSON。` }],
+          message: `${FILL_OUTPUT_FILE} 内容为空，请先写入后再校验。`,
+        };
+        return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }], details: payload };
+      }
+      const report = validate(content);
+      const blocking = report.issues.filter(item => item.severity === 'blocking');
+      const quality = report.issues.filter(item => item.severity !== 'blocking');
+      const valid = Boolean(report.value) && blocking.length === 0 && quality.length === 0;
+      const payload = {
+        valid,
+        blocking_count: blocking.length,
+        quality_count: quality.length,
+        ...(report.value?.stats ? {
+          stats: {
+            field_count: report.value.stats.field_count,
+            filled_count: report.value.stats.filled_count,
+            unresolved_count: report.value.stats.unresolved.length,
+            blank_row_count: report.value.stats.blank_row_count,
+            generated_count: report.value.generated.chapters.length,
+          },
+        } : {}),
+        issues: report.issues.map(item => ({ severity: item.severity, message: item.message })),
+        message: valid
+          ? '校验全部通过，可直接结束任务。'
+          : `发现 ${blocking.length} 项阻塞问题、${quality.length} 项质量提示，请按 issues 修复后再次调用 ${VALIDATE_BUSINESS_FILL_TOOL_NAME}。`,
+      };
+      return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }], details: payload };
+    },
+  };
+}
+
+function createBusinessTemplateFillPrompt({ resume = false, hasGlobalFacts = false, hasBusinessRequirements = false } = {}) {
   return `请只在当前工作目录内工作。已有材料足以判断时自主执行，不要调用 ask-user。${resume ? '这是之前中断任务的继续：先检查已有的结果文件，保留有效内容，只补齐或修正未完成部分。' : ''}
 
 任务：为投标文件商务模版的待填字段取值，并为招标文件要求、但模版中没有格式的内容写出商务生成模板，结果写入 ${FILL_OUTPUT_FILE}。程序会校验结果并写入 Word，你不读写任何 Word 文件，也不修改输入文件。
@@ -397,7 +490,8 @@ function createBusinessTemplateFillPrompt({ resume = false, hasGlobalFacts = fal
 - ${FIELDS_INPUT_FILE}：fields 为普通字段，同名字段填同一个值，count 为该字段在模版中出现的次数；tables 为逐行填写的清单表，每个表格给出列（columns）和可用行号（rows），每一行代表一条记录，不要求填满；entries=true 的是模版中按条目重复的段落（如多个标的时依次写的各条），每条为一行，rows 为可用的条序号，用法与表格相同。kind=text 为文字字段，kind=choice 为勾选项并给出 options，kind=select 为择一并给出 options，kind=attachment 为附件图片。subject 是该字段所描述的对象（要填写谁或什么的信息），section 是字段或表格所在的章节和表格标题，context 是字段在模版中的原句（【▢…】为填写处，表格为同行内容）。chapters 按目录顺序列出商务模版章节的目录编号和标题，title_only=true 表示该章除标题外没有内容。
 - ${CREDENTIAL_INPUT_FILE}：投标人的资信库，包括基本信息、资质、员工、业绩、财务信息和其他资料；企业图片和各条记录下的“图片”列出可用图片的 id、栏目和名称。
 - ${TENDER_INPUT_FILE}：当前标段的招标文件全文。
-- ${BID_INFO_INPUT_FILE}：项目概述和招标关键信息。
+- ${BID_INFO_INPUT_FILE}：项目概述和招标关键信息。${hasBusinessRequirements ? `
+- ${BUSINESS_REQUIREMENTS_INPUT_FILE}：已从招标文件解析出的响应文件要求、商务评分要求、资格与关键节点等摘要。优先依据本文件、${BID_INFO_INPUT_FILE}${hasGlobalFacts ? `和${GLOBAL_FACTS_INPUT_FILE}` : ''}判断，仅在核对原文条款或格式备注时再按需检索 ${TENDER_INPUT_FILE}。` : ''}
 - ${OUTLINE_INPUT_FILE}：本投标文件的完整目录，带编号、处理方式和说明，供 generated 指定放置位置。${hasGlobalFacts ? `
 - ${GLOBAL_FACTS_INPUT_FILE}：本次投标已确定的全局事实。` : ''}
 
@@ -418,16 +512,16 @@ function createBusinessTemplateFillPrompt({ resume = false, hasGlobalFacts = fal
    每项写 mode、after、basis（依据的条款或评分项）、blocks，以及需要时的 fields。mode=attach 放在 after 指定的目录叶子之后（写 ${OUTLINE_INPUT_FILE} 中的编号：对应的格式文件、“其他资料”或“资格证明”类章节，或相关正文小节），写 title（会进入投标文件目录）；mode=body 作为 after 指定的 title_only 章节的正文，不写 title。blocks 每项一段：{"text":"…"} 为文字段，其中 {{字段名}} 为填写位置；{"attachment":"字段名"} 为一个附件位置，只放一张图片，材料有多张图片时按顺序写多个附件位置，名称各不相同。承诺和声明的正文照录招标文件要求的内容，改为承诺语气，不新增内容；落款按招标文件要求写（投标人名称、日期，需要签字或盖章时写签字或盖章位置）。
    填写位置的名称：与 ${FIELDS_INPUT_FILE} 中已有字段是同一项信息时用相同名称（如投标人名称、投标日期），程序会把它们合为同一个填写项，不必列入 fields；其余新名称在 fields 中写 name、subject、kind（text 或 attachment）和 fill_by（签字、签名、盖章位置为 manual，其余为 ai）。新名称的 ai 字段同样按以上规则在 values 中取值或列入 unresolved：附件用 image_id 从资信库图片中选择，资信库没有或不全时列入 unresolved 并写明缺少什么，不得用不相关的图片充数。文字中需要写本投标文件页码时按第 11 条写页码引用。
 11. 需要写本投标文件中某部分所在页码的字段（如“该声明函见投标文件第__页”），写页码引用，不写页码数字：{{页码:目录编号}} 写成数字（3 或 3-7），原句已有“第…页”时用；{{页码文字:目录编号}} 写成“第3页”或“第3页至第7页”。编号取自 ${OUTLINE_INPUT_FILE}，指向该内容所在的小节，程序导出时换成实际页码。
-12. 人员的性别、出生日期、年龄，资料没有直接给出时按其身份证号推算，年龄按招标关键信息中的开标日期计算周岁；没有身份证号时列入 unresolved。企业规模（中型企业、小型企业、微型企业）按招标文件明确的所属行业和资信库中的上年度从业人员、营业收入、资产总额，依《中小企业划型标准规定》判断；指标缺少、无法判断时列入 unresolved。
+12. 人员的性别、出生日期、年龄，资料没有直接给出时按其身份证号推算，年龄按${hasBusinessRequirements ? `${BUSINESS_REQUIREMENTS_INPUT_FILE}或` : ''}${BID_INFO_INPUT_FILE}中的开标日期计算周岁；没有身份证号时列入 unresolved。企业规模（中型企业、小型企业、微型企业）按招标文件明确的所属行业和资信库中的上年度从业人员、营业收入、资产总额，依《中小企业划型标准规定》判断；指标缺少、无法判断时列入 unresolved。
 
 结果格式（${FILL_OUTPUT_FILE}）：
-{"values":[{"name":"普通文字字段","value":"取值"},{"name":"普通勾选项","selected":["选项"]},{"name":"附件","image_id":"图片 id"}],"rows":[{"table_id":"表格ID","row":2,"values":[{"name":"列名","value":"取值"}]}],"unresolved":[{"name":"普通字段","reason":"原因"},{"name":"某证明材料","reason":"资信库中没有符合招标要求的该项材料"},{"table_id":"表格ID","row":2,"name":"列名","reason":"该列无依据的原因"}],"links":[{"target":{"table_id":"表格ID","row":2,"name":"列名"},"source":{"name":"普通字段"},"form":"same"},{"target":{"name":"大写字段"},"source":{"name":"普通字段"},"form":"uppercase"}]}
+{"values":[{"name":"普通文字字段","value":"取值"},{"name":"普通勾选项","selected":["选项"]},{"name":"附件","image_id":"图片 id"}],"rows":[{"table_id":"表格ID","row":2,"values":[{"name":"列名","value":"取值"}]}],"unresolved":[{"name":"普通字段","reason":"原因"},{"name":"某证明材料","reason":"资信库中没有符合招标要求的该项材料"},{"table_id":"表格ID","row":2,"name":"列名","reason":"该列无依据的原因"},{"table_id":"空表格ID","row":2,"reason":"无可用记录"}],"links":[{"target":{"table_id":"表格ID","row":2,"name":"列名"},"source":{"name":"普通字段"},"form":"same"},{"target":{"name":"大写字段"},"source":{"name":"普通字段"},"form":"uppercase"}]}
 - generated 每项示例：{"mode":"attach","after":"7","title":"某项目合同及验收证明","basis":"评分标准“供应商实施能力”","blocks":[{"attachment":"某项目合同（第1页）"},{"attachment":"某项目验收报告"}],"fields":[{"name":"某项目合同（第1页）","subject":"某项目","kind":"attachment","fill_by":"ai"},{"name":"某项目验收报告","subject":"某项目","kind":"attachment","fill_by":"ai"}]}；{"mode":"attach","after":"6","title":"某某承诺书","basis":"技术要求（二）","blocks":[{"text":"致：{{采购人名称}}"},{"text":"我公司承诺：…"},{"text":"投标人名称（公章）：{{投标人名称}}"},{"text":"日期：{{投标日期}}"}]}。没有时可省略。
 - links 可省略；target、source 引用普通字段时只写 name，引用表格格子时同时写 table_id、row 和 name，都只能是文字字段，source 不能是另一条 links 的 target。
 - 每个普通字段（links 的 target 除外）必须且只能出现在 values 或 unresolved 中一次；写入 rows 的行，每一列都必须给出取值或按单元格列入 unresolved；未使用的行不要写。
 - 文字字段用 value，勾选项和择一用 selected（择一只写一项），附件用 image_id；没有表格时 rows 写空数组。
-- 程序已预建空的结果文件，首次填充使用 write，内容较多时可分多次写入：首次用 write，之后用 edit 补充，每次写入后保持完整有效 JSON。可用 json-validation 自查结构。
-- 提交后程序会逐项校验，不通过会把问题退回给你，届时修改同一文件。完成后直接结束，不输出总结。`;
+- 高效执行：首轮并行读取所需基础输入文件；确需查阅 ${TENDER_INPUT_FILE} 时合并为单条批量检索命令一次查完，不要逐个关键词反复调用 bash。字段较多时可用脚本一次生成 ${FILL_OUTPUT_FILE}，写入后直接调用 ${VALIDATE_BUSINESS_FILL_TOOL_NAME} 做完整业务校验并按返回问题定向修正——不要自己编写 check.js 等临时校验脚本，不要逐条跑命令手工核对，也无需额外花轮次删除临时脚本。
+- 校验通过后直接结束，不输出总结。`;
 }
 
 function unitLabel(unit) {
@@ -1111,7 +1205,10 @@ async function runBusinessTemplateFill({
       update({ phase: fields.length ? 'reviewing' : 'rendering', field_count: 0, filled_count: 0, manual_count: manualCount, unresolved: [], blank_row_count: 0, accepted_issues: [] });
     } else {
       const imageIds = new Set((credentialLibraryService.load().images || []).map(image => image.imageId));
-      const outline = workspaceStore.loadTechnicalPlan().outlineData?.outline || [];
+      const plan = workspaceStore.loadTechnicalPlan();
+      const outline = plan.outlineData?.outline || [];
+      const businessRequirementsText = formatBusinessAnalysisReferences(plan.bidAnalysisTasks);
+      const validateFill = content => checkBusinessTemplateFillResult(content, units, imageIds, outline, { fields, chapters: scopeChapters });
       signal?.throwIfAborted();
       const resumeSession = agentService.hasPersistentTaskSession(BUSINESS_TEMPLATE_FILL_AGENT_TASK_KEY);
       // 要求已在原会话发出时，继续只发送“继续之前的任务”。
@@ -1129,7 +1226,11 @@ async function runBusinessTemplateFill({
           title: '商务模版填写 Agent',
           primary_session: primarySession,
           summary_enabled: false,
-          prompt: prompted ? CONTINUE_PROMPT : createBusinessTemplateFillPrompt({ resume: resumeSession, hasGlobalFacts: Boolean(textOf(inputs.globalFactsText)) }),
+          prompt: prompted ? CONTINUE_PROMPT : createBusinessTemplateFillPrompt({
+            resume: resumeSession,
+            hasGlobalFacts: Boolean(textOf(inputs.globalFactsText)),
+            hasBusinessRequirements: Boolean(businessRequirementsText),
+          }),
           output_file: FILL_OUTPUT_FILE,
           prepare_output_files: [FILL_OUTPUT_FILE],
           // 输入只在新会话写入；继续时沿用工作区已有快照。
@@ -1139,6 +1240,7 @@ async function runBusinessTemplateFill({
             credentialLibrary: credentialLibraryService.load(),
             tenderMarkdown: workspaceStore.readTenderMarkdown(),
             bidKeyInfoText: inputs.bidKeyInfoText,
+            businessRequirementsText,
             globalFactsText: inputs.globalFactsText,
             outline,
           }),
@@ -1147,8 +1249,9 @@ async function runBusinessTemplateFill({
           persistent_task: { task_key: BUSINESS_TEMPLATE_FILL_AGENT_TASK_KEY, mode: resumeSession ? 'resume' : 'create' },
           initial_stage: BUSINESS_TEMPLATE_FILL_STAGE,
           json_validation_schemas: { [FILL_OUTPUT_FILE]: BUSINESS_TEMPLATE_FILL_JSON_SCHEMA },
+          create_tools: ({ Type, workspaceDir }) => [createBusinessFillValidationTool({ Type, workspaceDir, validate: validateFill })],
           max_retries: 1,
-          validateOutput: candidate => checkBusinessTemplateFillResult(candidate.output_content, units, imageIds, outline, { fields, chapters: scopeChapters }),
+          validateOutput: candidate => validateFill(candidate.output_content),
           buildRetryPrompt,
           onActivity,
         });
@@ -1167,6 +1270,7 @@ async function runBusinessTemplateFill({
       // 连续修复无改善后按原样放行的质量问题随状态记录，供任务日志说明。
       const acceptedIssues = (result.accepted_submission_issues || []).flatMap(item => item.issues.map(issue => issue.message));
       // 先把商务生成模板并入商务模版，再按合并后的字段清单保存取值。
+      if (validated.generated?.chapters.length) onActivity?.({ message: '正在写入商务生成模板', visible: true });
       await saveGeneratedTemplates({ workspaceStore, openXmlHelperService, generated: validated.generated, signal });
       workspaceStore.saveBidTemplateFieldValues(validated.entries);
       scopeFieldIds = null;
@@ -1333,6 +1437,9 @@ module.exports = {
   groupFieldUnits,
   buildFillUnits,
   buildFieldsInput,
+  formatFieldsInputJson,
+  formatBusinessAnalysisReferences,
+  createBusinessFillValidationTool,
   buildCredentialLibraryInput,
   buildConfirmedEntries,
   summarizeFillStats,
