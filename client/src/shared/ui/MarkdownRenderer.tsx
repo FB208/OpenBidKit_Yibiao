@@ -81,6 +81,7 @@ function MarkdownRenderer({
       const childNodes = Array.from(element.childNodes);
       const renderedChildren = childrenFromDom(childNodes, renderNode);
       const className = getElementClassName(element);
+      const style = getElementStyle(element);
       const key = `${tag}-${index}`;
 
       if (tag === 'br') return <br key={key} />;
@@ -97,6 +98,7 @@ function MarkdownRenderer({
           <a
             key={key}
             className={className}
+            style={style}
             href={isExternal ? externalUrl : href}
             rel={isExternal ? 'noreferrer' : undefined}
             target={isExternal ? '_blank' : undefined}
@@ -134,7 +136,7 @@ function MarkdownRenderer({
             width={element.getAttribute('width') || undefined}
             height={element.getAttribute('height') || undefined}
             className={mergedClassName}
-            style={getElementStyle(element)}
+            style={style}
             loading={imageMode === 'lazy' ? 'lazy' : undefined}
             decoding={imageMode === 'lazy' ? 'async' : undefined}
             role={previewEnabled ? 'button' : undefined}
@@ -160,7 +162,7 @@ function MarkdownRenderer({
         );
       }
 
-      const props = { key, className };
+      const props = { key, className, style };
       if (tag === 'p') {
         const isFigureCaption = /^图[:：]/.test((element.textContent || '').trim());
         return <p {...props} className={[className, isFigureCaption ? 'markdown-figure-caption' : ''].filter(Boolean).join(' ') || undefined}>{renderedChildren}</p>;
@@ -184,7 +186,7 @@ function MarkdownRenderer({
       if (tag === 'table') {
         return (
           <div key={key} className="markdown-table-scroll">
-            <table className={className}>{renderedChildren}</table>
+            <table className={className} style={style}>{renderedChildren}</table>
           </div>
         );
       }
@@ -201,12 +203,19 @@ function MarkdownRenderer({
       if (tag === 'sub') return <sub {...props}>{renderedChildren}</sub>;
       if (tag === 'sup') return <sup {...props}>{renderedChildren}</sup>;
       if (tag === 'label') return <label {...props} htmlFor={element.getAttribute('for') || undefined}>{renderedChildren}</label>;
+      if (tag === 'u') return <u {...props}>{renderedChildren}</u>;
+      if (tag === 'center') return <div {...props} style={{ textAlign: 'center', ...style }}>{renderedChildren}</div>;
+      if (tag === 'font') {
+        const color = element.getAttribute('color') || undefined;
+        const mergedStyle = color || style ? { ...(color ? { color } : {}), ...style } : undefined;
+        return <span {...props} style={mergedStyle}>{renderedChildren}</span>;
+      }
       if (tag === 'span') return <span {...props}>{renderedChildren}</span>;
       if (tag === 'div') return <div {...props}>{renderedChildren}</div>;
       if (tag === 'section') return <section {...props}>{renderedChildren}</section>;
       if (tag === 'article') return <article {...props}>{renderedChildren}</article>;
 
-      return <span key={key}>{renderedChildren}</span>;
+      return <span key={key} style={style}>{renderedChildren}</span>;
     };
 
     return Array.from(root?.childNodes || []).map((node, index) => renderNode(node, index));

@@ -156,7 +156,7 @@ function UpdateNotifier({ noticeEnabled }: UpdateNotifierProps) {
           ) : (
           <MarkdownFullscreenViewer className="markdown-viewer remote-notice-content" fullscreenClassName="markdown-viewer" title={`${remoteNotice?.title || '公告'}全屏查看`}>
             <MarkdownRenderer
-              allowRawHtml={false}
+              allowRawHtml={true}
               imageMode="preview"
               imageClassName="remote-notice-image"
               onPreviewImage={(src, alt) => setPreviewImage({ src, alt: alt || '公告图片' })}
