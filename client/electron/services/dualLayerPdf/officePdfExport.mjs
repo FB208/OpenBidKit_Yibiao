@@ -16,7 +16,7 @@ const PDF_EXPORT_TIMEOUT_MS = 15 * 60 * 1000;
 const BACKEND_CACHE_MS = 60 * 1000;
 
 // ExportAsFixedFormat 的第 11 个参数为 1 时按标题生成书签；该接口不可用时退回 SaveAs（格式 17 即 PDF，没有书签）。
-// 只读打开、不更新域，导出结果与文档当前内容一致。
+// 只读打开、不更新域，导出结果与文档当前内容一致；输出统一设 UTF-8 避免中文报错乱码，FileValidation=1 仅本次会话跳过文件验证以兼容 WPS 等生成的 .doc。
 const POWERSHELL_PDF_EXPORT_SCRIPT = [
   'param(',
   '  [Parameter(Mandatory=$true)][string]$ProgId,',
@@ -24,6 +24,7 @@ const POWERSHELL_PDF_EXPORT_SCRIPT = [
   '  [Parameter(Mandatory=$true)][string]$OutputPath',
   ')',
   '$ErrorActionPreference = "Stop"',
+  '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
   'function Release-ComObject([object]$ComObject) {',
   '  if ($null -ne $ComObject) {',
   '    try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ComObject) } catch {}',
@@ -36,6 +37,7 @@ const POWERSHELL_PDF_EXPORT_SCRIPT = [
   '  try { $app.Visible = $false } catch {}',
   '  try { $app.DisplayAlerts = 0 } catch {}',
   '  try { $app.AutomationSecurity = 3 } catch {}',
+  '  try { $app.FileValidation = 1 } catch {}',
   '  $doc = $app.Documents.Open($InputPath, $false, $true, $false)',
   '  $bookmarks = 1',
   '  try {',

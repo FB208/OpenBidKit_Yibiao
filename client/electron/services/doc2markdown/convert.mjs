@@ -36,6 +36,7 @@ const PDF_TEXT_LINE_TOLERANCE = 3;
 const OFFICE_CONVERSION_TIMEOUT_MS = 180000;
 export const WPS_WORD_PROG_IDS = ['Kwps.Application', 'KWPS.Application', 'wps.Application'];
 export const MICROSOFT_WORD_PROG_IDS = ['Word.Application'];
+// 通过本机 Word/WPS COM 将旧版 .doc/.wps 转为 .docx；输出统一设 UTF-8 避免中文报错乱码，FileValidation=1 仅本次会话跳过文件验证以兼容 WPS 等生成的 .doc。
 const POWERSHELL_OFFICE_CONVERT_SCRIPT = [
   'param(',
   '  [Parameter(Mandatory=$true)][string]$ProgId,',
@@ -43,6 +44,7 @@ const POWERSHELL_OFFICE_CONVERT_SCRIPT = [
   '  [Parameter(Mandatory=$true)][string]$OutputPath',
   ')',
   '$ErrorActionPreference = "Stop"',
+  '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
   'function Release-ComObject([object]$ComObject) {',
   '  if ($null -ne $ComObject) {',
   '    try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ComObject) } catch {}',
@@ -69,6 +71,7 @@ const POWERSHELL_OFFICE_CONVERT_SCRIPT = [
   '  try { $app.Visible = $false } catch {}',
   '  try { $app.DisplayAlerts = 0 } catch {}',
   '  try { $app.AutomationSecurity = 3 } catch {}',
+  '  try { $app.FileValidation = 1 } catch {}',
   '  $doc = $app.Documents.Open($InputPath, $false, $true, $false)',
   '  Save-AsDocx $doc $OutputPath',
   '  if (!(Test-Path -LiteralPath $OutputPath)) { throw "output missing" }',

@@ -94,12 +94,20 @@ function textMetrics(value) {
   };
 }
 
+// 精简异常对象供诊断日志记录，保留可选错误码和明细。
 function compactLogError(error) {
-  return {
+  const result = {
     name: error?.name || 'Error',
     message: compactErrorMessage(error),
     stack: String(error?.stack || '').slice(0, 3000),
   };
+  if (error?.code) {
+    result.code = error.code;
+  }
+  if (error?.details && Object.keys(error.details).length > 0) {
+    result.details = error.details;
+  }
+  return result;
 }
 
 module.exports = {
