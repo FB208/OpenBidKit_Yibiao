@@ -38,6 +38,7 @@ const { normalizeLogs } = require('./taskLogStore.cjs');
 const { runBidDocumentAdjustmentTask } = require('./bidDocumentAdjustmentTask.cjs');
 const { readExportFailure } = require('./bidDocumentExportFailure.cjs');
 const { runContentSectionRegenerationTask } = require('./contentSectionRegenerationTask.cjs');
+const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
 
 const taskDefinitions = {
   'bid-document-adjustment': {
@@ -295,10 +296,10 @@ function clearOutlineContentByIds(items, interruptedIds) {
   });
 }
 
-// 未成功或尚无确认字数的 AI 叶子仍待正文任务生成。
+// 未成功或尚无确认字数的 HTML 正文/附表叶子仍待正文任务生成。
 function collectPendingSectionIds(technicalPlan, items = technicalPlan.outlineData?.outline || []) {
   return items.flatMap(item => item.children?.length ? collectPendingSectionIds(technicalPlan, item.children)
-    : item.content_mode === 'ai-generate'
+    : isHtmlBodyMode(item.content_mode)
       && (technicalPlan.contentGenerationSections?.[item.id]?.status !== 'success'
         || !Object.hasOwn(technicalPlan.contentGenerationRuntime?.section_words || {}, item.id)) ? [item.id] : []);
 }
@@ -838,9 +839,6 @@ function createTaskService({ app, technicalPlanExport, templateStore, aiService,
       queueScopeId,
       signal: abortController.signal,
       pauseRequested: false,
-      outlineSelectionWaiter: null,
-      outlineSelectionResult: null,
-      outlineSelectionAutoConfirmationId: null,
       businessFillReviewWaiter: null,
       businessFillReviewAutoConfirmationId: null,
       isPauseRequested() {
@@ -852,26 +850,6 @@ function createTaskService({ app, technicalPlanExport, templateStore, aiService,
           ? currentTask.logs
           : ['已请求暂停，正在等待当前 AI 请求完成。'];
         return checkpointTask({ status: 'pausing', pause_requested: true, logs: pausedLogs }).task;
-      },
-      waitForOutlineSelection() {
-        if (abortController.signal.aborted) {
-          throw abortController.signal.reason || new Error('目录生成任务已取消');
-        }
-        if (this.outlineSelectionResult) return Promise.resolve(this.outlineSelectionResult);
-        if (this.outlineSelectionWaiter) {
-          this.registerOutlineSelectionAutoConfirmation?.();
-          return this.outlineSelectionWaiter.promise;
-        }
-        let resolve;
-        let reject;
-        const promise = new Promise((resolvePromise, rejectPromise) => {
-          resolve = resolvePromise;
-          reject = rejectPromise;
-        });
-        promise.catch(() => undefined);
-        this.outlineSelectionWaiter = { promise, resolve, reject };
-        this.registerOutlineSelectionAutoConfirmation?.();
-        return promise;
       },
       // 商务模版字段值确认：signal 中止（暂停）时拒绝等待并注销自动确认，自动确认以 null 提交表示保留已存值。
       waitForBusinessFillReview({ signal, onAutoAnswerAtChange } = {}) {
@@ -932,10 +910,6 @@ function createTaskService({ app, technicalPlanExport, templateStore, aiService,
       cancel(reason = '后台任务已取消') {
         const error = new Error(reason);
         error.code = 'TASK_CANCELLED';
-        this.outlineSelectionWaiter?.reject?.(error);
-        this.outlineSelectionWaiter = null;
-        autoConfirmationService.unregister(this.outlineSelectionAutoConfirmationId);
-        this.outlineSelectionAutoConfirmationId = null;
         this.releaseBusinessFillReview(error);
         if (!abortController.signal.aborted) abortController.abort(error);
       },
@@ -943,10 +917,6 @@ function createTaskService({ app, technicalPlanExport, templateStore, aiService,
         return settledPromise;
       },
       dispose() {
-        this.outlineSelectionWaiter?.reject?.(new Error('目录生成任务已结束'));
-        this.outlineSelectionWaiter = null;
-        autoConfirmationService.unregister(this.outlineSelectionAutoConfirmationId);
-        this.outlineSelectionAutoConfirmationId = null;
         this.releaseBusinessFillReview(new Error('正文任务已结束'));
       },
     };
@@ -990,74 +960,6 @@ function createTaskService({ app, technicalPlanExport, templateStore, aiService,
       return { task: nextTask };
     };
 
-    // 为一级目录默认选择注册自动确认，并把截止时间同步到任务状态。
-    taskControl.registerOutlineSelectionAutoConfirmation = () => {
-      if (type !== 'outline-generation' || taskControl.outlineSelectionAutoConfirmationId) return;
-      const selection = currentTask.stats?.outline_selection;
-      if (!selection?.items?.length || !selection.selected_ids?.length || selection.confirmed) return;
-      const confirmationId = `outline-selection:${currentTask.task_id}`;
-      const defaultItems = selection.items;
-      const defaultSelectedIds = selection.selected_ids;
-      taskControl.outlineSelectionAutoConfirmationId = confirmationId;
-      autoConfirmationService.register({
-        id: confirmationId,
-        submit: () => taskControl.confirmOutlineSelection({
-          taskId: currentTask.task_id,
-          items: defaultItems,
-          selectedIds: defaultSelectedIds,
-        }),
-        onStateChange: ({ auto_answer_at: autoAnswerAt }) => {
-          const currentSelection = currentTask.stats?.outline_selection;
-          if (!currentSelection || currentSelection.confirmed) return;
-          const nextSelection = { ...currentSelection };
-          if (autoAnswerAt) nextSelection.auto_answer_at = autoAnswerAt;
-          else delete nextSelection.auto_answer_at;
-          currentTask = checkpointTask({
-            stats: {
-              ...(currentTask.stats || {}),
-              outline_selection: nextSelection,
-            },
-          }).task;
-        },
-      });
-    };
-
-    taskControl.confirmOutlineSelection = (request = {}) => {
-      if (type !== 'outline-generation' || request.taskId !== currentTask.task_id) {
-        throw new Error('一级目录生成结果已变化，请重新打开后再选择');
-      }
-      const waiter = taskControl.outlineSelectionWaiter;
-      if (!waiter) throw new Error('当前目录任务不在一级目录确认阶段');
-      const items = Array.isArray(request.items) ? request.items : [];
-      const selectedIds = Array.isArray(request.selectedIds) ? request.selectedIds : [];
-      autoConfirmationService.unregister(taskControl.outlineSelectionAutoConfirmationId);
-      taskControl.outlineSelectionAutoConfirmationId = null;
-      const checkpoint = checkpointTask({
-        stats: {
-          ...(currentTask.stats || {}),
-          outline_selection: {
-            items,
-            selected_ids: selectedIds,
-            confirmed: true,
-          },
-        },
-      });
-      currentTask = checkpoint.task;
-      taskControl.outlineSelectionWaiter = null;
-      taskControl.outlineSelectionResult = { items, selectedIds };
-      waiter.resolve(taskControl.outlineSelectionResult);
-      return { success: true };
-    };
-
-    // 用户修改一级目录草稿后停止当前确认项的自动提交。
-    taskControl.suppressOutlineSelectionAutoConfirmation = (request = {}) => {
-      if (type !== 'outline-generation' || request.taskId !== currentTask.task_id) {
-        return { success: true };
-      }
-      autoConfirmationService.suppress(taskControl.outlineSelectionAutoConfirmationId);
-      return { success: true };
-    };
-
     const previousState = loadWorkspaceState(definition) || {};
     const initialState = startOptions.skipInitialStateUpdate
       ? previousState
@@ -1066,9 +968,6 @@ function createTaskService({ app, technicalPlanExport, templateStore, aiService,
       updateWorkspaceStateWithoutReload(definition, initialState);
     }
     emit(currentTask, buildSnapshot(definition, initialState, currentTask));
-    if (startOptions.restoreOutlineSelectionWaiter) {
-      taskControl.waitForOutlineSelection();
-    }
 
     const runnerWorkspaceStore = definition.stateKey === 'technicalPlan'
       ? technicalPlanStore
@@ -1328,7 +1227,6 @@ function createTaskService({ app, technicalPlanExport, templateStore, aiService,
       return;
     }
 
-    const agentState = outlineTask.stats?.agent || {};
     let persistentTask = null;
     let templatePersistentTask = null;
     try {
@@ -1337,28 +1235,6 @@ function createTaskService({ app, technicalPlanExport, templateStore, aiService,
     try {
       templatePersistentTask = agentService.loadPersistentTask(TEMPLATE_EXTRACTION_AGENT_TASK_KEY);
     } catch {}
-    const recoverableWaiting = persistentTask?.state?.run_id === outlineTask.task_id
-      && persistentTask.state.status === 'waiting-outline-selection'
-      && persistentTask.state.phase === 'outline-selection'
-      && persistentTask.state.agent_connection === 'idle'
-      && Boolean(persistentTask.state.session_file)
-      && agentService.hasPersistentTaskSession(OUTLINE_AGENT_TASK_KEY)
-      && Boolean(outlineTask.stats?.outline_selection?.items?.length)
-      && outlineTask.stats.outline_selection.confirmed !== true;
-    if (recoverableWaiting) {
-      startManagedTask('outline-generation', {
-        ...(agentState.resume_payload || {}),
-        agent_resume: {
-          phase: 'outline-selection',
-        },
-      }, runOutlineGenerationTaskV2, {}, {
-        existingTask: outlineTask,
-        skipInitialStateUpdate: true,
-        restoreOutlineSelectionWaiter: true,
-        primarySession: agentService.isPrimarySession({ task_key: OUTLINE_AGENT_TASK_KEY }),
-      });
-      return;
-    }
 
     const message = '上次目录生成未完成，请重新生成目录。';
     if (persistentTask) {
@@ -1381,7 +1257,6 @@ function createTaskService({ app, technicalPlanExport, templateStore, aiService,
     }
     try { technicalPlanStore.clearBidTemplate(); } catch {}
     const recoveredStats = { ...(outlineTask.stats || {}) };
-    delete recoveredStats.outline_selection;
     if (recoveredStats.agent) {
       recoveredStats.agent = {
         ...recoveredStats.agent,
@@ -2157,16 +2032,6 @@ function createTaskService({ app, technicalPlanExport, templateStore, aiService,
     },
     startFeasibilityHumanWriting(payload) {
       return startManagedTask('feasibility-human-writing', payload, runFeasibilityHumanWritingTask);
-    },
-    confirmOutlineSelection(payload) {
-      const control = activeTaskControls.get('outline-generation');
-      if (!control?.confirmOutlineSelection) throw new Error('当前没有等待确认的一级目录任务');
-      return control.confirmOutlineSelection(payload);
-    },
-    suppressOutlineSelectionAutoConfirmation(payload) {
-      const control = activeTaskControls.get('outline-generation');
-      if (!control?.suppressOutlineSelectionAutoConfirmation) return { success: true };
-      return control.suppressOutlineSelectionAutoConfirmation(payload);
     },
     confirmBusinessFillReview(payload) {
       const control = activeTaskControls.get('content-generation');

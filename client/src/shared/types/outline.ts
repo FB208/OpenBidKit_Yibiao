@@ -1,13 +1,29 @@
-export type OutlineContentMode = 'ai-generate' | 'template-fill' | 'rule-page' | 'directory-generate' | 'manual-fill' | 'other';
+export type OutlineContentMode =
+  | 'ai-generate'
+  | 'template-fill'
+  | 'engineering-appendix'
+  | 'rule-page'
+  | 'directory-generate'
+  | 'manual-fill';
 
 export const OUTLINE_CONTENT_MODE_LABELS: Record<OutlineContentMode, string> = {
-  'ai-generate': 'AI生成',
-  'template-fill': '模板填写',
+  'ai-generate': '通用AI生成',
+  'template-fill': '通用模板填写',
+  'engineering-appendix': '工程附表',
   'rule-page': '规则和页码',
   'directory-generate': '目录生成',
   'manual-fill': '人工填写',
-  other: '其他模式',
 };
+
+export const HTML_BODY_CONTENT_MODES: ReadonlySet<OutlineContentMode> = new Set([
+  'ai-generate',
+  'engineering-appendix',
+]);
+
+// 判断目录叶子分类是否由 HTML 正文流程生成并转换为小节 Word。
+export function isHtmlBodyContentMode(mode?: OutlineContentMode | null): mode is 'ai-generate' | 'engineering-appendix' {
+  return Boolean(mode && HTML_BODY_CONTENT_MODES.has(mode));
+}
 
 /** 规则和页码叶子的应答依据：程序据此给规则和页码 Agent 对应的评分要求。 */
 export type OutlineRuleBasis = 'technical' | 'business' | 'both';
@@ -22,9 +38,7 @@ export interface OutlineItem {
   id: string;
   title: string;
   description: string;
-  attr?: '通用' | '商务/资信' | '技术' | '其他' | '目录' | '报价' | '业绩';
   content_mode?: OutlineContentMode;
-  content_mode_note?: string;
   rule_basis?: OutlineRuleBasis;
   source_requirement_id?: string;
   source_requirement_title?: string;

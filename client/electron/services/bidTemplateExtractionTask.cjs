@@ -1,21 +1,14 @@
 const { collectTemplateItems } = require('./outlineFormatExtraction.cjs');
 const { formatProgressTitle } = require('./outlineGenerationTaskV2.cjs');
-const { collectOutlineLeaves } = require('./technicalPlanOutline.cjs');
+const { collectOutlineLeaves, isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
 const { runTemplateExtractionTask } = require('./templateExtractionTask.cjs');
 
-// 按当前目录计算应进入投标模版的条目：原文位置按稳定 ID 取自一级目录确认记录，提取规则与目录生成时相同。
+// 按当前目录计算应进入投标模版的条目：原文位置按稳定 ID 取自一级目录提取记录，提取规则与目录生成时相同。
 function collectCurrentTemplateItems(plan) {
-  const sources = new Map();
-  const collectSources = (items) => {
-    for (const item of items || []) {
-      if (item.source) sources.set(item.id, item.source);
-      collectSources(item.children);
-    }
-  };
-  collectSources(plan.outlineGenerationTask?.stats?.outline_selection?.items);
+  const formatSources = plan.outlineGenerationTask?.stats?.format_sources || {};
   const withSources = (items) => (items || []).map((item) => ({
     ...item,
-    ...(sources.has(item.id) ? { source: sources.get(item.id) } : {}),
+    ...(formatSources[item.id] ? { source: formatSources[item.id] } : {}),
     ...(item.children?.length ? { children: withSources(item.children) } : {}),
   }));
   return collectTemplateItems(withSources(plan.outlineData?.outline));
@@ -38,7 +31,7 @@ function inspectBidTemplate(workspaceStore) {
     .filter((chapter) => chapter.id)
     .map((chapter) => [chapter.id, chapter]));
   const leaves = new Map(collectOutlineLeaves(plan.outlineData.outline)
-    .filter(({ item }) => item.content_mode !== 'ai-generate')
+    .filter(({ item }) => !isHtmlBodyMode(item.content_mode) && item.content_mode !== 'directory-generate')
     .map(({ item }) => [item.id, item]));
   for (const item of collectCurrentTemplateItems(plan)) {
     const leaf = leaves.get(item.id);

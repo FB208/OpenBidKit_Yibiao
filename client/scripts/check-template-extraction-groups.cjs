@@ -270,6 +270,93 @@ test('统稿清单：合成、改名、省略时沿用原写法，以及各类�
   assert.match(failures([{ from: ['营业执照', '身份证'], name: '证件' }]), /附件拆分不同，不能合成/);
 });
 
+test('附件拆分子项（parts）：跨组同名拆分子项主体冲突自动改名进统稿、统稿按子项统一主体后展开无冲突，且拒绝同处拆分子项重名', () => {
+  const candidates = [
+    { candidate_id: 'c_a0', kind: 'attachment-note', chapter_id: 'a', context: '附：法定代表人身份证（正、反面）扫描件【▢】' },
+    { candidate_id: 'c_b0', kind: 'attachment-note', chapter_id: 'b', context: '附：法定代表人及委托代理人身份证（正、反面）扫描件【▢】' },
+  ];
+  const { classification, conflicts } = mergeGroupClassifications([
+    {
+      index: 1,
+      classification: {
+        fields: [{
+          name: '法定代表人身份证（正、反面）扫描件',
+          subject: '供应商法定代表人',
+          fill_by: 'ai',
+          candidate_ids: ['c_a0'],
+          parts: [
+            { name: '法定代表人身份证国徽面' },
+            { name: '法定代表人身份证人像面' },
+          ],
+        }],
+      },
+    },
+    {
+      index: 2,
+      classification: {
+        fields: [{
+          name: '法定代表人及委托代理人身份证扫描件',
+          subject: '法定代表人及委托代理人',
+          fill_by: 'ai',
+          candidate_ids: ['c_b0'],
+          parts: [
+            { name: '法定代表人身份证人像面' },
+            { name: '法定代表人身份证国徽面' },
+            { name: '委托代理人身份证人像面' },
+            { name: '委托代理人身份证国徽面' },
+          ],
+        }],
+      },
+    },
+  ], { candidates });
+
+  assert.deepEqual(conflicts, [
+    { name: '法定代表人身份证人像面', renamed: ['法定代表人身份证人像面〔第2组〕'] },
+    { name: '法定代表人身份证国徽面', renamed: ['法定代表人身份证国徽面〔第2组〕'] },
+  ]);
+
+  const fieldList = buildFieldList(classification, { candidates }, splitTemplateText(''), ITEMS);
+  assert.deepEqual(fieldList.map((item) => [item.name, item.subject]), [
+    ['法定代表人身份证国徽面', '供应商法定代表人'],
+    ['法定代表人身份证人像面', '供应商法定代表人'],
+    ['法定代表人身份证人像面〔第2组〕', '法定代表人及委托代理人'],
+    ['法定代表人身份证国徽面〔第2组〕', '法定代表人及委托代理人'],
+    ['委托代理人身份证人像面', '法定代表人及委托代理人'],
+    ['委托代理人身份证国徽面', '法定代表人及委托代理人'],
+  ]);
+
+  // 同一处附件的两个拆分子项不能被改成同一名称。
+  assert.match(applyNamingPlan(classification, {
+    changes: [
+      { from: ['法定代表人身份证人像面〔第2组〕', '法定代表人身份证国徽面〔第2组〕'], name: '法定代表人身份证' },
+    ],
+  }, fieldList).errors.join('\n'), /拆分部分不能同名：法定代表人身份证/);
+
+  // 统稿统一法定代表人子项主体与名称，并修正委托代理人子项主体。
+  const unified = applyNamingPlan(classification, {
+    changes: [
+      { from: ['法定代表人身份证人像面', '法定代表人身份证人像面〔第2组〕'], name: '法定代表人身份证人像面', subject: '供应商法定代表人' },
+      { from: ['法定代表人身份证国徽面', '法定代表人身份证国徽面〔第2组〕'], name: '法定代表人身份证国徽面', subject: '供应商法定代表人' },
+      { from: ['委托代理人身份证人像面'], name: '委托代理人身份证人像面', subject: '供应商委托代理人' },
+      { from: ['委托代理人身份证国徽面'], name: '委托代理人身份证国徽面', subject: '供应商委托代理人' },
+    ],
+  }, fieldList);
+  assert.deepEqual(unified.errors, []);
+
+  const expanded = expandClassification(unified.classification);
+  assert.equal(expanded.fields.length, 2);
+  assert.deepEqual(expanded.fields[0].parts, [
+    { name: '法定代表人身份证国徽面' },
+    { name: '法定代表人身份证人像面' },
+  ]);
+  assert.deepEqual(expanded.fields[1].parts, [
+    { name: '法定代表人身份证人像面', subject: '供应商法定代表人' },
+    { name: '法定代表人身份证国徽面', subject: '供应商法定代表人' },
+    { name: '委托代理人身份证人像面', subject: '供应商委托代理人' },
+    { name: '委托代理人身份证国徽面', subject: '供应商委托代理人' },
+  ]);
+});
+
 test('全部条目带原文位置时直接得到抽章参数', () => {
   assert.equal(hasAllSources(ITEMS), true);
   assert.equal(hasAllSources([...ITEMS, { id: 'e', title: '其他' }]), false);

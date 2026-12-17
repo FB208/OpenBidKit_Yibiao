@@ -8,17 +8,27 @@ const { countHtmlWords } = require('./contentGenerationWordTools.cjs');
 const { convertContentSections } = require('./contentGenerationOutput.cjs');
 const { findHtmlStructureIssues } = require('../utils/htmlStructure.cjs');
 const { TASK_DIR, LIST_DIR, SECTION_MODIFICATION_SUBDIR, TASK_FILE_WRITING, taskFilePath, taskFileSchemas, clearTaskArtifacts } = require('./contentGenerationTaskFiles.cjs');
+const { isHtmlBodyMode, collectOutlineLeaves } = require('./technicalPlanOutline.cjs');
+const { formatGlobalFactsForPrompt } = require('./contentGenerationTask.cjs');
+const orchestratorService = require('./orchestratorService.cjs');
+const {
+  extractCredentialSpecializedInputs,
+  buildBidRequirementsText,
+  collectCompletedBodyDigest,
+  buildSubmittedSectionArtifacts,
+} = require('./contentGenerationSpecialized.cjs');
 
 // 单节修改与正文主任务共用工作区，图片任务文件和清单放在独立子目录，不影响主任务未完成的任务文件。
 const TASK_SUBDIR = `${TASK_DIR}/${SECTION_MODIFICATION_SUBDIR}`;
 const IMAGE_TASK_KEYS = ['images', 'renderHtml', 'renderSvg', 'applyImages'];
 
-// 从当前目录按稳定 ID 定位小节；显示编号由当前树顺序计算。
-function findSection(items, id, prefix = '') {
+// 从当前目录按稳定 ID 定位小节；显示编号和章节路径由当前树顺序计算。
+function findSection(items, id, prefix = '', parents = []) {
   for (const [index, item] of items.entries()) {
     const number = prefix ? `${prefix}.${index + 1}` : String(index + 1);
-    if (item.id === id) return { ...item, number };
-    const found = findSection(item.children || [], id, number);
+    const nextParents = [...parents, item.title];
+    if (item.id === id) return { ...item, number, chapter_path: nextParents.join(' > ') };
+    const found = findSection(item.children || [], id, number, nextParents);
     if (found) return found;
   }
 }
@@ -50,21 +60,100 @@ function modificationPrompt(section, file, requirement, imageKinds) {
 ${requirement || '保留本节实质信息、事实参数、承诺及现有图片，整理段落顺序、合并重复表述，并修正含糊或不连贯的表达。'}`;
 }
 
+// 专项小节单节修改/重生成提示词：复用闭源指南执行方案，并将配图任务文件路径对齐到单节修改独立子目录。
+function specializedModificationPrompt(section, file, plan, requirement, imageKinds) {
+  return `本次任务是针对专项小节 ${section.number} ${section.title}（稳定 ID：${section.id}，输出文件：${file}）执行单节修改或重新生成。
+只修改或生成当前小节 ${file}（可按需读取或更新 专项编排/施工统筹基线.json 以保持数据同源），严禁修改其他小节的正文 HTML。
+注意：当前处于单节修改模式，图片工具任务文件统一写入单节修改子目录（以本条工具路径说明为准覆盖指南中的默认 任务/ 路径）：
+${modificationImageSteps(imageKinds)}
+
+【闭源专项指南执行方案】
+${plan.agent_prompt}
+
+【用户修改要求】
+${requirement || '严格按照专项指南规范与招标原表要求重新核对、完善或生成本节工程附表/工程图，确保算术精确、表头完整、图纸清晰合规。'}
+
+完成本节 HTML 及所需图片回填后，在最后一次成功操作上设置 task_complete=true 提交验收。`;
+}
+
 // 单节修改沿用正文任务和持久 Session；完成 HTML 后仅转换当前小节。
-async function runContentSectionRegenerationTask({ agentService, aiService, workspaceStore, openXmlHelperService, payload, previousState, taskControl, updateTask, checkpointTask }) {
+async function runContentSectionRegenerationTask({ agentService, aiService, workspaceStore, credentialLibraryService, openXmlHelperService, payload, previousState, taskControl, updateTask, checkpointTask }) {
   const stored = previousState || workspaceStore.loadTechnicalPlan();
   const continuing = Boolean(payload.resume || payload.retryFailedSections || payload.retry_failed_sections);
   const previousRuntime = stored.contentGenerationRuntime || {};
   const id = continuing ? previousRuntime.target_item_id : payload.targetItemId;
   const section = findSection(stored.outlineData?.outline || [], id);
-  if (!section || section.children?.length || section.content_mode !== 'ai-generate') throw new Error('未找到要修改的 AI 正文小节');
+  if (!section || section.children?.length || !isHtmlBodyMode(section.content_mode)) throw new Error('未找到要修改的正文或附表小节');
   if (!agentService.hasPersistentTaskSession(CONTENT_GENERATION_AGENT_TASK_KEY)) throw new Error('原正文 Agent 会话不存在，无法修改小节');
   const { paths: { workspaceDir } } = agentService.loadPersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY);
   const codingImageOptimization = stored.contentGenerationOptions?.codingImageOptimization === true;
-  // 单节修改同样只提供已开启的配图生成方式。
-  const imageKinds = resolveImageKinds(stored.contentGenerationOptions);
+  const isSpecialized = section.content_mode === 'engineering-appendix';
   const file = `正文/${encodeURIComponent(id)}.html`;
-  if (!fs.existsSync(path.join(workspaceDir, file))) throw new Error(`小节 ${section.number} ${section.title} 的正文 HTML 不存在，无法修改`);
+  if (!isSpecialized && !fs.existsSync(path.join(workspaceDir, file))) {
+    throw new Error(`小节 ${section.number} ${section.title} 的正文 HTML 不存在，无法修改`);
+  }
+
+  let specializedContext = null;
+  let lastSpecializedRetryPrompt = '';
+  if (isSpecialized) {
+    const decisionsPath = path.join(workspaceDir, '正文编排决策.json');
+    const decisions = fs.existsSync(decisionsPath) ? JSON.parse(fs.readFileSync(decisionsPath, 'utf8')) : {};
+    const existingDecisionNode = [...(decisions.targets || []), ...(decisions.specialized_targets || [])].find(item => item.id === id);
+    const targetNode = {
+      id: section.id,
+      number: section.number,
+      title: section.title,
+      chapter_path: section.chapter_path || section.title,
+      file,
+      description: section.description || '',
+      ...(existingDecisionNode?.restored_content ? { restored_content: existingDecisionNode.restored_content } : {}),
+    };
+    const completedLeafIds = collectOutlineLeaves(stored.outlineData?.outline || [])
+      .map(({ item }) => item.id)
+      .filter(leafId => leafId !== id && stored.contentGenerationSections?.[leafId]?.status === 'success');
+    const schedule = orchestratorService.startSchedule({
+      outline: stored.outlineData?.outline || [],
+      target_node_ids: [id],
+      completed_node_ids: completedLeafIds,
+    });
+    const appendixSpecs = workspaceStore.readAppendixSpecs?.() || {};
+    const projectOverview = stored.outlineData?.project_overview || stored.projectOverview || '';
+    const bidRequirementsText = buildBidRequirementsText(stored);
+    const globalFactsMarkdown = formatGlobalFactsForPrompt(stored.globalFacts || []);
+    const credentialInputs = extractCredentialSpecializedInputs(credentialLibraryService);
+    const planResponse = orchestratorService.getExecutionPlan({
+      requests: [{
+        content_mode: section.content_mode,
+        nodes: [targetNode],
+        appendix_specs: appendixSpecs,
+        completed_body_digest: collectCompletedBodyDigest(workspaceDir, stored.outlineData?.outline || []),
+      }],
+      project_overview: projectOverview,
+      bid_requirements_text: bidRequirementsText,
+      global_facts_markdown: globalFactsMarkdown,
+      credential_equipment_items: credentialInputs.credential_equipment_items,
+      forbidden_identity_terms: credentialInputs.forbidden_identity_terms,
+      current_year: new Date().getFullYear(),
+    });
+    const plan = planResponse.plans?.[section.content_mode];
+    if (!plan) throw new Error(`闭源专项指南未返回 ${section.content_mode} 的单节执行方案`);
+    specializedContext = {
+      scheduleState: schedule.schedule_state,
+      targetNode,
+      appendixSpecs,
+      projectOverview,
+      bidRequirementsText,
+      globalFactsMarkdown,
+      forbiddenIdentityTerms: credentialInputs.forbidden_identity_terms,
+      plan,
+    };
+  }
+
+  // 普通小节沿用已开启的配图方式；专项小节使用指南指定的配图方式与附加规则。
+  const imageKinds = specializedContext
+    ? (specializedContext.plan.allowed_image_kinds?.length ? specializedContext.plan.allowed_image_kinds : ['html', 'svg'])
+    : resolveImageKinds(stored.contentGenerationOptions);
+  const imagePromptAppendix = specializedContext?.plan.image_prompt_appendix || '';
   const runtime = {
     ...previousRuntime, generation_started: true, target_item_id: id,
     section_words: { ...(previousRuntime.section_words || {}) },
@@ -134,6 +223,34 @@ async function runContentSectionRegenerationTask({ agentService, aiService, work
 
   // 单节修改是独立主任务，逐项报告提交问题并使用 Runtime 的统一修复预算。
   function validateSectionOutput(candidate) {
+    if (specializedContext) {
+      const submittedSections = buildSubmittedSectionArtifacts(workspaceDir, [specializedContext.targetNode], specializedContext.appendixSpecs);
+      const response = orchestratorService.submitExecutionResult({
+        schedule_state: specializedContext.scheduleState,
+        content_mode: section.content_mode,
+        dark_bid_monochrome: Boolean(specializedContext.plan.dark_bid_monochrome),
+        bid_requirements_text: specializedContext.bidRequirementsText,
+        project_overview: specializedContext.projectOverview,
+        global_facts_markdown: specializedContext.globalFactsMarkdown,
+        forbidden_identity_terms: specializedContext.forbiddenIdentityTerms,
+        current_year: new Date().getFullYear(),
+        sections: submittedSections,
+      });
+      lastSpecializedRetryPrompt = response.retry_prompt || '';
+      const issues = (response.issues || []).map(item => ({
+        severity: item.severity,
+        file: item.file || file,
+        section_id: id,
+        message: item.message,
+      }));
+      const hasBlocking = issues.some(item => item.severity === 'blocking');
+      const fullPath = path.join(workspaceDir, file);
+      return {
+        value: !hasBlocking && fs.existsSync(fullPath) ? sectionResult(fs.readFileSync(fullPath, 'utf8')) : null,
+        issues,
+        minimumGoal: response.minimum_goal || '修复本节工程附表的全部红线阻塞问题，保证 HTML、表格数据与图纸有效可转 Word。',
+      };
+    }
     const html = String(candidate.output_content || '').trim();
     const issues = [];
     const issue = message => ({ severity: 'blocking', file, section_id: id, message });
@@ -173,17 +290,30 @@ async function runContentSectionRegenerationTask({ agentService, aiService, work
         primary_session: true, summary_enabled: false, signal,
         persistent_task: { task_key: CONTENT_GENERATION_AGENT_TASK_KEY, mode: 'resume' },
         initial_stage: 'section-modification', output_file: file,
-        prompt: modificationPrompted ? CONTINUE_PROMPT : modificationPrompt(section, file, runtime.regenerate_requirement, imageKinds),
+        files: !continuing && specializedContext ? specializedContext.plan.workspace_files : [],
+        prompt: modificationPrompted
+          ? CONTINUE_PROMPT
+          : specializedContext
+            ? specializedModificationPrompt(section, file, specializedContext.plan, runtime.regenerate_requirement, imageKinds)
+            : modificationPrompt(section, file, runtime.regenerate_requirement, imageKinds),
         max_retries: 1, timeout_ms: 30 * 60 * 1000,
+        ...(specializedContext ? {
+          buildRetryPrompt: request => request.kind === 'execution'
+            ? CONTINUE_PROMPT
+            : (lastSpecializedRetryPrompt || '请按专项指南校验问题修复本节工程附表 HTML、表格数据与图纸，完成后设置 task_complete=true 重新提交。'),
+        } : {}),
         json_validation_schemas: taskFileSchemas(TASK_SUBDIR, IMAGE_TASK_KEYS, imageKinds),
         active_tools: [...NATIVE_AGENT_TOOLS, 'ask-user', 'report-failure', ...imageToolNames(imageKinds)],
         create_tools: context => {
           // 新一次修改登记本节以外的全部小节，被改动的在提交时还原；继续修改沿用已保存的登记。
           if (!continuing) context.baseline?.setGroup(BASELINE_GROUPS.sections, listSectionFiles(workspaceDir).filter(item => item !== file));
           // 配图遇服务端连续失败时直接结束本次修改，不交回 Agent 反复重试。
-          return createContentGenerationImageTools({ aiService, signal, codingImageOptimization, imageKinds, sections: [{ ...section, file }],
+          return createContentGenerationImageTools({
+            aiService, signal, codingImageOptimization, imageKinds, imagePromptAppendix,
+            sections: [{ ...(specializedContext?.targetNode || section), file }],
             failTask: error => { if (!controller.signal.aborted) controller.abort(error); },
-            taskDir: TASK_SUBDIR, listDir: `${LIST_DIR}/${SECTION_MODIFICATION_SUBDIR}` }, context);
+            taskDir: TASK_SUBDIR, listDir: `${LIST_DIR}/${SECTION_MODIFICATION_SUBDIR}`,
+          }, context);
         },
         validateOutput: validateSectionOutput,
         onCheckpoint(checkpoint) {

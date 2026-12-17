@@ -30,7 +30,7 @@ const ACTION_LABELS = {
   [APPLY_TEMPLATE_FIELDS_ACTION]: '写入字段',
   [CONFIRM_TEMPLATE_FIELDS_ACTION]: '确认模版',
 };
-const CLASSIFICATION_FILE_DESCRIPTION = 'apply-template-fields 必填，当前工作区内的分类 JSON 文件路径。顶层为 fields 和 ignored_candidate_ids 数组，可选 positions、removals、headings、repeats 和 boundary_issues 数组；fields 每项是一个字段，包含 name、subject、fill_by（ai、manual 或 rule）和 candidate_ids（该字段全部位置的候选或补充位置 id），可选 instruction，附件需要多张图片时用 parts 拆分，字段名在文件中唯一；positions 每项包含 id、at（投标模版正文中的定位号）、op（insert、span、choose、attachment 或 table），按 op 填写 before、after、text、options；removals 每项包含 at、text，可选 before、after 和 kind（标题原编号/附件号填 heading-number，其余省略）；headings 每项包含 chapter_id 和 at（定位号或 null）；repeats 每项包含 entries（至少两条，每条 from 和可选 to 为首末段落定位号）。';
+const CLASSIFICATION_FILE_DESCRIPTION = 'apply-template-fields 必填，当前工作区内的分类 JSON 文件路径。顶层为 fields 和 ignored_candidate_ids 数组，可选 positions、removals、headings、repeats 和 boundary_issues 数组；fields 每项是一个字段，包含 name、subject、fill_by（ai、manual 或 rule）和 candidate_ids（该字段全部位置的候选或补充位置 id），可选 instruction，附件需要多张图片时用 parts 拆分（各部分不同主体或填写方式时可在部分上写 subject、fill_by），字段名在文件中唯一；positions 每项包含 id、at（投标模版正文中的定位号）、op（insert、span、choose、attachment 或 table），按 op 填写 before、after、text、options；removals 每项包含 at、text，可选 before、after 和 kind（标题原编号/附件号填 heading-number，其余省略）；headings 每项包含 chapter_id 和 at（定位号或 null）；repeats 每项包含 entries（至少两条，每条 from 和可选 to 为首末段落定位号）。';
 const TEMPLATE_FIELD_CLASSIFICATION_SCHEMA = {
   type: 'object',
   required: ['fields', 'ignored_candidate_ids'],
@@ -68,7 +68,7 @@ const TEMPLATE_FIELD_CLASSIFICATION_SCHEMA = {
           subject: { type: 'string', minLength: 1 },
           fill_by: { type: 'string', enum: ['ai', 'manual', 'rule'] },
           instruction: { type: 'string' },
-          // 附件拆分为多个连续位置，每部分一张图片、生成一个字段。
+          // 附件拆分为多个连续位置，每部分一张图片、生成一个字段；同一处包含不同主体或填写方式时可在部分上覆盖 subject、fill_by。
           parts: {
             type: 'array',
             minItems: 2,
@@ -78,6 +78,8 @@ const TEMPLATE_FIELD_CLASSIFICATION_SCHEMA = {
               additionalProperties: false,
               properties: {
                 name: { type: 'string', minLength: 1 },
+                subject: { type: 'string', minLength: 1 },
+                fill_by: { type: 'string', enum: ['ai', 'manual'] },
                 instruction: { type: 'string' },
               },
             },
@@ -297,11 +299,19 @@ function expandClassification(selections) {
   const conflicts = [];
   for (const field of selections.fields || []) {
     const name = String(field?.name || '').trim();
+    const subject = String(field?.subject || '').trim();
+    const fillBy = String(field?.fill_by || '').trim();
+    const instruction = String(field?.instruction || '').trim();
     const identity = JSON.stringify([
-      String(field?.subject || '').trim(),
-      String(field?.fill_by || '').trim(),
-      String(field?.instruction || '').trim(),
-      (field?.parts || []).map((part) => [String(part?.name || '').trim(), String(part?.instruction || '').trim()]),
+      subject,
+      fillBy,
+      instruction,
+      (field?.parts || []).map((part) => [
+        String(part?.name || '').trim(),
+        String(part?.subject || '').trim() || subject,
+        String(part?.fill_by || '').trim() || fillBy,
+        String(part?.instruction || '').trim() || instruction,
+      ]),
     ]);
     const current = byName.get(name);
     if (current && current.identity !== identity) {
@@ -637,6 +647,7 @@ function bindTemplateChapters(chapters, templateChapters) {
     }));
 }
 
+/** 规范化提交给 Open XML 助手的逐候选字段参数，保留附件拆分子项独立声明的 subject 与 fill_by。 */
 function normalizeTemplateFields(fields) {
   return (Array.isArray(fields) ? fields : []).map((item) => ({
     candidate_id: String(item?.candidate_id || '').trim(),
@@ -647,6 +658,8 @@ function normalizeTemplateFields(fields) {
     ...(Array.isArray(item?.parts) ? {
       parts: item.parts.map((part) => ({
         name: String(part?.name || '').trim(),
+        ...(String(part?.subject || '').trim() ? { subject: String(part.subject).trim() } : {}),
+        ...(String(part?.fill_by || '').trim() ? { fill_by: String(part.fill_by).trim() } : {}),
         ...(String(part?.instruction || '').trim() ? { instruction: String(part.instruction).trim() } : {}),
       })),
     } : {}),

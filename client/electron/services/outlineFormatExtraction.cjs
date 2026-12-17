@@ -1,7 +1,10 @@
+const fs = require('node:fs');
+const AdmZip = require('adm-zip');
+const cheerio = require('cheerio');
 const { numberMarkdownLines } = require('../utils/markdownLineView.cjs');
 const { buildBidSectionContextHint } = require('../utils/bidSectionContext.cjs');
 const { AGENT_BLOCKS_FILE, readTenderBlockOutline } = require('./pi/piOpenXmlTool.cjs');
-const { collectOutlineLeaves } = require('./technicalPlanOutline.cjs');
+const { collectOutlineLeaves, isHtmlBodyMode, numberOutline } = require('./technicalPlanOutline.cjs');
 
 // 完整投标文件和商务标独立成册的一级目录依据：招标文件格式章节，或找不到格式章节时的响应文件要求。
 const FORMAT_TEMPLATE_BASIS = 'format-template';
@@ -14,10 +17,14 @@ const SELECTION_ONLY_FIELDS = ['source', 'post_award'];
 const TITLE_CHECK_UNIT_COUNT = 3;
 const EXCERPT_CHARS = 60;
 const BUSINESS_DEFAULT_CONTENT_MODES = new Set(['template-fill', 'rule-page', 'directory-generate', 'manual-fill']);
+// 工程附表的判断口径：生成和调整目录提示词共用。
+const ENGINEERING_APPENDIX_RULE = '“工程附表”（content_mode=engineering-appendix）指附属于施工组织设计或技术实施部分的工程施工图表、资源计划表与工程图纸条目（如拟投入本工程的主要施工设备表、拟配备的试验和检测仪器设备表、劳动力计划表、计划开竣工日期和施工进度网络图或横道图/施工总体计划表、工程管理曲线/S曲线图、分项工程进度率计划斜率图、分项工程生产率和施工周期表、施工总平面图/临时设施布置图、临时用地表、主要材料或周转材料进场计划表、外供水电需求计划表等；不论原文有几张表、使用“附表X”还是独立标题，每个独立附表条目拆为单独的 engineering-appendix 叶子节点）。企业过往业绩表、项目管理机构及人员简历表、资格审查表、报价清单表等商务资信与报价表单不属于工程附表。';
 // 投标文件目录的判断口径，生成和调整目录的提示词共用。
-const DIRECTORY_GENERATE_RULE = '“目录”（attr=目录、content_mode=directory-generate）只指投标文件自身的目录页：列出本文件各章节标题和页码，导出时按实际页码自动生成，全目录最多一个。标题带“目录”“检索”“页码”“清单”等字样、但行内容由招标文件规定的表格（如评分因素页码检索表、资料清单）不是目录。';
+const DIRECTORY_GENERATE_RULE = '“目录生成”（content_mode=directory-generate）只指投标文件自身的目录页：列出本文件各章节标题和页码，导出时按实际页码自动生成，全目录最多一个。标题带“目录”“检索”“页码”“清单”等字样、但行内容由招标文件规定的表格（如评分因素页码检索表、资料清单）不是目录。';
 // 规则和页码的判断口径：按招标文件逐项列出、每行对应一条要求或评分项的表格，并标明应答依据（rule_basis）；生成和调整目录的提示词共用。
 const RULE_PAGE_RULE = '“规则和页码”（content_mode=rule-page）指按招标文件规定逐项列出、每一行对应招标文件一条要求或一个评分项的表格，如评分因素页码检索表、商务或技术要求点对点应答表、偏离表、按招标清单逐项列出分项的报价表，不论是否标注本投标文件页码；只按固定格式填写的文件仍用 template-fill。rule-page 叶子必须填写 rule_basis，表示这张表应答的部分：应答技术要求或技术评分项的填 technical，应答商务要求或商务评分项的填 business，同时涵盖技术和商务的（如列出全部评分项的页码检索表、技术商务合在一起的偏离表）填 both；其他叶子不填写 rule_basis。';
+// 统一 6 项叶子分类规则，生成与调整目录提示词共用。
+const LEAF_CATEGORY_RULE = `每个最终叶子节点必须填写 content_mode（共 6 类），父节点只包含 children，不得包含 content_mode：需要投标人自行编写的技术方案正文、实施方案及无法归入其他特定专项分类的条目统一填 ai-generate（通用AI生成）；按招标文件给定固定格式填写的投标函、身份证明、授权委托书、承诺书、商务/资信/人员简历/企业业绩材料及固定格式报价文件填 template-fill（通用模板填写）；工程施工附表与工程图纸条目填 engineering-appendix（工程附表）；按招标文件条款或清单逐项列出的应答/检索/分项报价表填 rule-page（规则和页码）；投标文件自身的目录页填 directory-generate（目录生成）；没有可填写格式、需投标人另行手工编制的报价等文件填 manual-fill（人工填写）。${ENGINEERING_APPENDIX_RULE}${DIRECTORY_GENERATE_RULE}${RULE_PAGE_RULE}`;
 
 function normalizeSourcePath(value) {
   return String(value || '').trim().replace(/\\/g, '/');
@@ -131,16 +138,16 @@ ${structureDescriptions.map((item) => `- ${item}`).join('\n')}
 5. 只在中标后、签订合同或履约验收时使用、投标阶段不需要提交的条目也要列出，并设置 post_award=true；其他节点不填写 post_award。
 6. 位置规则：start 为起始位置；end 为结束位置之后的第一个位置，不包含在范围内。format_scope 的各段合起来覆盖整个格式章节。每个节点必须填写 source：start 为该条目标题所在位置；end 为同一段内下一个同级条目的起始位置，最后一个条目取父节点或该段的 end。每个一级目录必须完整位于 format_scope 的某一段内，一级目录按 format_scope 的段落顺序排列；子节点必须与父节点位于同一份文件且范围位于父节点内，同级节点按位置递增且不重叠。${sourceInstruction}
 7. 原文中有投标文件目录或组成清单时，用它核对条目是否齐全、顺序是否一致。
+8. 当某个上级格式条目（如施工组织设计、技术方案等）本身既要求投标人自行编写方案正文，又在其下直接列出了若干工程附表或子格式条目（如附表一、附表二……）时：该上级条目保留为带 children 的父节点，在其 children 的第 1 项生成一个与父节点同标题的 content_mode="ai-generate" 正文挂载子叶子（其 source.start 取父条目标题所在位置，source.end 取其后第 1 个子条目的 source.start，用于承载该章方案正文的后续多级展开），后面再按原文顺序依次排列各子条目（如各 engineering-appendix 叶子）。仅作为纯粹分卷/分组标题、自身不要求编写方案正文的上级条目，不要额外生成同名子叶子。
 
 第三步（basis=${RESPONSE_REQUIREMENTS_BASIS}）：${fallbackInstruction}只生成平铺的一级目录，不生成 children，不填写 source 和 post_award。
 
 字段要求：
 1. 顶层必须是对象，包含 basis、format_scope 和 outline。所有节点 id 填 null，程序接收后分配唯一 ID；数组顺序表示目录顺序；number 由程序计算，不要用编号充当 ID。
-2. 一级目录必须填写 attr，子目录不填写 attr。attr 从“通用”“商务/资信”“技术”“其他”“目录”“报价”“业绩”中选择。
-3. 叶子节点填写 content_mode，父节点只包含 children，不包含 content_mode 或 content_mode_note。一级目录叶子：attr=商务/资信时使用 template-fill 或 rule-page；attr=业绩时必须使用 template-fill；attr=目录时必须使用 directory-generate；attr=报价时按内容判断（报价文件按格式填写的为 template-fill（金额由投标人填写），按招标清单逐项列出分项的报价表为 rule-page，没有可填写格式、需投标人另行编制的为 manual-fill）。子目录叶子按内容判断：按格式填写的文件使用 template-fill，规则和页码条目使用 rule-page，投标文件目录使用 directory-generate，报价文件按上述报价的方式判断。${DIRECTORY_GENERATE_RULE}${RULE_PAGE_RULE}需要投标人自行编写方案正文的条目使用 ai-generate（一级目录的 attr 选“技术”）。无法归类的使用 other，并在 content_mode_note 说明原因。
-4. description 简要说明该文件的用途。
-5. 结构示例（只示意字段，标题、层级和数量以原文为准）：{"basis":"${FORMAT_TEMPLATE_BASIS}","format_scope":[{"start":120,"end":480}],"outline":[{"id":null,"title":"原文条目标题","description":"用途说明","attr":"商务/资信","content_mode":"template-fill","source":{"start":121,"end":160}},{"id":null,"title":"原文条目标题","description":"用途说明","attr":"商务/资信","source":{"start":160,"end":240},"children":[{"id":null,"title":"原文子条目标题","description":"用途说明","content_mode":"template-fill","source":{"start":161,"end":200}},{"id":null,"title":"原文子条目标题","description":"用途说明","content_mode":"template-fill","source":{"start":200,"end":240}}]}]}
-6. ${outputFile} 必须是纯 JSON，不包含 Markdown 代码块或解释文字。程序已预置 Schema，可用 json-validation 自查，只传 file_path；本阶段结束后程序会校验结构，并逐项核对 source 位置与原文标题，不通过会退回问题清单继续修复。`;
+2. ${LEAF_CATEGORY_RULE}
+3. description 简要说明该文件的用途。
+4. 结构示例（只示意字段，标题、层级和数量以原文为准）：{"basis":"${FORMAT_TEMPLATE_BASIS}","format_scope":[{"start":120,"end":480}],"outline":[{"id":null,"title":"原文条目标题","description":"用途说明","content_mode":"template-fill","source":{"start":121,"end":160}},{"id":null,"title":"施工组织设计","description":"技术方案及工程附表","source":{"start":160,"end":320},"children":[{"id":null,"title":"施工组织设计","description":"施工组织设计正文","content_mode":"ai-generate","source":{"start":160,"end":185}},{"id":null,"title":"拟投入本工程的主要施工设备表","description":"主要施工机械设备配置表","content_mode":"engineering-appendix","source":{"start":185,"end":220}}]}]}
+5. ${outputFile} 必须是纯 JSON，不包含 Markdown 代码块或解释文字。程序已预置 Schema，可用 json-validation 自查，只传 file_path；本阶段结束后程序会校验结构，并逐项核对 source 位置与原文标题，不通过会退回问题清单继续修复。`;
 }
 
 /** 核对格式章节目录的原文位置与标题；返回统一提交报告的 blocking 问题。 */
@@ -258,40 +265,94 @@ function validateFormatOutline(generated, structure, file) {
 }
 
 /**
- * 一级目录确认弹窗的默认勾选：技术文件独立成册勾选技术目录；
- * 完整投标文件勾选除中标后使用以外的全部节点；商务标独立成册只勾选模板填写、规则和页码、目录生成、人工填写叶子及其上级。
+ * 核对独立技术标等场景下部分节点附带的 source 原文位置与标题（不要求全树都有 format_scope）。
  */
-function collectDefaultSelectedIds(items, outlineMode) {
-  if (outlineMode === 'standalone-technical') {
-    return (items || []).filter((item) => item.attr === '技术').map((item) => item.id);
-  }
-  const selectedIds = [];
-  const visit = (nodes) => {
-    let anySelected = false;
-    for (const item of nodes || []) {
-      if (item.post_award) continue;
-      const selected = item.children?.length
-        ? visit(item.children)
-        : outlineMode !== 'standalone-business' || BUSINESS_DEFAULT_CONTENT_MODES.has(item.content_mode);
-      if (selected) {
-        selectedIds.push(item.id);
-        anySelected = true;
+function validateAttachedNodeSources(items, structure, file) {
+  if (!structure?.units?.size) return [];
+  const issues = [];
+  const addIssue = (nodePath, message) => issues.push({ severity: 'blocking', file, path: nodePath, message });
+  const visit = (nodes, pathPrefix) => {
+    (nodes || []).forEach((item, index) => {
+      const nodePath = `${pathPrefix}/${index}`;
+      if (item.source) {
+        const label = `「${item.title}」`;
+        let key = '';
+        if (item.source.source) {
+          key = normalizeSourcePath(item.source.source);
+          if (!structure.units.has(key)) {
+            addIssue(`${nodePath}/source`, `${label}的 source「${item.source.source}」不是原文结构中列出的来源，可选值：${[...structure.units.keys()].join('、')}`);
+          }
+        } else if (structure.units.size === 1) {
+          key = structure.units.keys().next().value;
+        } else {
+          addIssue(`${nodePath}/source`, `原文来自多份文件，${label}必须填写 source 字段`);
+        }
+        if (key && structure.units.has(key)) {
+          const unit = structure.units.get(key);
+          const { start, end } = item.source;
+          if (start >= end) {
+            addIssue(`${nodePath}/source`, `${label}的位置 [${start}, ${end}) 无效，start 必须小于 end`);
+          } else if (start < unit.min || end > unit.end) {
+            addIssue(`${nodePath}/source`, `${label}的位置 [${start}, ${end}) 超出原文范围 [${unit.min}, ${unit.end})`);
+          } else {
+            const units = unit.entries
+              .filter((entry) => entry.position >= start && entry.position < end)
+              .slice(0, TITLE_CHECK_UNIT_COUNT);
+            const title = normalizeTitleText(item.title);
+            const haystack = normalizeTitleText(units.map((entry) => entry.text).join(''));
+            if (!title || !haystack.includes(title)) {
+              const excerpt = units.map((entry) => `${entry.position} ${truncateText(entry.text)}`).join('；') || '（该范围内没有文字）';
+              addIssue(`${nodePath}/title`, `${label}与位置 ${start} 起的原文不符，该位置开始的原文为：${excerpt}`);
+            }
+          }
+        }
       }
-    }
-    return anySelected;
+      if (item.children?.length) visit(item.children, `${nodePath}/children`);
+    });
   };
-  visit(items);
-  return selectedIds;
+  visit(items, '/outline');
+  return issues;
 }
 
 /**
- * 收集要抽进商务模版的已确认叶子：带 Word 原文位置的叶子不论处理方式都抽取，处理方式只决定字段是否自动填写（auto_fill）；
- * 没有原文位置时只按标题抽取模板填写和规则和页码叶子。位于带行号原文中的条目没有 Word 原件可抽。
- * 目录生成叶子由整本导出按实际页码生成目录，不进模版。规则和页码叶子的普通字段自动填写，逐行表格由规则和页码 Agent 编制（rule_page）。
+ * 按成册模式自动裁剪一级目录（剔除 post_award 中标后使用条目，并按叶子分类过滤分册）：
+ * - 完整投标文件（response-file）：保留全部非 post_award 叶子；
+ * - 技术文件独立成册（standalone-technical）：保留 ai-generate 与 engineering-appendix 叶子；
+ * - 商务标独立成册（standalone-business）：保留 template-fill、rule-page、directory-generate、manual-fill 叶子。
+ */
+function filterOutlineByMode(items, outlineMode) {
+  const keepLeaf = (item) => {
+    if (outlineMode === 'standalone-technical') return isHtmlBodyMode(item.content_mode);
+    if (outlineMode === 'standalone-business') return BUSINESS_DEFAULT_CONTENT_MODES.has(item.content_mode);
+    return true;
+  };
+  const visit = (nodes) => (nodes || []).flatMap((item) => {
+    if (item.post_award) return [];
+    if (!item.children?.length) return keepLeaf(item) ? [item] : [];
+    const children = visit(item.children);
+    return children.length ? [{ ...item, children }] : [];
+  });
+  return numberOutline(visit(items));
+}
+
+// 收集目录树各节点的原文位置映射（供后续重新提取投标模版按稳定 ID 查找）。
+function collectFormatSources(items, map = {}) {
+  for (const item of items || []) {
+    if (item.id && item.source) {
+      map[item.id] = item.source;
+    }
+    if (item.children?.length) collectFormatSources(item.children, map);
+  }
+  return map;
+}
+
+/**
+ * 收集要抽进商务模版的叶子：排除 HTML 正文小节（通用AI生成、工程附表）与目录生成叶子；
+ * 带 Word 原文位置的其余叶子均抽取，处理方式决定字段是否自动填写（auto_fill）；没有原文位置时只按标题抽取通用模板填写和规则和页码叶子。
  */
 function collectTemplateItems(items) {
   return collectOutlineLeaves(items)
-    .filter(({ item }) => item.content_mode !== 'directory-generate')
+    .filter(({ item }) => item.content_mode !== 'directory-generate' && !isHtmlBodyMode(item.content_mode))
     .filter(({ item }) => (item.source
       ? normalizeSourcePath(item.source.source) !== MARKDOWN_STRUCTURE_FILE
       : ['template-fill', 'rule-page'].includes(item.content_mode)))
@@ -305,9 +366,303 @@ function collectTemplateItems(items) {
     }));
 }
 
+function xmlLocalName(node) {
+  return String(node?.tagName || node?.name || '').split(':').pop();
+}
+
+function xmlAttr($el, attrName) {
+  const attribs = $el[0]?.attribs || {};
+  if (attribs[attrName] !== undefined) return attribs[attrName];
+  const suffix = `:${attrName}`;
+  const foundKey = Object.keys(attribs).find((key) => key.endsWith(suffix));
+  return foundKey ? attribs[foundKey] : undefined;
+}
+
+// 提取 OpenXML 段落纯文本。
+function extractOoxmlParagraphText($, pEl) {
+  const parts = [];
+  const walk = (nodes) => {
+    for (const node of nodes || []) {
+      if (node.type !== 'tag') continue;
+      const name = xmlLocalName(node);
+      if (name === 't') {
+        parts.push($(node).text());
+      } else if (name === 'tab') {
+        parts.push(' ');
+      } else if (name === 'br' || name === 'cr') {
+        parts.push('\n');
+      } else if (node.children?.length) {
+        walk(node.children);
+      }
+    }
+  };
+  walk(pEl.children);
+  return parts.join('').replace(/[ \t]+/g, ' ').trim();
+}
+
+// 解析 OpenXML <w:tbl> 为真实二维网格（保留 colspan、rowspan、空白子表头列及预置合计行）。
+function parseOoxmlTable2D($, tblEl) {
+  const trEls = $(tblEl).children().toArray().filter((el) => xmlLocalName(el) === 'tr');
+  const rows = [];
+  const activeVmergeByCol = new Map();
+  const explicitHeaderFlags = [];
+  let logicalColCount = 0;
+
+  for (const trEl of trEls) {
+    const trChildren = $(trEl).children().toArray();
+    const trPr = trChildren.find((el) => xmlLocalName(el) === 'trPr');
+    const isExplicitHeader = Boolean(
+      trPr && $(trPr).children().toArray().some((el) => {
+        if (xmlLocalName(el) !== 'tblHeader') return false;
+        const val = String(xmlAttr($(el), 'val') || '').toLowerCase();
+        return val !== '0' && val !== 'false' && val !== 'off';
+      }),
+    );
+    explicitHeaderFlags.push(isExplicitHeader);
+
+    const tcEls = trChildren.filter((el) => xmlLocalName(el) === 'tc');
+    const rowCells = [];
+    let col = 0;
+    if (trPr) {
+      const gridBeforeEl = $(trPr).children().toArray().find((el) => xmlLocalName(el) === 'gridBefore');
+      const beforeCols = gridBeforeEl ? Number.parseInt(String(xmlAttr($(gridBeforeEl), 'val') || '0'), 10) : 0;
+      if (beforeCols > 0) col += beforeCols;
+    }
+
+    let lastHmergeOrigin = null;
+    for (const tcEl of tcEls) {
+      const tcChildren = $(tcEl).children().toArray();
+      const tcPr = tcChildren.find((el) => xmlLocalName(el) === 'tcPr');
+      const tcPrChildren = tcPr ? $(tcPr).children().toArray() : [];
+      const gridSpanEl = tcPrChildren.find((el) => xmlLocalName(el) === 'gridSpan');
+      const parsedSpan = gridSpanEl ? Number.parseInt(String(xmlAttr($(gridSpanEl), 'val') || '1'), 10) : 1;
+      const colspan = Number.isFinite(parsedSpan) && parsedSpan > 1 ? parsedSpan : 1;
+
+      const hMergeEl = tcPrChildren.find((el) => xmlLocalName(el) === 'hMerge');
+      const hMergeVal = hMergeEl ? String(xmlAttr($(hMergeEl), 'val') || 'continue').toLowerCase() : '';
+      if (hMergeEl && hMergeVal !== 'restart' && lastHmergeOrigin) {
+        lastHmergeOrigin.colspan += colspan;
+        col += colspan;
+        logicalColCount = Math.max(logicalColCount, col);
+        continue;
+      }
+
+      const vMergeEl = tcPrChildren.find((el) => xmlLocalName(el) === 'vMerge');
+      const vMergeVal = vMergeEl ? String(xmlAttr($(vMergeEl), 'val') || 'continue').toLowerCase() : '';
+      if (vMergeEl && vMergeVal !== 'restart') {
+        const origin = activeVmergeByCol.get(col);
+        if (origin) {
+          origin.rowspan += 1;
+          col += colspan;
+          logicalColCount = Math.max(logicalColCount, col);
+          continue;
+        }
+      }
+
+      const paragraphTexts = tcChildren
+        .filter((el) => xmlLocalName(el) === 'p')
+        .map((pEl) => extractOoxmlParagraphText($, pEl))
+        .filter(Boolean);
+      const cellText = paragraphTexts.join(' ').replace(/\s+/g, ' ').trim();
+      const cellSpec = { text: cellText, rowspan: 1, colspan };
+      rowCells.push(cellSpec);
+      lastHmergeOrigin = hMergeEl && hMergeVal === 'restart' ? cellSpec : null;
+
+      for (let c = col; c < col + colspan; c += 1) {
+        if (vMergeEl && vMergeVal === 'restart') {
+          activeVmergeByCol.set(c, c === col ? cellSpec : null);
+        } else {
+          activeVmergeByCol.delete(c);
+        }
+      }
+      col += colspan;
+      logicalColCount = Math.max(logicalColCount, col);
+    }
+    rows.push(rowCells);
+  }
+
+  let headerRowCount = 0;
+  while (headerRowCount < explicitHeaderFlags.length && explicitHeaderFlags[headerRowCount]) {
+    headerRowCount += 1;
+  }
+  if (headerRowCount === 0 && rows.length > 0) {
+    const firstRowMaxSpan = rows[0].reduce((max, cell) => Math.max(max, cell.rowspan || 1), 1);
+    headerRowCount = Math.min(rows.length, firstRowMaxSpan);
+  }
+
+  const hasTotalRow = rows.slice(headerRowCount).some((row) => {
+    const firstNonEmpty = row.map((cell) => cell.text.trim()).find(Boolean) || '';
+    return /^(合\s*计|总\s*计|小\s*计)/.test(firstNonEmpty);
+  });
+
+  return {
+    rows,
+    logical_col_count: logicalColCount,
+    header_row_count: headerRowCount,
+    has_total_row: hasTotalRow,
+  };
+}
+
+// 从带行号 Markdown 切片中解析管道表格与表外原文说明。
+function parseMarkdownAppendixSlice(lines) {
+  const tables2d = [];
+  const rawTextLines = [];
+  let index = 0;
+  const isPipeRow = (line) => /^\|.*\|$/.test(line.trim());
+  const isSeparatorRow = (line) => /^\|[\s:|-]+\|$/.test(line.trim()) && line.includes('-');
+  const splitPipeCells = (line) => line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((cell) => cell.trim());
+
+  while (index < lines.length) {
+    if (isPipeRow(lines[index]) && index + 1 < lines.length && isSeparatorRow(lines[index + 1])) {
+      const headerCells = splitPipeCells(lines[index]).map((text) => ({ text, rowspan: 1, colspan: 1 }));
+      const rows = [headerCells];
+      let logicalColCount = headerCells.length;
+      index += 2;
+      while (index < lines.length && isPipeRow(lines[index])) {
+        if (!isSeparatorRow(lines[index])) {
+          const rowCells = splitPipeCells(lines[index]).map((text) => ({ text, rowspan: 1, colspan: 1 }));
+          logicalColCount = Math.max(logicalColCount, rowCells.length);
+          rows.push(rowCells);
+        }
+        index += 1;
+      }
+      const hasTotalRow = rows.slice(1).some((row) => {
+        const firstNonEmpty = row.map((cell) => cell.text).find(Boolean) || '';
+        return /^(合\s*计|总\s*计|小\s*计)/.test(firstNonEmpty);
+      });
+      tables2d.push({
+        rows,
+        logical_col_count: logicalColCount,
+        header_row_count: 1,
+        has_total_row: hasTotalRow,
+      });
+      continue;
+    }
+    if (lines[index].trim()) rawTextLines.push(lines[index].trim());
+    index += 1;
+  }
+
+  return {
+    raw_text: rawTextLines.join('\n'),
+    tables_2d: tables2d,
+  };
+}
+
+/**
+ * 按目录树中保留的 engineering-appendix 叶子的 source 区间提取原附表二维网格与表前/表底原注。
+ * Word 原件直接读取 word/document.xml 对应块号区间；非 Word 原件按行号切取 Markdown。
+ */
+function extractAppendixSpecs(selectedOutline, tenderStructure, workspaceStore) {
+  const appendixLeaves = collectOutlineLeaves(selectedOutline)
+    .map(({ item }) => item)
+    .filter((item) => item.content_mode === 'engineering-appendix');
+  if (!appendixLeaves.length || !tenderStructure?.units?.size) return {};
+
+  const docxCache = new Map();
+  const loadDocxBody = (relativeKey) => {
+    if (docxCache.has(relativeKey)) return docxCache.get(relativeKey);
+    const absPath = workspaceStore.resolveWorkspaceFilePath(relativeKey);
+    if (!absPath || !fs.existsSync(absPath)) {
+      docxCache.set(relativeKey, null);
+      return null;
+    }
+    const zip = new AdmZip(absPath);
+    const xml = zip.readAsText('word/document.xml', 'utf8');
+    const $ = cheerio.load(xml, { xmlMode: true });
+    const bodyEl = $('*').toArray().find((el) => xmlLocalName(el) === 'body');
+    const children = bodyEl ? $(bodyEl).children().toArray() : [];
+    const parsed = { $, children };
+    docxCache.set(relativeKey, parsed);
+    return parsed;
+  };
+
+  let markdownLinesCache = null;
+  const loadMarkdownLines = () => {
+    if (markdownLinesCache) return markdownLinesCache;
+    const fileEntry = (tenderStructure.files || []).find((file) => file.path === MARKDOWN_STRUCTURE_FILE);
+    const byLine = new Map();
+    for (const rawLine of String(fileEntry?.content || '').split(/\r?\n/)) {
+      const matched = rawLine.match(/^L0*(\d+)(?:\s*\[\d+\/\d+\])?\s*\|\s?(.*)$/);
+      if (!matched) continue;
+      const lineNo = Number(matched[1]);
+      byLine.set(lineNo, (byLine.get(lineNo) || '') + matched[2]);
+    }
+    markdownLinesCache = byLine;
+    return byLine;
+  };
+
+  const specs = {};
+  for (const leaf of appendixLeaves) {
+    const anchor = leaf.source;
+    if (!anchor) continue;
+    const key = anchor.source
+      ? normalizeSourcePath(anchor.source)
+      : (tenderStructure.units.size === 1 ? tenderStructure.units.keys().next().value : '');
+    if (!key || !tenderStructure.units.has(key)) continue;
+
+    if (key === MARKDOWN_STRUCTURE_FILE) {
+      const byLine = loadMarkdownLines();
+      const sliceLines = [];
+      for (let lineNo = anchor.start; lineNo < anchor.end; lineNo += 1) {
+        if (byLine.has(lineNo)) sliceLines.push(byLine.get(lineNo));
+      }
+      const parsedMd = parseMarkdownAppendixSlice(sliceLines);
+      specs[leaf.id] = {
+        node_id: leaf.id,
+        original_title: sliceLines[0] || leaf.title,
+        raw_text: parsedMd.raw_text,
+        tables_2d: parsedMd.tables_2d,
+      };
+      continue;
+    }
+
+    const docx = loadDocxBody(key);
+    if (!docx) continue;
+    const { $, children } = docx;
+    const sliceBlocks = children.slice(Math.max(0, anchor.start), Math.min(children.length, anchor.end));
+    const tables2d = [];
+    const textLines = [];
+    let originalTitle = '';
+
+    const inspectBlock = (blockEl) => {
+      const name = xmlLocalName(blockEl);
+      if (name === 'tbl') {
+        tables2d.push(parseOoxmlTable2D($, blockEl));
+        return;
+      }
+      if (name === 'p') {
+        const text = extractOoxmlParagraphText($, blockEl);
+        if (text) {
+          if (!originalTitle) originalTitle = text;
+          textLines.push(text);
+        }
+        return;
+      }
+      if (name === 'sdt') {
+        const contentEl = $(blockEl).children().toArray().find((el) => xmlLocalName(el) === 'sdtContent');
+        if (contentEl) {
+          $(contentEl).children().toArray().forEach(inspectBlock);
+        }
+      }
+    };
+    sliceBlocks.forEach(inspectBlock);
+
+    specs[leaf.id] = {
+      node_id: leaf.id,
+      original_title: originalTitle || leaf.title,
+      raw_text: textLines.join('\n'),
+      tables_2d: tables2d,
+    };
+  }
+  return specs;
+}
+
 module.exports = {
+  ENGINEERING_APPENDIX_RULE,
   DIRECTORY_GENERATE_RULE,
   RULE_PAGE_RULE,
+  LEAF_CATEGORY_RULE,
+  MARKDOWN_STRUCTURE_FILE,
   FORMAT_TEMPLATE_BASIS,
   RESPONSE_REQUIREMENTS_BASIS,
   OUTLINE_BASES,
@@ -316,6 +671,9 @@ module.exports = {
   buildOutlineSectionHint,
   createFormatOutlinePrompt,
   validateFormatOutline,
-  collectDefaultSelectedIds,
+  validateAttachedNodeSources,
+  filterOutlineByMode,
+  collectFormatSources,
   collectTemplateItems,
+  extractAppendixSpecs,
 };

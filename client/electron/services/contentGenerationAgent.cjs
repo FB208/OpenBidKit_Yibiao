@@ -19,6 +19,8 @@ const { AI_UPSTREAM_UNAVAILABLE, createAiBatchGuard, isBatchCancelled } = requir
 const { CONSISTENCY_TOOLS, LEDGER_FILE, LEDGER_JSON, extractConsistencyLedger, buildConsistencyPrompt, collectConsistencySubmissionIssues, assertConsistencyCompletion, buildConsistencyReminder, finalizeConsistencyAudit, createContentGenerationConsistencyTools } = require('./contentGenerationConsistencyTools.cjs');
 const { TABLE_CLEANUP_TOOL, TABLE_CLEANUP_TOOLS, hasDataTables, buildTableCleanupPrompt, createContentGenerationTableTools, summarizeTableCleanup } = require('./contentGenerationTableTools.cjs');
 const { LAYOUT_TOOL, LAYOUT_TOOLS, buildLayoutPrompt, createContentGenerationLayoutTools, summarizeLayoutSupplement } = require('./contentGenerationLayoutTools.cjs');
+const orchestratorService = require('./orchestratorService.cjs');
+const { collectCompletedBodyDigest, buildSubmittedSectionArtifacts } = require('./contentGenerationSpecialized.cjs');
 
 const CONTENT_GENERATION_AGENT_TASK_KEY = 'technical-plan-content-generation';
 // 阶段要求已在原会话发出后，续跑和同阶段续接只发送这一句，由 Agent 依据会话历史和工作区继续。
@@ -133,9 +135,23 @@ async function buildContentGenerationFiles({ outline, targets, plans, sectionSta
   const imageLayout = await loadImageLayoutModule();
   const targetIds = new Set(targets.map(({ item }) => item.id));
   const sections = [];
+  const specializedTargets = [];
   const completedSections = [];
   let totalAiSections = 0;
   const restoredFiles = [];
+  function attachRestoredContent(section, id) {
+    const content = hasOriginalPlan && restoredContents[id];
+    if (!content) return;
+    const file = `已还原内容/${encodeURIComponent(id)}.md`;
+    restoredFiles.push({ path: file, content });
+    section.restored_content = {
+      file, words: countReadableWords(content),
+      images: [...new Set(originalImageReferences(content))].map(source_ref => ({
+        source_ref,
+        asset_ref: `原图/${crypto.createHash('sha256').update(source_ref).digest('hex')}${path.posix.extname(decodeURIComponent(new URL(source_ref).pathname))}`,
+      })),
+    };
+  }
   function visit(items, parents = []) {
     return items.map(item => {
       const node = { id: item.id, number: item.number, title: item.title, description: item.description || '', content_mode: item.content_mode };
@@ -144,24 +160,21 @@ async function buildContentGenerationFiles({ outline, targets, plans, sectionSta
         totalAiSections++;
         if (targetIds.has(item.id)) {
           const section = { ...node, content_plan: plans[item.id]?.plan, chapter_path: [...parents, item.title].join(' > '), file: sectionFile(item.id) };
-          const content = hasOriginalPlan && restoredContents[item.id];
-          if (content) {
-            const file = `已还原内容/${encodeURIComponent(item.id)}.md`;
-            restoredFiles.push({ path: file, content });
-            section.restored_content = {
-              file, words: countReadableWords(content),
-              images: [...new Set(originalImageReferences(content))].map(source_ref => ({
-                source_ref,
-                asset_ref: `原图/${crypto.createHash('sha256').update(source_ref).digest('hex')}${path.posix.extname(decodeURIComponent(new URL(source_ref).pathname))}`,
-              })),
-            };
-          }
+          attachRestoredContent(section, item.id);
           sections.push(section);
         } else {
           node.content_plan = plans[item.id]?.plan;
           if (sectionStates[item.id]?.status === 'success') {
-            completedSections.push({ id: item.id, number: item.number, title: item.title, file: sectionFile(item.id) });
+            completedSections.push({ id: item.id, number: item.number, title: item.title, content_mode: item.content_mode, file: sectionFile(item.id) });
           }
+        }
+      } else if (item.content_mode === 'engineering-appendix') {
+        if (targetIds.has(item.id)) {
+          const section = { ...node, chapter_path: [...parents, item.title].join(' > '), file: sectionFile(item.id) };
+          attachRestoredContent(section, item.id);
+          specializedTargets.push(section);
+        } else if (sectionStates[item.id]?.status === 'success') {
+          completedSections.push({ id: item.id, number: item.number, title: item.title, content_mode: item.content_mode, file: sectionFile(item.id) });
         }
       }
       return node;
@@ -189,7 +202,7 @@ async function buildContentGenerationFiles({ outline, targets, plans, sectionSta
   const files = [
     { path: INPUT_FILES.outline, content: JSON.stringify({ outline: tree }, null, 2) },
     { path: INPUT_FILES.overview, content: projectOverview || '未提供项目概述。' },
-    { path: INPUT_FILES.decisions, content: JSON.stringify({ execution_summary: executionSummary, image_layout_quota: buildImageLayoutQuota(sections, generationOptions, imageLayout), table_requirement: generationOptions.tableRequirement, word_requirements: wordInstructions(wordControl, checkTotalWords), word_control: { minimumWords: wordControl.minimumWords, maximumWords: wordControl.maximumWords, checkTotalWords }, image_requirements: imageInstructions(generationOptions, imageTypeTable), ...(hasOriginalPlan ? { restoration_requirements: restorationInstructions(wordControl, existingTotalWords) } : {}), global_facts_mode: globalFactsMode, global_facts_requirements: globalFactsInstructions(globalFactsMode), has_knowledge_base: documentIds.length > 0, reference_files: referenceFiles, completed_sections: completedSections, targets: sections }, null, 2) },
+    { path: INPUT_FILES.decisions, content: JSON.stringify({ execution_summary: executionSummary, image_layout_quota: buildImageLayoutQuota(sections, generationOptions, imageLayout), table_requirement: generationOptions.tableRequirement, word_requirements: wordInstructions(wordControl, checkTotalWords), word_control: { minimumWords: wordControl.minimumWords, maximumWords: wordControl.maximumWords, checkTotalWords }, image_requirements: imageInstructions(generationOptions, imageTypeTable), ...(hasOriginalPlan ? { restoration_requirements: restorationInstructions(wordControl, existingTotalWords) } : {}), global_facts_mode: globalFactsMode, global_facts_requirements: globalFactsInstructions(globalFactsMode), has_knowledge_base: documentIds.length > 0, reference_files: referenceFiles, completed_sections: completedSections, targets: sections, specialized_targets: specializedTargets }, null, 2) },
     { path: INPUT_FILES.rules, content: renderImageKindText(fs.readFileSync(path.join(RESOURCE_DIR, INPUT_FILES.rules), 'utf8'), imageKinds) },
     { path: INPUT_FILES.imageTypes, content: imageTypeTable.content },
     // 与模板预览共用样张，只移除示例图片引用，保留图组结构和配图提示词。
@@ -214,16 +227,27 @@ async function buildContentGenerationFiles({ outline, targets, plans, sectionSta
 }
 
 // 提示词只内嵌大小固定的要求与统计数；目标、配图候选及表格 ID 等列表留在执行清单中按需读取。
-function buildRunSummary({ targets: _targets, completed_sections: _completed, execution_summary: summary, ...requirements }) {
+function buildRunSummary({ targets: _targets, specialized_targets: _specialized, completed_sections: _completed, execution_summary: summary, ...requirements }) {
   const { image_candidate_ids: candidates = [], table_section_ids: tables = [], ...counts } = summary;
   return { execution_summary: { ...counts, image_candidate_sections: candidates.length, table_sections: tables.length }, ...requirements };
+}
+
+// 按指定配图方式渲染受限 HTML 规范、配图类型对照表和正文样张。
+function buildImageRuleFiles(imageKinds) {
+  const imageTypeTable = buildImageTypeTable(fs.readFileSync(path.join(RESOURCE_DIR, INPUT_FILES.imageTypes), 'utf8'), imageKinds);
+  return [
+    { path: INPUT_FILES.rules, content: renderImageKindText(fs.readFileSync(path.join(RESOURCE_DIR, INPUT_FILES.rules), 'utf8'), imageKinds) },
+    { path: INPUT_FILES.imageTypes, content: imageTypeTable.content },
+    { path: INPUT_FILES.template, content: filterTemplateSample(fs.readFileSync(path.join(RESOURCE_DIR, INPUT_FILES.template), 'utf8')
+      .replace(/<img\b[^>]*>/gi, tag => tag.replace(/\s+(?:src|data-yb-asset-ref)="[^"]*"/gi, '')), imageKinds) },
+  ];
 }
 
 // 首次创建会话时复制原图；恢复沿用工作区副本，不依赖原文件再次读取。返回复制的工作区路径，供登记保护。
 function copyRestoredImages(workspaceDir, resolveOriginalImagePath) {
   const decisions = JSON.parse(fs.readFileSync(path.join(workspaceDir, INPUT_FILES.decisions), 'utf8'));
   const copied = new Set();
-  for (const section of decisions.targets) {
+  for (const section of [...(decisions.targets || []), ...(decisions.specialized_targets || [])]) {
     for (const { source_ref, asset_ref } of section.restored_content?.images || []) {
       if (copied.has(asset_ref)) continue;
       const target = path.join(workspaceDir, asset_ref);
@@ -243,7 +267,7 @@ const structureFixRule = protectionActive => `${STRUCTURE_RULE}${protectionActiv
 // 输出边界只检查文件类型与有效正文，具体 HTML 结构按输入规范生成。
 function checkSectionHtml(html) {
   const content = String(html).trim();
-  if (!content.startsWith('<!-- yibiao:block -->') || content.includes('```') || !/<(?:p|ol|ul|table)\b/i.test(content) || !countHtmlWords(content)) {
+  if (!content.startsWith('<!-- yibiao:block -->') || content.includes('```') || !/<(?:p|ol|ul|table|figure)\b/i.test(content) || !countHtmlWords(content)) {
     throw new Error('必须输出带 yibiao:block 分隔的有效受限 HTML 正文，不得输出 Markdown 或代码围栏');
   }
   return content;
@@ -251,7 +275,10 @@ function checkSectionHtml(html) {
 
 // 检查本节实际产物；返回可用性问题和事实，不在这里决定质量验收或修复轮数。
 function inspectSectionArtifact(workspaceDir, section, { recordedImages = null, checkStructure = true } = {}) {
-  const base = { section_id: section.id, number: section.number, title: section.title, file: section.file };
+  const base = {
+    section_id: section.id, number: section.number, title: section.title, file: section.file,
+    ...(section.content_mode ? { content_mode: section.content_mode } : {}),
+  };
   const target = path.join(workspaceDir, section.file);
   if (!fs.existsSync(target)) return {
     section: { ...base, words: 0 },
@@ -280,12 +307,14 @@ function inspectSectionArtifact(workspaceDir, section, { recordedImages = null, 
   return { section: { ...base, words }, issues, facts: { has_data_tables: hasDataTables(html) } };
 }
 
-// 按当前阶段规则报告残留表格，已接受的小节仅豁免这一项质量要求。
+// 按当前阶段规则报告残留表格（工程附表豁免去表格），已接受的小节仅豁免这一项质量要求。
 function collectTableSubmissionIssues(inspections, acceptedSectionIds = []) {
   const accepted = new Set(acceptedSectionIds);
-  return inspections.filter(item => item.facts.has_data_tables && !accepted.has(item.section.section_id)).map(item => ({
-    ...item.section, type: 'table', severity: 'quality', message: '仍有数据表格，需要转换为段落或列表并保留全部信息', fixable: true,
-  }));
+  return inspections
+    .filter(item => item.section.content_mode !== 'engineering-appendix' && item.facts.has_data_tables && !accepted.has(item.section.section_id))
+    .map(item => ({
+      ...item.section, type: 'table', severity: 'quality', message: '仍有数据表格，需要转换为段落或列表并保留全部信息', fixable: true,
+    }));
 }
 
 // 提交修复工具复查指定小节，复用基础检查和同一份表格质量规则。
@@ -360,10 +389,12 @@ function readContentGenerationResult(workspaceDir, { checkStructure = false, ima
 // Agent 批量提交写作任务；复用 scoped AI 队列实现真实并发和统一取消。
 // submissionOptions 返回当前阶段的提交校验条件，供提交问题修复工具复查小节。
 // 批量请求遇服务端连续失败时 failTask 结束整个任务，避免交回 Agent 反复重试。
-function createContentGenerationTools({ aiService, agentService, generationOptions = {}, hasKnowledgeBase = false, signal, onActivity, imageProtection, consistency, tableCleanup, wordAdjust, onProgress = () => {}, submissionOptions = () => ({}), failTask = () => {} }, { Type, workspaceDir, setActiveTools, baseline }) {
+function createContentGenerationTools({ aiService, agentService, generationOptions = {}, registerImageKinds, getImageConfig, getActiveTargets, hasKnowledgeBase = false, signal, onActivity, imageProtection, consistency, tableCleanup, wordAdjust, onProgress = () => {}, submissionOptions = () => ({}), failTask = () => {} }, { Type, workspaceDir, setActiveTools, baseline }) {
   const activity = { pending: 0 };
   const read = file => fs.readFileSync(path.join(workspaceDir, file), 'utf8');
   const imageKinds = resolveImageKinds(generationOptions);
+  const allRegisteredImageKinds = registerImageKinds || imageKinds;
+  const activeTargets = () => (getActiveTargets ? getActiveTargets(workspaceDir) : JSON.parse(read(INPUT_FILES.decisions)).targets);
   const hasAiImages = imageKinds.includes('ai');
   const imagePlanNote = imageKinds.length
     ? `配图安排包含布局、组数、逐图表达目的、图片类型和生成方式（${imageGenerationList(imageKinds)}）${hasAiImages ? '，AI 图片另写明画面类型、主体、视角景别和画面形式' : ''}；` : '';
@@ -488,14 +519,19 @@ ${job.references || '未提供'}`),
   ...createContentGenerationTableTools({ aiService, signal, onActivity, tableCleanup, failTask }, { Type, workspaceDir }),
   ...createContentGenerationWordTools({ aiService, signal, activity, onActivity, imageProtection, inspectSection, wordAdjust, failTask,
     validateHtml: html => assertHtmlStructure(checkSectionHtml(html)) }, { Type, workspaceDir, setActiveTools }),
-  ...createContentGenerationImageTools({ aiService, signal, onActivity, failTask, imageKinds, getSections: () => JSON.parse(read(INPUT_FILES.decisions)).targets, codingImageOptimization: generationOptions.codingImageOptimization === true,
+  ...createContentGenerationImageTools({
+    aiService, signal, onActivity, failTask,
+    imageKinds, registerImageKinds: allRegisteredImageKinds,
+    getImageConfig,
+    getSections: activeTargets,
+    codingImageOptimization: generationOptions.codingImageOptimization === true,
     beforeApply: () => imageProtection?.beforeToolCall({ toolCall: { name: 'apply-section-images' } }),
   }, { Type, workspaceDir }),
   // 进入去表格后，提交修复子任务也按当前阶段转换数据表格。
   createSubmissionFixTool({ agentService, signal, activity, onActivity,
     inspectSection,
     preserveDataTables: () => !submissionOptions().requireNoDataTables,
-    readTargets: () => new Map(JSON.parse(read(INPUT_FILES.decisions)).targets.map(section => [section.id, section])),
+    readTargets: () => new Map(activeTargets().map(section => [section.id, section])),
     checkSection: section => sectionSubmissionIssues(workspaceDir, section, submissionOptions()),
     // 保护开始后按保护时的图片恢复；此前的结构修复允许调整图片包裹方式，不比对图片。
     expectedImages: section => submissionOptions().imageProtection?.recorded(section.file) || null,
@@ -546,15 +582,18 @@ ${planningHandoff ? '基础编排已由程序处理并保存：字数已校正�
 以下写作规则仅适用于小节 HTML 文件，不适用于结果清单：\n${writingInstructions(hasKnowledgeBase)}`;
 }
 
-// 基础编排、正文与后处理共用一次主调用；暂停后仍从持久 Session 和已保存阶段恢复。
+// 基础编排、正文、闭源专项指南与后处理共用一次主调用；暂停后仍从持久 Session 和已保存阶段恢复。
 async function runContentGenerationAgent({ agentService, aiService, generationOptions = {}, resume, hasKnowledgeBase, hasOriginalPlan, resolveOriginalImagePath,
-  signal, planning, prepareGeneration, buildFiles, checkLayout, onLayoutProgress = () => {}, onCheckpoint = () => {}, onActivity, onProgress,
+  signal, planning, prepareGeneration, buildFiles, checkLayout, orchestratorContext = null, onSpecializedProgress = () => {},
+  onLayoutProgress = () => {}, onCheckpoint = () => {}, onActivity, onProgress,
   onWordAdjustProgress = () => {}, onConsistencyProgress = () => {}, onTableCleanupProgress = () => {}, onWorkspaceReady = () => {}, failTask = () => {} }) {
   const reuseSession = agentService.hasPersistentTaskSession(CONTENT_GENERATION_AGENT_TASK_KEY);
   const persistent = reuseSession ? agentService.loadPersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY) : null;
   const persistentState = persistent?.state || {};
-  // 工具、任务 Schema 和提示词只覆盖已开启的配图生成方式。
+  // 工具、任务 Schema 和提示词按阶段区分：普通正文使用用户开启的配图方式，闭源专项阶段可动态切换为 ['html', 'svg']。
   const imageKinds = resolveImageKinds(generationOptions);
+  const hasSpecializedTargets = Boolean(orchestratorContext?.hasSpecializedTargets || persistentState?.specialized?.target_node_ids?.length);
+  const registeredImageKinds = hasSpecializedTargets ? [...new Set([...imageKinds, 'html', 'svg'])] : imageKinds;
   const planningHandoff = Boolean(planning) || ['content-planning', 'restoring'].includes(persistentState.phase);
   const resuming = Boolean(resume && reuseSession && !planningHandoff);
   // 同一轮编排暂停或失败后继续，不属于新一轮任务。
@@ -566,7 +605,14 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
   let tableCleanupState = savedState.table_cleanup || null;
   let layoutState = savedState.layout_check || null;
   let wordAdjustState = savedState.word_adjust || null;
-  let stage = planning ? 'content-planning' : layoutState ? 'layout-checking' : tableCleanupState ? 'table-cleaning' : consistencyState ? 'auditing' : wordAdjustState ? 'word-adjusting' : 'generating';
+  let specializedState = savedState.specialized || null;
+  let stage = planning ? 'content-planning'
+    : layoutState ? 'layout-checking'
+      : tableCleanupState ? 'table-cleaning'
+        : consistencyState ? 'auditing'
+          : specializedState?.status === 'running' ? 'specialized-generating'
+            : wordAdjustState ? 'word-adjusting'
+              : 'generating';
   let toolContext;
   let imageProtection;
   let generationTools;
@@ -598,6 +644,11 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
     agentService.updatePersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY, { word_adjust: state });
     onWordAdjustProgress(state);
   } };
+  const specialized = { get: () => specializedState, save(state) {
+    specializedState = state;
+    agentService.updatePersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY, { specialized: state, ...(state?.status === 'running' ? { phase: 'specialized-generating' } : {}) });
+    if (state) onSpecializedProgress(state);
+  } };
   // 注册时传入稳定的保护入口，实际规则在阶段切换后更新。
   const protection = {
     get active() { return Boolean(imageProtection?.active); },
@@ -609,16 +660,100 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
   const submissionOptions = () => ({ imageProtection: protection, requireNoDataTables: Boolean(tableCleanupState),
     acceptedTableSectionIds: tableCleanupState?.remaining_section_ids || [] });
   const planningTools = [...NATIVE_AGENT_TOOLS, 'json-validation', 'ask-user', 'report-failure'];
-  const generationToolNames = () => [...planningTools, ...generationTools.map(tool => tool.name)];
+  const disabledUserImageTools = new Set(['generate-section-images', 'render-html-image', 'render-svg-image'].filter(name => !imageToolNames(imageKinds).includes(name)));
+  const generationToolNames = () => [...planningTools, ...generationTools.map(tool => tool.name).filter(name => !disabledUserImageTools.has(name))];
+  const specializedToolNames = (allowedKinds = ['html', 'svg']) => [...planningTools, ...imageToolNames(allowedKinds), SUBMISSION_FIX_TOOL];
+  const getImageConfig = () => stage === 'specialized-generating' && specializedState?.status === 'running'
+    ? { imageKinds: specializedState.allowed_image_kinds || ['html', 'svg'], imagePromptAppendix: specializedState.image_prompt_appendix || '' }
+    : { imageKinds, imagePromptAppendix: '' };
+  const getActiveTargets = workspaceDir => {
+    const decisions = JSON.parse(fs.readFileSync(path.join(workspaceDir, INPUT_FILES.decisions), 'utf8'));
+    if (stage === 'specialized-generating' && specializedState?.status === 'running') {
+      const ids = new Set(specializedState.target_node_ids || []);
+      return (decisions.specialized_targets || []).filter(section => ids.has(section.id));
+    }
+    return decisions.targets || [];
+  };
   const prepareFiles = context => prepareGeneration ? prepareGeneration(context) : buildFiles();
   // 交接只内嵌执行摘要；目标编排等列表由 Agent 从执行清单按需读取。
   function prepareRunSummary(files) {
     runSummary = buildRunSummary(JSON.parse(files.find(file => file.path === INPUT_FILES.decisions).content));
   }
+  // 从批次列表中挑出下一项由闭源指南驱动的 HTML 任务（非 HTML 开源副流程在后台并发执行）。
+  function pickNextClosedTask(scheduleState, batch) {
+    if (!batch?.tasks?.length) return { scheduleState, closedTask: null, remainingClosedTasks: [] };
+    const closedTasks = batch.tasks.filter(task => task.handled_by === 'closed-guide');
+    return { scheduleState, closedTask: closedTasks[0] || null, remainingClosedTasks: closedTasks.slice(1) };
+  }
+  // 构造闭源专项阶段的执行方案与工作区文件。
+  function buildSpecializedStagePlan(closedTask, scheduleState, remainingClosedTasks, decisions, workspaceDir) {
+    const nodeIds = new Set(closedTask.node_ids || []);
+    const targetNodes = (decisions.specialized_targets || []).filter(item => nodeIds.has(item.id));
+    const completedDigest = workspaceDir && orchestratorContext?.outline
+      ? collectCompletedBodyDigest(workspaceDir, orchestratorContext.outline)
+      : [];
+    const response = orchestratorService.getExecutionPlan({
+      requests: [{
+        content_mode: closedTask.content_mode,
+        nodes: targetNodes,
+        appendix_specs: orchestratorContext?.appendixSpecs || {},
+        completed_body_digest: completedDigest,
+      }],
+      project_overview: orchestratorContext?.projectOverview || '',
+      bid_requirements_text: orchestratorContext?.bidRequirementsText || '',
+      global_facts_markdown: orchestratorContext?.globalFactsMarkdown || '',
+      credential_equipment_items: orchestratorContext?.credentialEquipmentItems || [],
+      forbidden_identity_terms: orchestratorContext?.forbiddenIdentityTerms || [],
+      current_year: new Date().getFullYear(),
+    });
+    const plan = response.plans?.[closedTask.content_mode];
+    if (!plan) throw new Error(`闭源专项指南未返回 ${closedTask.content_mode} 的执行方案`);
+    const allowedKinds = Array.isArray(plan.allowed_image_kinds) && plan.allowed_image_kinds.length ? plan.allowed_image_kinds : ['html', 'svg'];
+    const stageFiles = [...buildImageRuleFiles(allowedKinds), ...(plan.workspace_files || [])];
+    const nextState = {
+      status: 'running',
+      schedule_state: scheduleState,
+      remaining_closed_tasks: remainingClosedTasks,
+      active_mode: closedTask.content_mode,
+      target_node_ids: targetNodes.map(item => item.id),
+      phase_label: plan.phase_label || '专项内容生成',
+      agent_prompt: plan.agent_prompt,
+      allowed_image_kinds: allowedKinds,
+      dark_bid_monochrome: Boolean(plan.dark_bid_monochrome),
+      image_prompt_appendix: plan.image_prompt_appendix || '',
+      last_retry_prompt: '',
+    };
+    return { plan, stageFiles, nextState, targetNodes };
+  }
+  // 激活闭源专项阶段的写入基线和工具门禁：已完成通用正文加保护锁，仅解锁当前专项小节。
+  function activateSpecializedWorkspace(workspaceDir, baseline, decisions, targetNodes, allowedKinds) {
+    const aiFiles = (decisions.targets || []).map(section => section.file)
+      .filter(file => fs.existsSync(path.join(workspaceDir, file)));
+    if (aiFiles.length) baseline?.protect(BASELINE_GROUPS.sections, aiFiles);
+    const targetFiles = targetNodes.map(item => item.file);
+    baseline?.release(BASELINE_GROUPS.sections, targetFiles);
+    imageProtection = createContentImageProtection({
+      workspaceDir, files: targetFiles, baseline, active: false,
+      setActiveTools: names => toolContext?.setActiveTools?.(names),
+    });
+    toolContext?.setActiveTools?.(specializedToolNames(allowedKinds));
+  }
   // 只有正文输入已落盘后才建立目标与图片保护；图片记录覆盖本轮全部目标小节。
   function initializeContent() {
     const { workspaceDir, baseline } = toolContext;
     const decisions = JSON.parse(fs.readFileSync(path.join(workspaceDir, INPUT_FILES.decisions), 'utf8'));
+    if (!resuming && hasOriginalPlan) {
+      const copied = copyRestoredImages(workspaceDir, resolveOriginalImagePath);
+      baseline?.setGroup(BASELINE_GROUPS.originalImages, copied);
+    }
+    if (stage === 'specialized-generating' && specializedState?.status === 'running') {
+      const ids = new Set(specializedState.target_node_ids || []);
+      const targetNodes = (decisions.specialized_targets || []).filter(section => ids.has(section.id));
+      activateSpecializedWorkspace(workspaceDir, baseline, decisions, targetNodes, specializedState.allowed_image_kinds);
+      onWorkspaceReady(workspaceDir);
+      onSpecializedProgress(specializedState);
+      return;
+    }
     const isLayout = stage === 'layout-checking';
     imageProtection = createContentImageProtection({
       workspaceDir, files: decisions.targets.map(section => section.file), baseline,
@@ -630,10 +765,6 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
     if (isLayout) return;
     // 新一轮进入生成时，本轮目标交给 Agent 生成和修改，其他已有小节保持登记。
     if (!resuming) baseline?.release(BASELINE_GROUPS.sections, decisions.targets.map(section => section.file));
-    if (!resuming && hasOriginalPlan) {
-      const copied = copyRestoredImages(workspaceDir, resolveOriginalImagePath);
-      baseline?.setGroup(BASELINE_GROUPS.originalImages, copied);
-    }
     if (!protectionActive && !consistencyState && !tableCleanupState && !wordAdjustState) toolContext.setActiveTools?.(generationToolNames());
     onWorkspaceReady(workspaceDir);
     if (tableCleanupState) onTableCleanupProgress(tableCleanupState);
@@ -718,8 +849,27 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
   }
 
   onActivity?.(resuming ? { message: '正在恢复任务与输入资料' } : { progress: { step: 'preparing', label: planning ? '正在准备基础编排资料' : '正在准备正文输入资料' } });
-  const files = planning ? planning.files : resuming ? [] : await prepareFiles(localContext);
-  if (!planning && !resuming) prepareRunSummary(files);
+  let files = planning ? planning.files : resuming ? [] : await prepareFiles(localContext);
+  if (!planning && !resuming) {
+    prepareRunSummary(files);
+    if (orchestratorContext?.initialSchedule) {
+      const decisions = JSON.parse(files.find(file => file.path === INPUT_FILES.decisions).content);
+      const { schedule_state: initialScheduleState, batch: initialBatch } = orchestratorContext.initialSchedule;
+      const hasAiInBatch = Boolean(initialBatch?.tasks?.some(task => task.content_mode === 'ai-generate'));
+      if (!hasAiInBatch && !decisions.targets.length) {
+        const { closedTask, remainingClosedTasks } = pickNextClosedTask(initialScheduleState, initialBatch);
+        if (closedTask) {
+          const built = buildSpecializedStagePlan(closedTask, initialScheduleState, remainingClosedTasks, decisions, localContext.workspace_dir);
+          specializedState = built.nextState;
+          stage = 'specialized-generating';
+          const overrides = new Map(built.stageFiles.map(file => [file.path, file]));
+          files = [...files.filter(file => !overrides.has(file.path)), ...built.stageFiles];
+        }
+      } else {
+        specializedState = { status: 'waiting', schedule_state: initialScheduleState, initial_batch: initialBatch };
+      }
+    }
+  }
   // 格式检测被暂停时先继续程序工作，不为跳过已完成补写再请求一次模型。
   if (stage === 'layout-checking' && layoutState.status !== 'supplementing') {
     const restoredResult = readContentGenerationResult(localContext.workspace_dir);
@@ -729,6 +879,56 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
       return restoredResult;
     }
   }
+  // 在通用正文（及字数校正）完成后向闭源调度器报备并检查是否进入专项指南批次，无后置专项时进入一致性审计。
+  function advanceAfterOpenSourceAi(context, startAudit) {
+    const baseSchedule = specializedState?.schedule_state || orchestratorContext?.initialSchedule?.schedule_state;
+    if (!baseSchedule) return startAudit();
+    const submitted = orchestratorService.submitExecutionResult({
+      schedule_state: baseSchedule,
+      content_mode: 'ai-generate',
+    });
+    const { scheduleState, closedTask, remainingClosedTasks } = pickNextClosedTask(submitted.schedule_state, submitted.next_batch);
+    if (!closedTask) {
+      specialized.save({ status: 'completed', schedule_state: scheduleState });
+      return startAudit();
+    }
+    const decisions = JSON.parse(fs.readFileSync(path.join(context.workspace_dir, INPUT_FILES.decisions), 'utf8'));
+    const built = buildSpecializedStagePlan(closedTask, scheduleState, remainingClosedTasks, decisions, context.workspace_dir);
+    specialized.save(built.nextState);
+    stage = 'specialized-generating';
+    activateSpecializedWorkspace(context.workspace_dir, context.baseline, decisions, built.targetNodes, built.nextState.allowed_image_kinds);
+    return {
+      ...next('specialized-generating', built.plan.agent_prompt, compactionInstructions(built.nextState.phase_label)),
+      files: built.stageFiles,
+    };
+  }
+  // 将通过验收的闭源专项小节并入正文编排决策 targets 与正文生成结果.json，供后续全文一致性审计、格式自检与转 Word 统一处理。
+  async function mergeCompletedSpecializedTargets(context) {
+    const decisionsPath = path.join(context.workspace_dir, INPUT_FILES.decisions);
+    const decisions = JSON.parse(fs.readFileSync(decisionsPath, 'utf8'));
+    const completedIds = new Set(specializedState?.target_node_ids || []);
+    const mergedNodes = (decisions.specialized_targets || []).filter(item => completedIds.has(item.id));
+    const remainingSpecialized = (decisions.specialized_targets || []).filter(item => !completedIds.has(item.id));
+    const outlineOrder = new Map();
+    const outlineFile = path.join(context.workspace_dir, INPUT_FILES.outline);
+    const visitOrder = items => (items || []).forEach(item => { outlineOrder.set(item.id, outlineOrder.size); if (item.children?.length) visitOrder(item.children); });
+    if (fs.existsSync(outlineFile)) visitOrder(JSON.parse(fs.readFileSync(outlineFile, 'utf8')).outline);
+    const existingTargetIds = new Set((decisions.targets || []).map(item => item.id));
+    const nextTargets = [...(decisions.targets || []), ...mergedNodes.filter(item => !existingTargetIds.has(item.id))]
+      .sort((a, b) => (outlineOrder.get(a.id) ?? Infinity) - (outlineOrder.get(b.id) ?? Infinity));
+    const updatedDecisions = { ...decisions, targets: nextTargets, specialized_targets: remainingSpecialized };
+    await context.writeFiles([{ path: INPUT_FILES.decisions, content: JSON.stringify(updatedDecisions, null, 2) }]);
+    const manifestSections = nextTargets.map(section => {
+      const html = fs.readFileSync(path.join(context.workspace_dir, section.file), 'utf8');
+      const words = Math.max(1, countHtmlWords(html));
+      if (completedIds.has(section.id)) {
+        onProgress?.({ section_id: section.id, file: section.file, words, completed: nextTargets.length, total: nextTargets.length + remainingSpecialized.length });
+      }
+      return { section_id: section.id, file: section.file, words };
+    });
+    fs.writeFileSync(path.join(context.workspace_dir, RESULT_FILE), JSON.stringify({ sections: manifestSections }, null, 2), 'utf8');
+    return updatedDecisions;
+  }
   // 阶段完成后的续接：按当前阶段状态决定下一阶段或结束；空转收尾函数完成本阶段后也经由这里切换。
   function continueStage(_result, context) {
     if (stage === 'content-planning') return (async () => {
@@ -736,6 +936,23 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
       const nextFiles = await prepareFiles(context);
       await context.writeFiles(nextFiles);
       prepareRunSummary(nextFiles);
+      if (orchestratorContext?.initialSchedule) {
+        const decisions = JSON.parse(nextFiles.find(file => file.path === INPUT_FILES.decisions).content);
+        const { schedule_state: initialScheduleState, batch: initialBatch } = orchestratorContext.initialSchedule;
+        const hasAiInBatch = Boolean(initialBatch?.tasks?.some(task => task.content_mode === 'ai-generate'));
+        if (!hasAiInBatch && !decisions.targets.length) {
+          const { closedTask, remainingClosedTasks } = pickNextClosedTask(initialScheduleState, initialBatch);
+          if (closedTask) {
+            const built = buildSpecializedStagePlan(closedTask, initialScheduleState, remainingClosedTasks, decisions, context.workspace_dir);
+            specialized.save(built.nextState);
+            stage = 'specialized-generating';
+            initializeContent();
+            return { ...next(stage, built.plan.agent_prompt), files: built.stageFiles };
+          }
+        } else {
+          specialized.save({ status: 'waiting', schedule_state: initialScheduleState, initial_batch: initialBatch });
+        }
+      }
       stage = 'generating';
       initializeContent();
       return next(stage, generationPrompt());
@@ -765,15 +982,54 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
       }
       return finishConsistency(context, checked);
     }
-    // 字数校正结束后进入一致性审计；进入审计前压缩上下文，核对小节事实与压缩并行。
+    // 字数校正与专项生成全部结束后进入一致性审计；进入审计前压缩上下文，核对小节事实与压缩并行。
     const startAudit = () => {
+      const decisions = JSON.parse(fs.readFileSync(path.join(context.workspace_dir, INPUT_FILES.decisions), 'utf8'));
+      const allTargetFiles = decisions.targets.map(section => section.file);
+      context.baseline?.release(BASELINE_GROUPS.sections, allTargetFiles);
+      imageProtection = createContentImageProtection({
+        workspaceDir: context.workspace_dir, files: allTargetFiles, baseline: context.baseline, active: false,
+        setActiveTools: names => toolContext?.setActiveTools?.(names),
+        onEnter: () => agentService.updatePersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY, { word_adjustment_started: true }),
+      });
       consistency.save(createAuditState());
       imageProtection.enter(CONSISTENCY_TOOLS);
       return { ...next('auditing', consistencyPrompt(context.workspace_dir), compactionInstructions('一致性审计')), await_before_prompt: extractLedger(context) };
     };
+    if (stage === 'specialized-generating') return (async () => {
+      if (accepted?.length) {
+        onSpecializedProgress({
+          status: 'quality_accepted',
+          active_mode: specializedState?.active_mode,
+          accepted_issues: accepted.map(item => item.message),
+        });
+      }
+      const updatedDecisions = await mergeCompletedSpecializedTargets(context);
+      const nextScheduleState = checked?.schedule_state || specializedState?.schedule_state;
+      const pendingInBatch = specializedState?.remaining_closed_tasks || [];
+      let nextClosedTask = pendingInBatch[0] || null;
+      let nextRemaining = pendingInBatch.slice(1);
+      if (!nextClosedTask && checked?.next_batch) {
+        const picked = pickNextClosedTask(nextScheduleState, checked.next_batch);
+        nextClosedTask = picked.closedTask;
+        nextRemaining = picked.remainingClosedTasks;
+      }
+      if (nextClosedTask) {
+        const built = buildSpecializedStagePlan(nextClosedTask, nextScheduleState, nextRemaining, updatedDecisions, context.workspace_dir);
+        specialized.save(built.nextState);
+        stage = 'specialized-generating';
+        activateSpecializedWorkspace(context.workspace_dir, context.baseline, updatedDecisions, built.targetNodes, built.nextState.allowed_image_kinds);
+        return {
+          ...next('specialized-generating', built.plan.agent_prompt, compactionInstructions(built.nextState.phase_label)),
+          files: built.stageFiles,
+        };
+      }
+      specialized.save({ ...specializedState, status: 'completed', schedule_state: nextScheduleState, remaining_closed_tasks: [] });
+      return startAudit();
+    })();
     if (stage === 'word-adjusting') {
       if (wordAdjustState.status !== 'completed') return next(stage, buildWordAdjustPrompt(wordAdjustState));
-      return startAudit();
+      return advanceAfterOpenSourceAi(context, startAudit);
     }
     const decisions = JSON.parse(fs.readFileSync(path.join(context.workspace_dir, INPUT_FILES.decisions), 'utf8'));
     const targetWords = decisions.targets.reduce((sum, section) => sum + (section.content_plan?.target_words || 0), 0);
@@ -782,8 +1038,8 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
     const plan = wordAdjustmentEnabled ? planWordAdjustment(context.workspace_dir) : null;
     const adjusting = Boolean(plan?.jobs.length);
     onActivity?.({ message: '首次正文生成：本轮目标 ' + (targetWords || '未设置') + ' 字，实际 ' + totalWords + ' 字；'
-      + (adjusting ? `进入字数校正，按字数要求改写 ${plan.jobs.length} 个小节。` : (plan ? '没有可调整的小节，保留字数偏差，' : wordAdjustmentEnabled ? '' : '未开启字数修复，') + '进入一致性审计。') });
-    if (!adjusting) return startAudit();
+      + (adjusting ? `进入字数校正，按字数要求改写 ${plan.jobs.length} 个小节。` : (plan ? '没有可调整的小节，保留字数偏差，' : wordAdjustmentEnabled ? '' : '未开启字数修复，') + '推进后续阶段。') });
+    if (!adjusting) return advanceAfterOpenSourceAi(context, startAudit);
     // 先记录图片保护，字数校正和审计都以此比对图片块；字数校正阶段不压缩上下文。
     imageProtection.enter(WORD_ADJUST_TOOLS);
     wordAdjust.save(createWordAdjustState(plan));
@@ -829,9 +1085,12 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
   // 新一轮同时清除上一轮的阶段要求记录和待补压缩，避免误判为续跑。
   if (reuseSession) agentService.updatePersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY, {
     run_id: runId, status: 'running', phase: stage, agent_connection: 'running', error: null,
-    ...(!resuming ? { word_adjustment_started: false, word_adjust: null, consistency: null, table_cleanup: null, layout_check: null } : {}),
+    ...(!resuming ? { word_adjustment_started: false, word_adjust: null, specialized: specializedState, consistency: null, table_cleanup: null, layout_check: null } : {}),
     ...(!resuming && !continuingPlanning ? { prompted_stage: null, compaction_pending: null } : {}),
   });
+  if (!reuseSession && specializedState) {
+    // 首次创建持久任务时在会话创建后同步保存专项初始调度状态。
+  }
   // 审计恢复先补齐小节核对，核对失败的小节随台账交给主 Agent；程序收尾中断时先重做收尾，随后按审计已结束续接。
   if (stage === 'auditing' && consistencyState.program_finalizing) await finalizeAudit(localContext, [], consistencyState.program_finalize_reason);
   else if (stage === 'auditing' && consistencyState.status !== 'completed') await extractLedger(localContext);
@@ -841,16 +1100,27 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
   const continuingStage = (resuming || continuingPlanning) && !stageFinished && wasStagePrompted(persistentState, stage);
   const result = await agentService.runTask({
     task_id: runId, title: '投标文件正文生成', primary_session: true, summary_enabled: false, fixed_tool_list: true,
-    prompt: continuingStage ? (auditRunning() ? consistencyReminder(localContext.workspace_dir) : CONTINUE_PROMPT) : planning ? planning.prompt : layoutState ? buildLayoutPrompt(layoutState) : tableCleanupState ? buildTableCleanupPrompt(tableCleanupState) : consistencyState ? consistencyPrompt(localContext.workspace_dir) : wordAdjustState ? buildWordAdjustPrompt(wordAdjustState) : generationPrompt(),
+    prompt: continuingStage ? (auditRunning() ? consistencyReminder(localContext.workspace_dir) : CONTINUE_PROMPT)
+      : planning ? planning.prompt
+        : layoutState ? buildLayoutPrompt(layoutState)
+          : tableCleanupState ? buildTableCleanupPrompt(tableCleanupState)
+            : consistencyState ? consistencyPrompt(localContext.workspace_dir)
+              : stage === 'specialized-generating' ? specializedState.agent_prompt
+                : wordAdjustState ? buildWordAdjustPrompt(wordAdjustState)
+                  : generationPrompt(),
     output_file: RESULT_FILE, files, signal,
     persistent_task: { task_key: CONTENT_GENERATION_AGENT_TASK_KEY, mode: reuseSession ? 'resume' : 'create' },
-    initial_stage: stage, active_tools: planning ? planningTools : layoutState ? LAYOUT_TOOLS : undefined,
+    initial_stage: stage,
+    active_tools: planning ? planningTools : layoutState ? LAYOUT_TOOLS : stage === 'specialized-generating' ? specializedToolNames(specializedState?.allowed_image_kinds) : undefined,
     prepare_output_files: planning ? [planning.outputFile] : [],
     max_retries: 1, timeout_ms: 30 * 60 * 1000,
     // 提交校验不通过时完整退回问题说明；执行失败（模型或服务中断）直接续接原任务。
     // 基础编排的执行失败沿用原有不自动重试策略，正文仍保留一次续接机会。
     buildRetryPrompt: (request, meta) => {
       if (request.kind === 'execution') return stage === 'content-planning' ? null : auditRunning() ? consistencyReminder(meta.workspace_dir) : CONTINUE_PROMPT;
+      if (stage === 'specialized-generating') {
+        return specializedState?.last_retry_prompt || '请按上述专项指南校验问题逐项修复 HTML、表格数据与图纸，完成后标记 task_complete=true 重新提交。';
+      }
       const issues = request.mode === 'minimum' ? request.report.issues.filter(item => item.severity === 'blocking') : request.report.issues;
       return '本次结果文件：' + (stage === 'content-planning' ? planning.outputFile : RESULT_FILE) + '。'
         + contentSubmissionInstructions(meta.workspace_dir, issues, protection.active)
@@ -858,11 +1128,14 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
           ? ' 保留已完成内容，不重新执行已结束阶段；本阶段的“提交”指调用 complete-consistency-round 提交审计结论，完成标记放在该调用上，由程序判断是否继续。'
           : ' 保留已完成内容，不重新执行已结束阶段；本轮处理后重新提交，由程序判断是否继续。');
     },
-    json_validation_schemas: { [RESULT_FILE]: RESULT_SCHEMA, ...taskFileSchemas(undefined, undefined, imageKinds), ...(planning ? { [planning.outputFile]: planning.schema } : {}) },
+    json_validation_schemas: { [RESULT_FILE]: RESULT_SCHEMA, ...taskFileSchemas(undefined, undefined, registeredImageKinds), ...(planning ? { [planning.outputFile]: planning.schema } : {}) },
     // 阶段门禁只限制业务工具；文件修改不在写入时拦截，由提交校验检查结果并还原程序文件。
     before_tool_call: context => {
       if (stage === 'content-planning') {
         if (!planningTools.includes(context.toolCall.name)) throw new Error('基础编排尚未完成，请先提交编排结果');
+      } else if (stage === 'specialized-generating') {
+        const allowed = specializedToolNames(specializedState?.allowed_image_kinds);
+        if (!allowed.includes(context.toolCall.name)) throw new Error(`专项内容生成阶段不能调用 ${context.toolCall.name}`);
       } else {
         // 字数校正、去表格和格式补写阶段只调用本阶段工具，工作由程序完成。
         const stageTool = ({ 'word-adjusting': WORD_ADJUST_TOOL, 'table-cleaning': TABLE_CLEANUP_TOOL, 'layout-checking': LAYOUT_TOOL })[stage];
@@ -878,12 +1151,19 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
     },
     create_tools: context => {
       toolContext = context;
+      if (!reuseSession && specializedState) {
+        agentService.updatePersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY, { specialized: specializedState });
+      }
       // 新一轮开始时登记工作区已有的全部小节，进入生成时再解除本轮目标；继续任务沿用已保存的登记。
       if (!resuming) context.baseline?.setGroup(BASELINE_GROUPS.sections, listSectionFiles(context.workspaceDir));
       // 审计恢复前程序已补齐台账，刷新登记。
       if (stage === 'auditing') protectLedger(context.baseline, context.workspaceDir);
-      generationTools = createContentGenerationTools({ aiService, agentService, generationOptions, hasKnowledgeBase, signal, onProgress, onActivity, wordAdjust,
-        imageProtection: protection, consistency, tableCleanup, submissionOptions, failTask }, context);
+      generationTools = createContentGenerationTools({
+        aiService, agentService, generationOptions,
+        registerImageKinds: registeredImageKinds, getImageConfig, getActiveTargets,
+        hasKnowledgeBase, signal, onProgress, onActivity, wordAdjust,
+        imageProtection: protection, consistency, tableCleanup, submissionOptions, failTask,
+      }, context);
       const layoutTools = createContentGenerationLayoutTools({ aiService, signal, layout, onActivity, failTask }, context);
       if (stage !== 'content-planning') initializeContent();
       stageTools = [...generationTools, ...layoutTools];
@@ -894,6 +1174,37 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
         const file = path.join(context.workspace_dir, planning.outputFile);
         if (!fs.existsSync(file)) return { value: null, issues: [{ severity: 'blocking', file: planning.outputFile, message: planning.outputFile + ' 尚未生成，请按本阶段要求保存结果。' }] };
         return planning.validate(fs.readFileSync(file, 'utf8'));
+      }
+      if (stage === 'specialized-generating') {
+        onActivity?.({ progress: { step: 'result-check', label: '正在按专项指南校验图表与算术结果' } });
+        finishedResult = null;
+        const targetNodes = getActiveTargets(context.workspace_dir);
+        const submittedSections = buildSubmittedSectionArtifacts(context.workspace_dir, targetNodes, orchestratorContext?.appendixSpecs || {});
+        const response = orchestratorService.submitExecutionResult({
+          schedule_state: specializedState.schedule_state,
+          content_mode: specializedState.active_mode,
+          dark_bid_monochrome: specializedState.dark_bid_monochrome,
+          bid_requirements_text: orchestratorContext?.bidRequirementsText || '',
+          project_overview: orchestratorContext?.projectOverview || '',
+          global_facts_markdown: orchestratorContext?.globalFactsMarkdown || '',
+          forbidden_identity_terms: orchestratorContext?.forbiddenIdentityTerms || [],
+          current_year: new Date().getFullYear(),
+          sections: submittedSections,
+        });
+        specialized.save({ ...specializedState, last_retry_prompt: response.retry_prompt || '' });
+        const issues = (response.issues || []).map(item => ({
+          severity: item.severity,
+          section_id: item.section_id,
+          file: item.file || sectionFile(item.section_id),
+          message: item.message,
+        }));
+        if (issues.length) writeListFile(context.workspace_dir, 'submission', { issues });
+        onActivity?.({ progress: { step: 'result-check', label: issues.length ? `专项校验发现 ${issues.length} 处问题` : '专项内容校验通过', done: issues.length === 0 } });
+        return {
+          value: response,
+          issues,
+          minimumGoal: response.minimum_goal || '修复全部专项指南红线阻塞问题，保证 HTML、数据表与工程图有效可转换 Word。',
+        };
       }
       onActivity?.({ progress: { step: 'result-check', label: '正在核对正文结果与当前阶段要求' } });
       finishedResult = null;

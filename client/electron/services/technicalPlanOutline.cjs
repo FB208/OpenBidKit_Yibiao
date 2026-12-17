@@ -1,14 +1,21 @@
 const { randomUUID } = require('node:crypto');
 
 const CONTENT_MODE_LABELS = {
-  'ai-generate': 'AI生成',
-  'template-fill': '模板填写',
+  'ai-generate': '通用AI生成',
+  'template-fill': '通用模板填写',
+  'engineering-appendix': '工程附表',
   'rule-page': '规则和页码',
   'directory-generate': '目录生成',
   'manual-fill': '人工填写',
-  other: '其他模式',
 };
+const CONTENT_MODES = Object.keys(CONTENT_MODE_LABELS);
+const HTML_BODY_CONTENT_MODES = new Set(['ai-generate', 'engineering-appendix']);
 const NODE_ID_PATTERN = '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$';
+
+// 判断分类是否为产出受限 HTML 小节正文并逐节转 Word 的类型。
+function isHtmlBodyMode(mode) {
+  return HTML_BODY_CONTENT_MODES.has(mode);
+}
 
 // 编号只反映当前树的位置，绝不修改节点身份。
 function numberOutline(items, prefix = '') {
@@ -38,7 +45,7 @@ function ruleBasisFields(item) {
 // Agent 只能沿用已提供的 ID；新节点必须填 null，由程序一次性分配身份。keepFields 只用于一级目录阶段保留原文位置等候选信息。
 function acceptAgentOutline(items, knownIds = new Set(), { keepFields = [] } = {}) {
   const seen = new Set();
-  function visit(nodes, root = true) {
+  function visit(nodes) {
     return (nodes || []).map(item => {
       if (item.id !== null && !knownIds.has(item.id)) throw new Error(`目录包含未知 ID：${item.id}；新节点请使用 id:null`);
       const id = item.id === null ? randomUUID() : item.id;
@@ -47,11 +54,9 @@ function acceptAgentOutline(items, knownIds = new Set(), { keepFields = [] } = {
       const branch = Boolean(item.children?.length);
       return {
         id, title: String(item.title || '').trim(), description: String(item.description || '').trim(),
-        ...(root ? { attr: item.attr } : {}),
         ...Object.fromEntries(keepFields.filter((field) => item[field] !== undefined).map((field) => [field, item[field]])),
-        ...(branch ? { children: visit(item.children, false) } : {
+        ...(branch ? { children: visit(item.children) } : {
           content_mode: item.content_mode,
-          ...(item.content_mode === 'other' && item.content_mode_note?.trim() ? { content_mode_note: item.content_mode_note.trim() } : {}),
           ...ruleBasisFields(item),
         }),
       };
@@ -114,6 +119,10 @@ function buildOutlineInput(outline) {
 }
 
 module.exports = {
+  CONTENT_MODE_LABELS,
+  CONTENT_MODES,
+  HTML_BODY_CONTENT_MODES,
+  isHtmlBodyMode,
   NODE_ID_PATTERN,
   buildOutlineInput,
   RULE_BASES,

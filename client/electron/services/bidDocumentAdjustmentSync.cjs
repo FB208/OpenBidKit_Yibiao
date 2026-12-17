@@ -7,6 +7,7 @@ const { countHtmlWords } = require('./contentGenerationWordTools.cjs');
 const { convertContentSections } = require('./contentGenerationOutput.cjs');
 const { findHtmlStructureIssues } = require('../utils/htmlStructure.cjs');
 const { renderBusinessTemplate, summarizeFillStats, loadBusinessFillScope } = require('./businessTemplateFillTask.cjs');
+const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
 
 // 内容指纹也覆盖图片字节；不保存正式文件的副本。
 function fileHash(file) {
@@ -29,7 +30,7 @@ function captureAdjustmentState(workspaceStore, agentService) {
   const bodyDir = agentService.loadPersistentTask(CONTENT_TASK_KEY)?.paths.workspaceDir;
   const files = {};
   const sections = adjustmentSections(plan.outlineData?.outline);
-  for (const section of sections.filter(item => item.content_mode === 'ai-generate')) {
+  for (const section of sections.filter(item => isHtmlBodyMode(item.content_mode))) {
     if (!bodyDir) continue;
     const file = path.join(bodyDir, section.file);
     files[file] = fileHash(file);
@@ -70,7 +71,7 @@ async function synchronizeAdjustment({ workspaceStore, agentService, openXmlHelp
     content_revision: revision, updated_at: new Date().toISOString() };
   const states = { ...plan.contentGenerationSections };
   const changedSections = after.sections.filter(section => {
-    if (section.content_mode !== 'ai-generate' || !after.bodyDir) return false;
+    if (!isHtmlBodyMode(section.content_mode) || !after.bodyDir) return false;
     const file = path.join(after.bodyDir, section.file);
     if (changed.has(file)) return true;
     if (!fs.existsSync(file)) return false;
@@ -106,17 +107,19 @@ async function synchronizeAdjustment({ workspaceStore, agentService, openXmlHelp
       file: section.file, words: runtime.section_words[section.id] });
   }
   const currentIds = new Set(after.sections.map(section => section.id));
+  const htmlIds = new Set(after.sections.filter(section => isHtmlBodyMode(section.content_mode)).map(section => section.id));
   const aiIds = new Set(after.sections.filter(section => section.content_mode === 'ai-generate').map(section => section.id));
-  for (const id of Object.keys(runtime.section_words)) if (!aiIds.has(id)) delete runtime.section_words[id];
+  for (const id of Object.keys(runtime.section_words)) if (!htmlIds.has(id)) delete runtime.section_words[id];
   for (const id of Object.keys(states)) if (!currentIds.has(id)) delete states[id];
   const changedIds = new Set(changedSections.map(section => section.id));
   if (runtime.html_output) runtime.html_output = { ...runtime.html_output,
-    word_sections: (runtime.html_output.word_sections || []).filter(item => aiIds.has(item.section_id) && !changedIds.has(item.section_id)) };
+    word_sections: (runtime.html_output.word_sections || []).filter(item => htmlIds.has(item.section_id) && !changedIds.has(item.section_id)) };
   // 先使旧预览与转换记录失效，回填或转换出错时界面也不会继续使用旧版本。
   const publish = () => {
     const previousTask = workspaceStore.loadTechnicalPlan().contentGenerationTask;
     const contentTask = previousTask?.stats?.content ? { ...previousTask, stats: { ...previousTask.stats,
-      content: { ...previousTask.stats.content, current_words: Object.values(runtime.section_words).reduce((sum, words) => sum + words, 0),
+      content: { ...previousTask.stats.content,
+        current_words: Object.entries(runtime.section_words).reduce((sum, [id, words]) => sum + (aiIds.has(id) ? words : 0), 0),
         preview_ready_section_ids: Object.entries(states).filter(([, item]) => item.status === 'success').map(([id]) => id),
         ...(runtime.html_output ? { word_conversion_completed: runtime.html_output.word_sections.length } : {}),
         business_fill: runtime.business_fill, rule_page: runtime.rule_page,

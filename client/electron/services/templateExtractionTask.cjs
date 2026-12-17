@@ -114,7 +114,7 @@ ${n(1)}. fields 每项是一个字段，填写 name、subject、fill_by 和 cand
    - fill_by 只能是 ai、manual 或 rule。签字、签名、签章、手印、仅需盖章的位置使用 manual；可由资信库或招标文件提供的内容使用 ai，即使旁边标有盖章提示。
    - 规则和页码章节：按招标文件逐条列出的表格（如点对点应答表、偏离表、逐个评分项列页码的检索表），不论数据行是空白还是已印好内容（评分项、招标要求、序号等），各行待填的格子都按清单表规则命名、fill_by=rule，只有一行也一样，行的增减和取舍由规则和页码 Agent 按招标文件决定，同一表格中不属于逐条列出部分的行（如分项报价表首行的合计总价）照常分类；章节没有表格时，用 op=table 补充表格位置（fill_by=rule，name 写表格名称，instruction 抄写原编制说明全文）。章节其他位置照常分类，rule 只用于这两种位置。
    - 附件类候选（attachment-slot、作为字段的 attachment-note）：资信库中有对应图片栏目的材料使用 ai，其余使用 manual。资信库图片栏目：${formatCredentialImageCategories()}。
-   - 一个附件位置只放一张图片。由多张图片组成的材料必须用 parts 拆分为多个连续位置，每张图片一个部分；招标文件写明数量的同类材料按数量拆分，部分名称后加“（第N份）”；未写明数量的只保留一个位置，不使用 parts。parts 至少两项，每项填写 name（可选 instruction），各部分名称不同；使用 parts 时 name 写材料总称，各部分沿用所在项的 subject。
+   - 一个附件位置只放一张图片。由多张图片组成的材料必须用 parts 拆分为多个连续位置，每张图片一个部分；招标文件写明数量的同类材料按数量拆分，部分名称后加“（第N份）”；未写明数量的只保留一个位置，不使用 parts。parts 至少两项，每项填写 name（可选 subject、fill_by、instruction），各部分名称不同；使用 parts 时外层 name 写材料总称，同一主体的多张图片省略部分上的 subject 和 fill_by（沿用外层），同一处包含不同主体或不同填写方式的多份材料时（如同时要求法定代表人与委托代理人身份证）在各部分上分别写明各自的 subject（及 fill_by），并使各部分的 name 与其他章节同一材料的字段名一致。
    - attachment-note 之后已有对应附件位置（attachment-slot 或其他材料位置）时，放入 ignored_candidate_ids；否则作为附件字段。
 ${n(2)}. 同一项内容需要填入多处时，把这些位置都写进该字段的 candidate_ids，不要拆成同名的多项；同一字段各位置的类型（文本、勾选项、择一、附件）必须一致，拆分的附件按各部分名称判断。
 ${n(3)}. 写完分类文件后、调用 apply-template-fields 前自检一次：逐个字段核对是否存在缺少主体的名称、主体不同却合成一个字段、同一主体同一属性却拆成不同名称的情况；每个字段还要核对各处原句：同一个值填入每一处后都应通顺，填写处前后紧接的文字会造成重复或缺字的，按第 ${n(1)} 步的规则调整位置。有问题先修正分类文件。`;
@@ -222,7 +222,7 @@ ${conflictText}
    - 每项把 from 中的字段合成一个字段；from 只有一个名称时就是改名或改主体、填写方式、说明。from 照抄清单中的字段名，每个字段名最多出现在一项中。
    - name 必填；subject、fill_by、instruction 省略时沿用原字段的写法（合成时取第一个有值的），需要改时写出处理后的取值。
    - 不需要改的字段不要写。处理后同名的字段由程序合成为一个字段，所以只有同一信息才能用同一名称，不同信息的名称必须能区分；填写方式不同的字段要合成时，写在同一项的 from 中并写明 fill_by。
-   - 类型不同或附件拆分（parts）不同的字段不要合成，也不要改成同一名称。
+   - 类型不同的字段不要合成，也不要改成同一名称；属于同一处附件拆分（part_of 相同）的不同部分不得合并为同一名称。
 
 字段清单：
 ${fieldListJson}
@@ -348,22 +348,77 @@ function locationKind(candidate, position) {
   return candidate ? CANDIDATE_KIND_LABELS[candidate.kind] || '文字' : POSITION_KIND_LABELS[position?.op] || '文字';
 }
 
-function fieldIdentity(field, kind) {
-  return JSON.stringify([kind, field.subject, field.fill_by, field.instruction || '', field.parts || []]);
+/** 计算单个最终字段（未拆分字段或附件拆分子项）的一致性签名。 */
+function leafFieldIdentity(kind, subject, fillBy, instruction) {
+  return JSON.stringify([kind, subject, fillBy, instruction || '']);
+}
+
+/** 解析附件拆分子项生效的主体、填写方式和说明（省略时沿用外层字段）。 */
+function resolvePartAttributes(field, part) {
+  return {
+    name: part.name,
+    subject: part.subject || field.subject,
+    fill_by: part.fill_by || field.fill_by,
+    instruction: part.instruction !== undefined ? part.instruction : (field.instruction || ''),
+  };
+}
+
+/** 按外层字段属性压缩拆分子项，与外层一致的属性省略，避免落盘冗余字段。 */
+function buildCompactPart(field, attrs) {
+  const next = { name: attrs.name };
+  if (attrs.subject && attrs.subject !== field.subject) next.subject = attrs.subject;
+  if (attrs.fill_by && attrs.fill_by !== field.fill_by) next.fill_by = attrs.fill_by;
+  const outerInst = field.instruction || '';
+  if (attrs.instruction !== outerInst) next.instruction = attrs.instruction;
+  return next;
+}
+
+/** 保证带 parts 的外层容器名不与普通字段或其他容器重名，避免分类展开时报顶层名冲突。 */
+function disambiguateSplitContainerNames(fields) {
+  const taken = new Set(fields.filter((item) => !Array.isArray(item.parts)).map((item) => item.name));
+  for (const item of fields) {
+    if (!Array.isArray(item.parts)) continue;
+    let candidate = item.name;
+    for (let n = 2; taken.has(candidate); n += 1) {
+      candidate = `${item.name}（拆分${n}）`;
+    }
+    item.name = candidate;
+    taken.add(candidate);
+  }
 }
 
 /**
- * 合并各组分类：补充位置 id 加组前缀；同名字段与已有某种写法的类型、主体、填写方式、说明和附件拆分都相同时
- * 并入该写法（不论来自哪一组，组内按章各写的同名同属性多项也在此合成），都不同时把后出现的改名为“原名〔第N组〕”
- * 并列为冲突，由统稿处理；改名保证合并后字段名不重复。各组已按本组校验，组内同一字段各位置类型一致，
- * 字段类型取第一个位置。
+ * 合并各组分类：补充位置 id 加组前缀；按最终落盘的字段（普通字段及附件拆分子项）比对一致性，
+ * 同名且类型、主体、填写方式、说明都相同时合并或复用同名，不同时把后出现的改名为“原名〔第N组〕”
+ * 并列为冲突，由统稿处理；改名保证合并后同名最终字段属性一致、顶层字段名不重复。
  */
 function mergeGroupClassifications(fragments, candidateData) {
   const candidates = new Map(candidateData.candidates.map((item) => [item.candidate_id, item]));
   const fields = [];
-  const variants = new Map();
+  const leafVariants = new Map();
+  const takenLeafNames = new Set();
+  const splitContainers = new Map();
   const conflicts = new Map();
   const merged = { fields, ignored_candidate_ids: [], positions: [], removals: [], headings: [], repeats: [] };
+
+  const allocateLeafVariant = (origName, identity, groupIndex) => {
+    if (!leafVariants.has(origName)) leafVariants.set(origName, []);
+    const list = leafVariants.get(origName);
+    const same = list.find((item) => item.identity === identity);
+    if (same) return { same, name: same.name };
+    let name = origName;
+    if (list.length || takenLeafNames.has(name)) {
+      name = `${origName}〔第${groupIndex}组〕`;
+      for (let n = 2; takenLeafNames.has(name); n += 1) name = `${origName}〔第${groupIndex}组之${n}〕`;
+      if (!conflicts.has(origName)) conflicts.set(origName, []);
+      conflicts.get(origName).push(name);
+    }
+    takenLeafNames.add(name);
+    const variant = { identity, name, topField: null };
+    list.push(variant);
+    return { same: null, name, variant };
+  };
+
   for (const { index, classification } of fragments) {
     const prefix = `g${index}-`;
     const groupPositions = new Map((classification.positions || []).map((item) => [item.id, item]));
@@ -376,39 +431,78 @@ function mergeGroupClassifications(fragments, candidateData) {
     for (const field of classification.fields || []) {
       const next = { ...field, candidate_ids: field.candidate_ids.map(mapId) };
       const [firstId] = field.candidate_ids;
-      const identity = fieldIdentity(next, locationKind(candidates.get(firstId), groupPositions.get(firstId)));
-      if (!variants.has(field.name)) variants.set(field.name, []);
-      const list = variants.get(field.name);
-      const same = list.find((item) => item.identity === identity);
-      if (same) {
-        same.field.candidate_ids.push(...next.candidate_ids);
+      const kind = locationKind(candidates.get(firstId), groupPositions.get(firstId));
+      if (!Array.isArray(field.parts)) {
+        const identity = leafFieldIdentity(kind, next.subject, next.fill_by, next.instruction || '');
+        const allocated = allocateLeafVariant(field.name, identity, index);
+        if (allocated.same?.topField) {
+          allocated.same.topField.candidate_ids.push(...next.candidate_ids);
+          continue;
+        }
+        const entry = { ...next, name: allocated.name };
+        if (allocated.same) allocated.same.topField = entry;
+        else allocated.variant.topField = entry;
+        fields.push(entry);
         continue;
       }
-      let name = field.name;
-      if (list.length) {
-        const taken = new Set(list.map((item) => item.field.name));
-        name = `${field.name}〔第${index}组〕`;
-        for (let n = 2; taken.has(name); n += 1) name = `${field.name}〔第${index}组之${n}〕`;
-        if (!conflicts.has(field.name)) conflicts.set(field.name, []);
-        conflicts.get(field.name).push(name);
+
+      const resolvedParts = field.parts.map((part) => {
+        const attrs = resolvePartAttributes(next, part);
+        const identity = leafFieldIdentity(kind, attrs.subject, attrs.fill_by, attrs.instruction);
+        const allocated = allocateLeafVariant(attrs.name, identity, index);
+        return buildCompactPart(next, { ...attrs, name: allocated.name });
+      });
+      const containerKey = JSON.stringify([field.name, kind, next.subject, next.fill_by, next.instruction || '', resolvedParts]);
+      const existingContainer = splitContainers.get(containerKey);
+      if (existingContainer) {
+        existingContainer.candidate_ids.push(...next.candidate_ids);
+        continue;
       }
-      const entry = { ...next, name };
-      list.push({ identity, field: entry });
-      fields.push(entry);
+      const containerEntry = { ...next, parts: resolvedParts };
+      splitContainers.set(containerKey, containerEntry);
+      fields.push(containerEntry);
     }
   }
+  disambiguateSplitContainerNames(fields);
   return {
     classification: merged,
     conflicts: [...conflicts.entries()].map(([name, renamed]) => ({ name, renamed })),
   };
 }
 
-/** 统稿用的紧凑字段清单：每个字段名一项，带类型、所在章节、位置数和最多两条原句。 */
+/** 统稿用的紧凑字段清单：按最终落盘字段（普通字段及每个附件拆分子项）各列一项，带类型、所在章节、位置数和最多两条原句。 */
 function buildFieldList(classification, candidateData, textParts, items) {
   const candidates = new Map(candidateData.candidates.map((item) => [item.candidate_id, item]));
   const positions = new Map(classification.positions.map((item) => [item.id, item]));
   const titles = new Map(items.map((item) => [item.id, item.title]));
-  return classification.fields.map((field) => {
+  const byLeafName = new Map();
+
+  const appendLeaf = (leafName, attrs, kinds, chapters, count, contexts, partOfTitle) => {
+    let entry = byLeafName.get(leafName);
+    if (!entry) {
+      entry = {
+        name: leafName,
+        subject: attrs.subject,
+        fill_by: attrs.fill_by,
+        instruction: attrs.instruction || '',
+        kinds: new Set(),
+        chapters: new Set(),
+        count: 0,
+        contexts: [],
+        partOf: new Set(),
+      };
+      byLeafName.set(leafName, entry);
+    }
+    for (const kind of kinds) entry.kinds.add(kind);
+    for (const chapter of chapters) entry.chapters.add(chapter);
+    entry.count += count;
+    for (const context of contexts) {
+      if (entry.contexts.length < 2 && !entry.contexts.includes(context)) entry.contexts.push(context);
+    }
+    if (partOfTitle) entry.partOf.add(partOfTitle);
+  };
+
+  for (const field of classification.fields) {
     const kinds = new Set();
     const chapters = new Set();
     const contexts = [];
@@ -421,27 +515,35 @@ function buildFieldList(classification, candidateData, textParts, items) {
       const context = candidate?.context || (position ? `补充位置 ${position.at}：${position.text || [position.before, position.after].filter(Boolean).join('…')}` : '');
       if (context && contexts.length < 2 && !contexts.includes(context)) contexts.push(context);
     }
-    return {
-      name: field.name,
-      subject: field.subject,
-      fill_by: field.fill_by,
-      ...(field.instruction ? { instruction: field.instruction } : {}),
-      ...(field.parts ? { parts: field.parts.map((part) => part.name) } : {}),
-      kind: [...kinds].join('、'),
-      chapters: [...chapters],
-      count: field.candidate_ids.length,
-      contexts,
-    };
-  });
+    if (!Array.isArray(field.parts)) {
+      appendLeaf(field.name, field, kinds, chapters, field.candidate_ids.length, contexts, null);
+      continue;
+    }
+    for (const part of field.parts) {
+      const attrs = resolvePartAttributes(field, part);
+      appendLeaf(attrs.name, attrs, kinds, chapters, field.candidate_ids.length, contexts, field.name);
+    }
+  }
+
+  return [...byLeafName.values()].map((entry) => ({
+    name: entry.name,
+    subject: entry.subject,
+    fill_by: entry.fill_by,
+    ...(entry.instruction ? { instruction: entry.instruction } : {}),
+    ...(entry.partOf.size ? { part_of: [...entry.partOf] } : {}),
+    kind: [...entry.kinds].join('、'),
+    chapters: [...entry.chapters],
+    count: entry.count,
+    contexts: entry.contexts,
+  }));
 }
 
 const FILL_BY_VALUES = new Set(['ai', 'manual', 'rule']);
 
 /**
- * 按统稿清单修改合并后的分类：from 中的字段依次并到第一个字段，再写入处理后的名称、主体、填写方式和说明；
- * 处理后同名的字段由程序合成，主体和说明取统稿写明的值，没写时沿用先出现的字段。
- * 只检查能否执行（字段存在、不重复引用、没有残留组号、合成的类型、附件拆分和填写方式一致、取值有效），
- * 是不是同一信息由模型判断。
+ * 按统稿清单修改合并后的分类：同时支持修改普通字段与附件拆分子项（parts）；
+ * 处理后同名的字段自动对齐主体和说明（取统稿写明的值，没写时沿用先出现的项），普通同名字段合并 candidate_ids。
+ * 校验字段存在、不重复引用、无残留组号、同一附件位内拆分不重名、同名项的类型与填写方式一致。
  */
 function applyNamingPlan(classification, plan, fieldList) {
   const errors = [];
@@ -449,30 +551,92 @@ function applyNamingPlan(classification, plan, fieldList) {
     return { classification, errors: ['统稿清单顶层必须是 {"changes":[...]}'] };
   }
   const kinds = new Map(fieldList.map((item) => [item.name, item.kind]));
-  const fields = classification.fields.map((item) => ({ ...item, candidate_ids: [...item.candidate_ids] }));
-  const byName = new Map(fields.map((item) => [item.name, item]));
-  const kindOf = new Map(fields.map((item) => [item, kinds.get(item.name)]));
+  const fields = classification.fields.map((item) => ({
+    ...item,
+    candidate_ids: [...item.candidate_ids],
+    ...(Array.isArray(item.parts) ? { parts: item.parts.map((part) => ({ ...part })) } : {}),
+  }));
+
+  // 收集可被统稿引用的目标：默认按普通字段 + 拆分子项寻址；若调用方直接把拆分容器名放入清单，也兼容容器级寻址。
+  const unitsByName = new Map();
+  const splitRecords = [];
+  const allUnits = [];
+  const registerUnit = (unit) => {
+    allUnits.push(unit);
+    if (!unitsByName.has(unit.name)) unitsByName.set(unit.name, []);
+    unitsByName.get(unit.name).push(unit);
+  };
+
+  for (const field of fields) {
+    if (!Array.isArray(field.parts)) {
+      registerUnit({
+        type: 'field',
+        field,
+        name: field.name,
+        subject: field.subject,
+        fill_by: field.fill_by,
+        instruction: field.instruction || '',
+        kind: kinds.get(field.name) || '文字',
+        partsSig: null,
+      });
+      continue;
+    }
+    const containerInList = kinds.has(field.name) && !field.parts.some((part) => kinds.has(part.name));
+    if (containerInList) {
+      registerUnit({
+        type: 'container',
+        field,
+        name: field.name,
+        subject: field.subject,
+        fill_by: field.fill_by,
+        instruction: field.instruction || '',
+        kind: kinds.get(field.name) || '附件',
+        partsSig: JSON.stringify(field.parts),
+      });
+      continue;
+    }
+    const partUnits = field.parts.map((part) => {
+      const attrs = resolvePartAttributes(field, part);
+      const unit = {
+        type: 'part',
+        parent: field,
+        name: attrs.name,
+        subject: attrs.subject,
+        fill_by: attrs.fill_by,
+        instruction: attrs.instruction,
+        kind: kinds.get(attrs.name) || '附件',
+        partsSig: null,
+        changed: false,
+      };
+      registerUnit(unit);
+      return unit;
+    });
+    splitRecords.push({ field, partUnits });
+  }
+
   const written = new Map();
   const referenced = new Set();
-  const removed = new Set();
+  const removedFields = new Set();
+
   plan.changes.forEach((change, index) => {
     const label = `第 ${index + 1} 项`;
     const from = Array.isArray(change?.from) ? change.from.map((name) => String(name || '').trim()) : [];
     const name = String(change?.name || '').trim();
     if (!from.length) errors.push(`${label}缺少 from`);
     if (!name) errors.push(`${label}缺少 name`);
-    const sources = [];
+    const sourceGroups = [];
     for (const item of from) {
       if (referenced.has(item)) errors.push(`${label}：字段“${item}”在多项中出现`);
-      else if (!byName.has(item)) errors.push(`${label}：清单中没有字段“${item}”`);
-      else sources.push(byName.get(item));
+      else if (!unitsByName.has(item)) errors.push(`${label}：清单中没有字段“${item}”`);
+      else sourceGroups.push(unitsByName.get(item));
       referenced.add(item);
     }
+    const sources = sourceGroups.flat();
     if (!sources.length || !name) return;
-    if (new Set(sources.map((item) => kindOf.get(item))).size > 1) {
+    if (new Set(sources.map((item) => item.kind)).size > 1) {
       errors.push(`${label}：${from.join('、')} 的类型不同，不能合成`);
     }
-    if (new Set(sources.map((item) => JSON.stringify(item.parts || null))).size > 1) {
+    if (new Set(sources.map((item) => item.partsSig)).size > 1) {
       errors.push(`${label}：${from.join('、')} 的附件拆分不同，不能合成`);
     }
     const pick = (key) => (change[key] !== undefined ? String(change[key]).trim() : sources.find((item) => item[key])?.[key]);
@@ -481,49 +645,119 @@ function applyNamingPlan(classification, plan, fieldList) {
       errors.push(`${label}：${from.join('、')} 的填写方式不同，请写明 fill_by`);
     } else if (!FILL_BY_VALUES.has(fillBy)) {
       errors.push(`${label}：fill_by 只能是 ai、manual 或 rule`);
+    } else if (sources.some((item) => item.type === 'part') && fillBy === 'rule') {
+      errors.push(`${label}：附件拆分部分的 fill_by 只能是 ai 或 manual`);
     }
-    const [target, ...rest] = sources;
-    for (const item of rest) {
-      target.candidate_ids.push(...item.candidate_ids);
-      removed.add(item);
+
+    const nextSubject = pick('subject') || sources[0].subject;
+    const nextInstruction = pick('instruction') || '';
+    const flags = { subject: change.subject !== undefined, instruction: change.instruction !== undefined };
+
+    let primaryTopUnit = null;
+    for (const unit of sources) {
+      unit.name = name;
+      unit.subject = nextSubject;
+      unit.fill_by = fillBy;
+      unit.instruction = nextInstruction;
+      written.set(unit, flags);
+      if (unit.type === 'part') {
+        unit.changed = true;
+        continue;
+      }
+      if (!primaryTopUnit) {
+        primaryTopUnit = unit;
+      } else {
+        primaryTopUnit.field.candidate_ids.push(...unit.field.candidate_ids);
+        removedFields.add(unit.field);
+      }
     }
-    target.name = name;
-    target.subject = pick('subject') || target.subject;
-    target.fill_by = fillBy;
-    const instruction = pick('instruction');
-    if (instruction) target.instruction = instruction;
-    else delete target.instruction;
-    written.set(target, { subject: change.subject !== undefined, instruction: change.instruction !== undefined });
   });
-  // 处理后同名即同一字段（命名标准下名称唯一确定应填写的信息），由程序合成；类型、附件拆分或填写方式不同则不能合成。
-  const next = [];
-  const byFinalName = new Map();
-  const reported = new Set();
-  for (const item of fields) {
-    if (removed.has(item)) continue;
-    const same = byFinalName.get(item.name);
-    if (!same) {
-      byFinalName.set(item.name, item);
-      next.push(item);
-      continue;
+
+  // 检查同一处附件拆分内各部分是否被改成了重名。
+  for (const { field, partUnits } of splitRecords) {
+    const seen = new Set();
+    const duplicated = new Set();
+    for (const unit of partUnits) {
+      if (seen.has(unit.name)) duplicated.add(unit.name);
+      seen.add(unit.name);
     }
-    const mismatch = kindOf.get(same) !== kindOf.get(item) || JSON.stringify(same.parts || null) !== JSON.stringify(item.parts || null)
-      ? '类型或附件拆分不同，不能合成，请改用能区分的名称'
-      : same.fill_by !== item.fill_by ? '填写方式不同，请写在同一项的 from 中并写明 fill_by' : '';
-    if (mismatch) {
-      if (!reported.has(item.name)) errors.push(`处理后有多个字段都叫“${item.name}”，但${mismatch}`);
-      reported.add(item.name);
-      next.push(item);
-      continue;
-    }
-    same.candidate_ids.push(...item.candidate_ids);
-    for (const key of ['subject', 'instruction']) {
-      if (!written.get(item)?.[key] || written.get(same)?.[key]) continue;
-      if (item[key]) same[key] = item[key];
-      else if (key === 'instruction') delete same.instruction;
+    if (duplicated.size) {
+      errors.push(`同一附件位置（${field.name}）的拆分部分不能同名：${[...duplicated].join('、')}`);
     }
   }
-  const grouped = next.filter((item) => /〔第\d+组(之\d+)?〕$/.test(item.name)).map((item) => item.name);
+
+  // 处理后同名即同一字段：校验类型、拆分签名和填写方式一致，并统一对齐主体和说明，合并同名普通字段的位置。
+  const byFinalName = new Map();
+  const reported = new Set();
+  for (const unit of allUnits) {
+    if (unit.type !== 'part' && removedFields.has(unit.field)) continue;
+    const group = byFinalName.get(unit.name);
+    if (!group) {
+      byFinalName.set(unit.name, { primary: unit, topUnit: unit.type !== 'part' ? unit : null, units: [unit] });
+      continue;
+    }
+    const { primary } = group;
+    const mismatch = primary.kind !== unit.kind || primary.partsSig !== unit.partsSig
+      ? '类型或附件拆分不同，不能合成，请改用能区分的名称'
+      : primary.fill_by !== unit.fill_by ? '填写方式不同，请写在同一项的 from 中并写明 fill_by' : '';
+    if (mismatch) {
+      if (!reported.has(unit.name)) errors.push(`处理后有多个字段都叫“${unit.name}”，但${mismatch}`);
+      reported.add(unit.name);
+      continue;
+    }
+    group.units.push(unit);
+    for (const key of ['subject', 'instruction']) {
+      if (!written.get(unit)?.[key] || written.get(primary)?.[key]) continue;
+      primary[key] = unit[key];
+      written.set(primary, { ...written.get(primary), [key]: true });
+    }
+    if (unit.type !== 'part') {
+      if (!group.topUnit) {
+        group.topUnit = unit;
+      } else {
+        group.topUnit.field.candidate_ids.push(...unit.field.candidate_ids);
+        removedFields.add(unit.field);
+      }
+    }
+  }
+
+  // 将对齐后的最终属性写回普通字段和有变动的附件拆分子项。
+  for (const { primary, units } of byFinalName.values()) {
+    for (const unit of units) {
+      if (unit.type === 'part') {
+        if (unit.name !== primary.name || unit.subject !== primary.subject || unit.fill_by !== primary.fill_by || unit.instruction !== primary.instruction) {
+          unit.changed = true;
+        }
+        unit.name = primary.name;
+        unit.subject = primary.subject;
+        unit.fill_by = primary.fill_by;
+        unit.instruction = primary.instruction;
+      } else {
+        unit.field.name = primary.name;
+        unit.field.subject = primary.subject;
+        unit.field.fill_by = primary.fill_by;
+        if (primary.instruction) unit.field.instruction = primary.instruction;
+        else delete unit.field.instruction;
+      }
+    }
+  }
+
+  for (const { field, partUnits } of splitRecords) {
+    if (!partUnits.some((unit) => unit.changed)) continue;
+    if (field.instruction && partUnits.some((unit) => !unit.instruction)) {
+      delete field.instruction;
+    }
+    field.parts = partUnits.map((unit) => buildCompactPart(field, unit));
+  }
+
+  const next = fields.filter((item) => !removedFields.has(item));
+  if (splitRecords.length) disambiguateSplitContainerNames(next);
+
+  const activeNames = [
+    ...next.filter((item) => !Array.isArray(item.parts)).map((item) => item.name),
+    ...next.filter((item) => Array.isArray(item.parts)).flatMap((item) => [item.name, ...item.parts.map((part) => part.name)]),
+  ];
+  const grouped = activeNames.filter((name) => /〔第\d+组(之\d+)?〕$/.test(name));
   if (grouped.length) errors.push(`这些字段仍带组号，必须处理：${[...new Set(grouped)].join('、')}`);
   return { classification: { ...classification, fields: next }, errors };
 }
@@ -835,6 +1069,7 @@ async function runTemplateExtractionTask({
   const templateDir = path.dirname(workspaceStore.getBidTemplatePath());
   const groupRoot = path.join(templateDir, GROUP_OUTPUT_DIR);
   const workSourcesDir = path.join(templateDir, 'bid-template-work-sources');
+  const finalClassificationPath = path.join(templateDir, 'bid-template-final-classification.json');
   let workSourceRelPaths = null;
   let workSourceAbsPaths = [];
   const ensureWorkSourceCopies = () => {
@@ -1108,9 +1343,11 @@ async function runTemplateExtractionTask({
         signal,
       });
       step(3, '写入投标模版');
+      fs.mkdirSync(templateDir, { recursive: true });
+      fs.writeFileSync(finalClassificationPath, `${JSON.stringify(finalClassification, null, 2)}\n`, 'utf8');
       const writeFinalTemplate = () => applyTemplateClassification({
         openXmlHelperService,
-        selections: finalClassification,
+        selections: JSON.parse(fs.readFileSync(finalClassificationPath, 'utf8')),
         input: workspaceStore.getBidTemplateSourceRelativePath(),
         output: workspaceStore.getBidTemplateRelativePath(),
         fieldsOutput: workspaceStore.getBidTemplateFieldsRelativePath(),
@@ -1122,7 +1359,10 @@ async function runTemplateExtractionTask({
           stage: '写入最终投标模版',
           goal: '按统稿后的完整分类将全部字段写入最终投标模版 Word 与字段清单',
           work: writeFinalTemplate,
-          getEditableFiles: () => (fs.existsSync(workspaceStore.getBidTemplateSourcePath()) ? [workspaceStore.getBidTemplateSourcePath()] : []),
+          getEditableFiles: () => [
+            finalClassificationPath,
+            workspaceStore.getBidTemplateSourcePath(),
+          ].filter((filePath) => fs.existsSync(filePath)),
           signal,
           notify: notifyDiagnosis,
         });
@@ -1135,6 +1375,7 @@ async function runTemplateExtractionTask({
       break;
     }
   } finally {
+    fs.rmSync(finalClassificationPath, { force: true });
     fs.rmSync(groupRoot, { recursive: true, force: true });
     fs.rmSync(workSourcesDir, { recursive: true, force: true });
   }

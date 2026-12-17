@@ -4558,6 +4558,12 @@
   border-color: rgba(33, 116, 253, 0.16);
 }
 
+.outline-content-mode-badge.is-engineering-appendix {
+  color: #0f766e;
+  background: rgba(13, 148, 136, 0.1);
+  border-color: rgba(13, 148, 136, 0.22);
+}
+
 .outline-content-mode-badge.is-template-fill,
 .outline-content-mode-badge.is-rule-page,
 .outline-content-mode-badge.is-directory-generate,

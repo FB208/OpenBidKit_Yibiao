@@ -579,7 +579,6 @@ async function runRulePageCompileTask({ agentService, workspaceStore, credential
   const plan = workspaceStore.loadTechnicalPlan();
   const outline = plan.outlineData?.outline;
   if (!hasRulePageChapters(workspaceStore, outline)) throw new Error('当前目录没有需要编制的规则和页码小节');
-  const hasAiLeaves = collectOutlineLeaves(outline).some(({ item }) => item.content_mode === 'ai-generate');
   workspaceStore.resetRulePageTables();
   agentService.deletePersistentTask(RULE_PAGE_AGENT_TASK_KEY);
   workspaceStore.ensureBidTemplateBlank();
@@ -595,7 +594,7 @@ async function runRulePageCompileTask({ agentService, workspaceStore, credential
       agentService, workspaceStore, credentialLibraryService, openXmlHelperService,
       inputs: {
         bidKeyInfoText: formatBidKeyInfoForPrompt(plan.outlineData?.project_overview || plan.projectOverview, formatBidAnalysisFactsForPrompt(plan)),
-        globalFactsText: hasAiLeaves ? formatGlobalFactsForPrompt(plan.globalFacts || []) : '',
+        globalFactsText: formatGlobalFactsForPrompt(plan.globalFacts || []),
       },
       state,
       primarySession: true,

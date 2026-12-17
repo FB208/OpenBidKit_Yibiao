@@ -14,6 +14,7 @@ const { INFOGRAPHIC_ICON_KEYS } = require('../resources/coding-render/infographi
 const AI_IMAGE_STYLE_OPTIONS = Object.entries(AI_IMAGE_STYLES).map(([key, { label, usage }]) => `${key}=${label}（${usage}）`).join('；');
 const SVG_MODE_EXTENSIONS = { infographic: '.infographic', diagram: '.svg', anatomy: '.iso.js' };
 const INFOGRAPHIC_ICON_LIST = INFOGRAPHIC_ICON_KEYS.join('、');
+const IMAGE_SOURCE_MAP_FILE = '图片/源码映射.json';
 
 // Agent 的源码路径和正文图片引用均限定为当前工作区内的相对路径。
 function resolveImageWorkspaceFile(workspaceDir, file) {
@@ -94,14 +95,15 @@ function imageReferenceEdit(html, image, assetRef) {
   return { start: offset, end: offset, newText: ` ${text}` };
 }
 
-// 并发源码模型只处理当前图片；HTML 与 SVG 三子引擎均按正文画框固定设计尺寸出图。
-function buildImageSourcePrompt(kind, frameSize, svgMode = 'diagram') {
+// 并发源码模型只处理当前图片；HTML 与 SVG 三子引擎均按正文画框固定设计尺寸出图，专项阶段可追加指南约束。
+function buildImageSourcePrompt(kind, frameSize, svgMode = 'diagram', imagePromptAppendix = '') {
+  const withAppendix = text => (String(imagePromptAppendix || '').trim() ? `${text}\n\n${String(imagePromptAppendix).trim()}` : text);
   const height = { square: 1240, wide: 827, tall: 1653, panorama: 698 }[frameSize];
   if (!height) throw new Error(`${kind.toUpperCase()} 配图必须提供合法的 frame_size：square、wide、tall 或 panorama`);
   const common = '你负责生成投标文件中一张独立配图的源码。只返回源码，不输出 Markdown 围栏或解释。仅使用本次请求提供的内容和数据，不虚构具体数值、型号、品牌或承诺；你没有检索、文件写入或渲染工具，不负责正文编排、生成其他图片或回填正文。';
   if (kind === 'svg') {
     if (svgMode === 'infographic') {
-      return `${common}
+      return withAppendix(`${common}
 生成纯 AntV Infographic 缩进 DSL 源码（严禁输出 HTML、SVG 标签、CSS 或 Markdown 代码围栏）。当前画框比例为 ${frameSize}（1240×${height}），程序由本地离线 AntV Infographic 引擎自动排版并按 2 倍像素输出。
 语法规则：
 1. 第一行必须为 "infographic <模板名>"，模板名严格从下方精选列表中任选一个最契合内容与画框比例的模板，严禁自造模板名。
@@ -137,10 +139,10 @@ data
       icon search
     - label 整改闭环
       desc 根因分析并固化预防改进措施
-      icon check`;
+      icon check`);
     }
     if (svgMode === 'anatomy') {
-      return `${common}
+      return withAppendix(`${common}
 生成一段纯 JavaScript 构图脚本函数体（严禁写 import/export、严禁 Markdown 围栏）。程序会将你的脚本包裹在 (function(kit, width, height) { ... }) 中本地执行，当前 width=1240、height=${height}（画框比例 ${frameSize}），你必须通过 return kit.bidFigureSvg(...) 返回完整亮色 3D 等轴测工程图 <svg> 字符串。
 
 可用 kit 核心 API（内置 3D 等轴测数学投影引擎，坐标系 x 向右前、y 向左前、z 向上）：
@@ -193,9 +195,9 @@ return kit.bidFigureSvg({
   subtitle: '分区作业与主通道隔离管控',
   body, overlays,
   legend: [{ tint: 'blue', label: '核心机房' }, { tint: 'green', label: '调试区' }, { tint: 'amber', label: '配电备件' }],
-});`;
+});`);
     }
-    return `${common}
+    return withAppendix(`${common}
 生成完整独立的出版级蓝图风纯 SVG 文档，根节点必须是 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 ${height}" width="1240" height="${height}">…</svg>；不输出 HTML/body 外壳，不使用 <script>、外部字体或网络图片。
 画布比例为 ${frameSize}，固定坐标系为 1240×${height}，四周留约 40px 安全边距（内容集中在 x: 40..1200、y: 40..${height - 40}），程序按 2 倍像素输出。有效图形应均衡铺满主体空间，避免底部或四周大片留白。
 
@@ -204,13 +206,13 @@ return kit.bidFigureSvg({
 2. 信息密度与精炼：主节点建议 ≤ 9 个、主要连线 ≤ 12 条；每个节点只放精炼标题 + 最多 1 行简短副标（不把大段清单堆进一个方框）。严禁使用仅含标题的等大空白矩形网格敷衍绘图。
 3. 严格正交圆角连线 + 白底胶囊线标：非同轴节点必须走带圆角（r=8）的水平/垂直正交折线，禁止斜线随意穿越节点；平行连线间距 ≥ 12px；连线箭头使用 <marker> 定义。凡是放在连线上或跨线的文字说明（如“通过”“退回整改”“心跳上报”），必须先在文字正下方垫一个不透明白色圆角矩形（<rect fill="#ffffff" stroke="#cbd5e1" rx="6"/>），严禁裸字压线！
 4. 严格四层 Z-order 绘制顺序：源码必须严格按 <g id="layer-bg">（白底、分区浅底与标题）→ <g id="layer-links">（所有连线与箭头）→ <g id="layer-nodes">（所有实体节点框）→ <g id="layer-labels">（白底胶囊与全部文字）分层排列，从结构上杜绝线条穿字、矩形盖字。
-5. 硬性中文容器宽度公式：盛放文字的 <rect> 宽度必须 ≥ 单行最长字符数 × 字号 × 1.35 + 48，上下内边距 ≥ 24px；字体使用 font-family="Microsoft YaHei, PingFang SC, Noto Sans SC, sans-serif"，正文与节点字号 ≥ 22px，主标题 32～36px，长文本用 <tspan> 手动换行且行距 ≥ 字号 × 1.35，保证所有文字绝不顶破边框、不重叠、不越界。`;
+5. 硬性中文容器宽度公式：盛放文字的 <rect> 宽度必须 ≥ 单行最长字符数 × 字号 × 1.35 + 48，上下内边距 ≥ 24px；字体使用 font-family="Microsoft YaHei, PingFang SC, Noto Sans SC, sans-serif"，正文与节点字号 ≥ 22px，主标题 32～36px，长文本用 <tspan> 手动换行且行距 ≥ 字号 × 1.35，保证所有文字绝不顶破边框、不重叠、不越界。`);
   }
-  return `${common}
+  return withAppendix(`${common}
 生成完整独立 HTML 文档，用于排版类与数据统计图表类配图（如甘特图、时间轴图、界面原型图、热力图、散点图、瀑布图、箱线图、仪表图等），可用 HTML/CSS 与内嵌图表图形，不受正文受限 HTML 标签限制；不使用脚本、外部资源或网络依赖。
 画布比例为 ${frameSize}，固定设计尺寸为1240×${height}px，以 body 为画布，宽高包含程序统一设置的四周40px内边距，内部可用区域为1160×${height - 80}px；程序按2倍像素输出。保持 body 的 Flex/Grid 布局，不额外包一层画布或重复添加外层边距。
 采用正式简洁的配色、清晰层次、统一字体和线条，正文及节点文字不小于24px。标题和主体共同利用可用空间，主体用 Flex/Grid 分配剩余高度，卡片、节点及图形均衡分布，不在底部留下大块空白。
-内容不得侵入边距或超出画布，不通过无意义文字、拉伸图形、仅含标题的空卡片或整体缩小内容填满版面，不用隐藏溢出来掩盖裁切。`;
+内容不得侵入边距或超出画布，不通过无意义文字、拉伸图形、仅含标题的空卡片或整体缩小内容填满版面，不用隐藏溢出来掩盖裁切。`);
 }
 
 // 图片与独立源码均保存在当前工作区；源码生成使用文本队列，转图复用本地 Coding 转图并发队列。
@@ -222,11 +224,34 @@ function imageToolNames(kinds) {
     ...['html', 'svg'].filter(kind => kinds.includes(kind)).map(kind => `render-${kind}-image`)];
 }
 
-// imageKinds 为已开启的生成方式：只注册对应的生成和转图工具，描述、清单统计和任务校验也只覆盖这些方式。
-function createContentGenerationImageTools({ aiService, signal, localImageRenderService, onActivity, codingImageOptimization = false, imageKinds = [], sections = [], getSections = () => sections, beforeApply = () => {}, failTask = () => {}, taskDir = TASK_DIR, listDir = LIST_DIR, resourceWorkspaceDir }, { Type, workspaceDir: taskWorkspaceDir }) {
+// registerImageKinds 控制会话启动时注册的工具集合；getImageConfig 支持在普通正文阶段与专项指南阶段之间动态切换生效的生成方式和源码附加规则。
+function createContentGenerationImageTools({
+  aiService, signal, localImageRenderService, onActivity, codingImageOptimization = false,
+  imageKinds = [], registerImageKinds = imageKinds, imagePromptAppendix = '',
+  getImageConfig = () => ({ imageKinds, imagePromptAppendix }),
+  sections = [], getSections = () => sections, beforeApply = () => {}, failTask = () => {},
+  taskDir = TASK_DIR, listDir = LIST_DIR, resourceWorkspaceDir,
+}, { Type, workspaceDir: taskWorkspaceDir }) {
   // 调整会话把任务清单留在自己的工作区，正文、图片和源码保留正式资源根。
   const workspaceDir = resourceWorkspaceDir || taskWorkspaceDir;
-  const generations = allowedImageGenerations(imageKinds);
+  const activeConfig = () => {
+    const config = getImageConfig() || {};
+    const kinds = Array.isArray(config.imageKinds) ? config.imageKinds : imageKinds;
+    return {
+      kinds,
+      generations: allowedImageGenerations(kinds),
+      promptAppendix: config.imagePromptAppendix ?? imagePromptAppendix,
+    };
+  };
+  // 记录图片产物与对应 Coding 源码文件的精确关联，供专项校验按实际引用图片定位源码。
+  function recordImageSourceMapping(assetRef, sourceFile) {
+    if (!assetRef || !sourceFile) return;
+    const mapPath = path.join(workspaceDir, IMAGE_SOURCE_MAP_FILE);
+    fs.mkdirSync(path.dirname(mapPath), { recursive: true });
+    const current = fs.existsSync(mapPath) ? JSON.parse(fs.readFileSync(mapPath, 'utf8')) : {};
+    current[assetRef] = sourceFile;
+    fs.writeFileSync(mapPath, JSON.stringify(current, null, 2), 'utf8');
+  }
   // 进度只发给业务程序，不增加模型上下文或工具调用；已有图片跳过的项按完成展示。
   const report = (step, label, items, extra = {}) => onActivity?.({ progress: { step, label, unit: '张', items, ...extra } });
   const imageProgress = result => ({ id: result.image_id, status: result.status === 'skipped' ? 'success' : result.status || 'rendering', kind: result.kind,
@@ -258,6 +283,7 @@ function createContentGenerationImageTools({ aiService, signal, localImageRender
         groups.get(id).push(item);
       } catch (error) { results.set(item.image_id, { image_id: item.image_id, status: 'error', error: error.message }); }
     }
+    const { generations } = activeConfig();
     for (const [id, group] of groups) {
       combinedSignal?.throwIfAborted();
       try {
@@ -291,6 +317,7 @@ function createContentGenerationImageTools({ aiService, signal, localImageRender
 
   // 生成前读取最新正文确认图片位置，记录原引用供成功后回填及跳过已完成图片；找不到的图片不请求模型。
   function readImageReferences(images) {
+    const { generations } = activeConfig();
     const targets = getTargets();
     const references = new Map();
     const errors = new Map();
@@ -309,6 +336,7 @@ function createContentGenerationImageTools({ aiService, signal, localImageRender
   // 已有有效图片视为完成，重复提交同一任务文件不重新生成；regenerate 明确要求替换，原方案图片始终复用。
   // 所用生成方式已关闭的已有图片只复用，不重新生成，避免改用其他方式悄悄替换。
   function completedImage(current, image) {
+    const { generations } = activeConfig();
     if (current.reused_original && !current.asset_exists) throw new Error('原方案图片不重新生成，请修复原图引用');
     if (image.regenerate && !current.reused_original && !generations.has(current.generation)) throw new Error('该图片只能复用，不能重新生成');
     return current.asset_exists && (current.reused_original || !image.regenerate);
@@ -335,8 +363,10 @@ function createContentGenerationImageTools({ aiService, signal, localImageRender
     combinedSignal.throwIfAborted();
     // 转图结果落盘前压缩，Word 转换和格式自检直接使用压缩后的图片。
     const compressed = compressGeneratedImage(rendered.buffer, 'png');
+    const assetRef = saveImage(compressed.buffer, `.${compressed.extension}`);
+    recordImageSourceMapping(assetRef, result.source_file);
     Object.assign(result, {
-      asset_ref: saveImage(compressed.buffer, `.${compressed.extension}`), width: compressed.width, height: compressed.height,
+      asset_ref: assetRef, width: compressed.width, height: compressed.height,
       layout_issues: rendered.layout_issues,
       status: rendered.layout_issues?.length ? 'needs_repair' : 'success',
     });
@@ -402,12 +432,12 @@ function createContentGenerationImageTools({ aiService, signal, localImageRender
   const listFile = `${listDir}/正文图片清单.json`;
   const taskFile = key => taskFilePath(key, taskDir);
   const skipNote = '对应图片已有有效引用时自动跳过，重复提交同一任务文件不会重新生成；需要替换已有图片时该项加 "regenerate": true，原方案图片不重新生成。';
-  const hasAi = imageKinds.includes('ai');
-  const hasSvg = imageKinds.includes('svg');
-  const sourceKinds = ['html', 'svg'].filter(kind => imageKinds.includes(kind));
+  const hasAi = registerImageKinds.includes('ai');
+  const hasSvg = registerImageKinds.includes('svg');
+  const sourceKinds = ['html', 'svg'].filter(kind => registerImageKinds.includes(kind));
   const sourceLabel = sourceKinds.map(kind => kind.toUpperCase()).join('/');
   const generateDescription = [
-    `读取 ${taskFile('images')} 中的全部图片任务并提交生成，格式为 {"images":[{"image_id":"清单标识","kind":"${imageKindList(imageKinds)}","prompt":"…"}]}。image_id 原样使用正文图片清单标识，文件内唯一；kind 为 ${imageKindList(imageKinds)}${imageKinds.length > 1 ? ' 之一' : ''}。`,
+    `读取 ${taskFile('images')} 中的全部图片任务并提交生成，格式为 {"images":[{"image_id":"清单标识","kind":"${imageKindList(registerImageKinds)}","prompt":"…"}]}。image_id 原样使用正文图片清单标识，文件内唯一；kind 须属于当前阶段允许的配图方式。`,
     hasAi ? `AI 项 prompt 按主体、可见元素、视角景别与构图、环境光线依次正向描述画面，写出区分本图的具体视觉元素，保留与正文画框一致的宽高比例及构图方向；画面形式由 style 决定，不写冲突的风格描述，品牌、水印和无关文字的限制由程序统一追加，无须重复罗列。AI 项必填 size：逐图依据正文 data-yb-size 选择对应比例的具体尺寸，square=1:1、wide=3:2、tall=3:4、panorama=16:9，当前金龙 gpt-image-2-1k 的 tall 使用 768x1024，不得传画框名称或省略尺寸；必填 style，按该图 template 中注明的画面形式选择：${AI_IMAGE_STYLE_OPTIONS}；可选 title 为简短图名。` : '',
     sourceKinds.length ? `${sourceLabel} 项必填 frame_size（与正文 figure 的 data-yb-size 一致）${hasSvg ? '；SVG 项另必填 svg_mode（按配图类型对照表.md 中 svg: 后的子模式填写 infographic、diagram 或 anatomy：infographic=AntV信息图DSL，diagram=出版级蓝图纯SVG，anatomy=iso-kit 3D等轴测工程图脚本）' : ''}，prompt 写明图片类型、表达目的、主要对象/分区/节点及其空间或逻辑关系、准确内容和数据，保留与正文画框一致的宽高比例及构图方向，不只给文件路径或要求模型检索。` : '',
     `${skipNote}${TASK_FILE_WRITING}`,
@@ -424,6 +454,7 @@ function createContentGenerationImageTools({ aiService, signal, localImageRender
     async execute(_callId, { section_ids }, toolSignal) {
       const combinedSignal = AbortSignal.any([signal, toolSignal].filter(Boolean));
       combinedSignal.throwIfAborted();
+      const { generations } = activeConfig();
       const targets = getTargets();
       report('image-list', '正在整理正文图片清单', (section_ids || [...targets.keys()]).map(id => ({ id, status: 'running' })), { unit: '节' });
       const parsed = [];
@@ -477,12 +508,14 @@ function createContentGenerationImageTools({ aiService, signal, localImageRender
       report('image-apply', '正在回填图片地址', ordered.map(item => ({ id: item.image_id, status: item.status })));
       return toolResult({ results: ordered }, compactResults(ordered));
     },
-  }, ...(imageKinds.length ? [{
+  }, ...(registerImageKinds.length ? [{
     name: 'generate-section-images', label: '批量生成正文图片', executionMode: 'sequential',
     description: generateDescription,
     parameters: Type.Object({}, { additionalProperties: false }),
     async execute(_callId, _params, toolSignal, onUpdate) {
-      const { images } = readTaskFile(taskWorkspaceDir, 'images', taskDir, imageKinds);
+      const { kinds: currentKinds, promptAppendix } = activeConfig();
+      if (!currentKinds.length) throw new Error('当前阶段未开启图片生成');
+      const { images } = readTaskFile(taskWorkspaceDir, 'images', taskDir, currentKinds);
       return runImageBatch(images, toolSignal, onUpdate, async (image, result, combinedSignal) => {
         const { image_id, kind, prompt, frame_size, svg_mode } = image;
         if (kind === 'ai') {
@@ -495,7 +528,7 @@ function createContentGenerationImageTools({ aiService, signal, localImageRender
           const extractKind = kind === 'svg' ? svg_mode : kind;
           const response = await aiService.chat({
             signal: combinedSignal, logTitle: `Agent 配图源码-${kind === 'svg' ? `svg-${svg_mode}` : kind}-${image_id}`,
-            messages: [{ role: 'system', content: buildImageSourcePrompt(kind, frame_size, svg_mode) }, { role: 'user', content: prompt }],
+            messages: [{ role: 'system', content: buildImageSourcePrompt(kind, frame_size, svg_mode, promptAppendix) }, { role: 'user', content: prompt }],
           });
           combinedSignal.throwIfAborted();
           const source = extractAiSource(response, extractKind);
@@ -513,6 +546,8 @@ function createContentGenerationImageTools({ aiService, signal, localImageRender
     parameters: Type.Object({}, { additionalProperties: false }),
     // 修复时只重新渲染已有源码，复用与首次生成相同的结果和取消处理。
     async execute(_callId, _params, toolSignal, onUpdate) {
+      const { kinds: currentKinds } = activeConfig();
+      if (!currentKinds.includes(kind)) throw new Error(`当前阶段未开启 ${kind.toUpperCase()} 转图`);
       const { images } = readTaskFile(taskWorkspaceDir, kind === 'html' ? 'renderHtml' : 'renderSvg', taskDir);
       return runImageBatch(images.map(image => ({ ...image, kind })), toolSignal, onUpdate,
         async (_image, result, combinedSignal) => renderImage(result, combinedSignal));
@@ -523,4 +558,4 @@ function createContentGenerationImageTools({ aiService, signal, localImageRender
   })) : tools;
 }
 
-module.exports = { createContentGenerationImageTools, validateContentImageReferences, imageToolNames };
+module.exports = { IMAGE_SOURCE_MAP_FILE, createContentGenerationImageTools, validateContentImageReferences, imageToolNames };

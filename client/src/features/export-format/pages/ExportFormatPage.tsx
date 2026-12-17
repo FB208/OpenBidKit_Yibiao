@@ -29,6 +29,7 @@ import type {
   TableStyleConfig,
   ExportTemplateRecord,
 } from '../../../shared/types/exportFormat';
+import { isHtmlBodyContentMode } from '../../../shared/types';
 import {
   ALIGNMENT_OPTIONS,
   BODY_LINE_SPACING_OPTIONS,
@@ -113,9 +114,9 @@ function collectLeafItems(items: OutlineItem[]): OutlineItem[] {
   return items.flatMap((item) => item.children?.length ? collectLeafItems(item.children) : [item]);
 }
 
-/** AI 小节正文保存在 Agent 工作区，按生成状态判断；其他小节按目录正文判断。 */
+/** HTML 正文小节保存在 Agent 工作区，按生成状态判断；其他小节按目录正文判断。 */
 function hasGeneratedContent(items: OutlineItem[], sections: Record<string, { status: string }>) {
-  return collectLeafItems(items).some((item) => item.content_mode === 'ai-generate'
+  return collectLeafItems(items).some((item) => isHtmlBodyContentMode(item.content_mode)
     ? sections[item.id]?.status === 'success'
     : String(item.content || '').trim());
 }

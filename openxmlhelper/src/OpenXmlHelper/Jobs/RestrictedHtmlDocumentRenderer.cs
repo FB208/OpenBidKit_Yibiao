@@ -1335,7 +1335,19 @@ static class RestrictedHtmlDocumentRenderer
         }
     }
 
-    /// <summary>覆盖 HTML 转换器的默认表格轮廓，使用模板配置。</summary>
+    /// <summary>计算表格展开合并单元格后的逻辑列数。</summary>
+    static int GetTableLogicalColumnCount(Wp.Table table)
+    {
+        var gridCols = table.GetFirstChild<Wp.TableGrid>()?.Elements<Wp.GridColumn>().Count() ?? 0;
+        var rowCols = table.Elements<Wp.TableRow>()
+            .Select(row => row.Elements<Wp.TableCell>()
+                .Sum(cell => Math.Max(1, cell.TableCellProperties?.GridSpan?.Val?.Value ?? 1)))
+            .DefaultIfEmpty(0)
+            .Max();
+        return Math.Max(gridCols, rowCols);
+    }
+
+    /// <summary>覆盖 HTML 转换器的默认表格轮廓，使用模板配置；逻辑列数 ≥ 8 列的宽表自动将单元格左右内边距收窄为 2pt（不改变字号）。</summary>
     static void ApplyTableProperties(Wp.Table table, FormatReader format)
     {
         var style = format.Section("table");
@@ -1365,11 +1377,14 @@ static class RestrictedHtmlDocumentRenderer
         });
 
         var padding = Math.Max(0, (int)Math.Round(format.Number(style, "cell_padding_pt", 6) * 20));
+        var horizontalPadding = GetTableLogicalColumnCount(table) >= 8
+            ? Math.Min(padding, (int)Math.Round(2 * 20.0))
+            : padding;
         properties.AppendChild(new Wp.TableCellMarginDefault(
             new Wp.TopMargin { Width = padding.ToString(CultureInfo.InvariantCulture), Type = Wp.TableWidthUnitValues.Dxa },
-            new Wp.TableCellLeftMargin { Width = (short)Math.Min(short.MaxValue, padding), Type = Wp.TableWidthValues.Dxa },
+            new Wp.TableCellLeftMargin { Width = (short)Math.Min(short.MaxValue, horizontalPadding), Type = Wp.TableWidthValues.Dxa },
             new Wp.BottomMargin { Width = padding.ToString(CultureInfo.InvariantCulture), Type = Wp.TableWidthUnitValues.Dxa },
-            new Wp.TableCellRightMargin { Width = (short)Math.Min(short.MaxValue, padding), Type = Wp.TableWidthValues.Dxa }));
+            new Wp.TableCellRightMargin { Width = (short)Math.Min(short.MaxValue, horizontalPadding), Type = Wp.TableWidthValues.Dxa }));
     }
 
     /// <summary>应用表头、首列或普通单元格的独立样式。</summary>

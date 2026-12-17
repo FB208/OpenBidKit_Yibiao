@@ -29,7 +29,6 @@ function registerTechnicalPlanIpc({ technicalPlanStore, taskService, agentServic
   ipcMain.handle('technical-plan:read-tender-source-markdown', (_event, sourceId) => technicalPlanStore.readTenderSourceMarkdown(sourceId));
   ipcMain.handle('technical-plan:update-step', (_event, step) => technicalPlanStore.updateStep(step));
   ipcMain.handle('technical-plan:save-bid-analysis-config', (_event, payload) => technicalPlanStore.saveBidAnalysisConfig(payload));
-  ipcMain.handle('technical-plan:save-outline-selection', (_event, payload) => technicalPlanStore.saveOutlineSelection(payload));
   ipcMain.handle('technical-plan:save-outline', (_event, outlineData) => {
     taskService.assertDocumentMutationIdle();
     return technicalPlanStore.saveOutline(outlineData);
@@ -47,7 +46,7 @@ function registerTechnicalPlanIpc({ technicalPlanStore, taskService, agentServic
   ipcMain.handle('technical-plan:open-bid-template', async () => {
     const filePath = technicalPlanStore.getBidTemplatePath?.();
     if (!filePath || !technicalPlanStore.hasBidTemplate?.()) {
-      return { success: false, message: '还没有投标模版，请先确认一级目录' };
+      return { success: false, message: '还没有投标模版，请先生成目录' };
     }
     const errorMessage = await shell.openPath(filePath);
     if (errorMessage) {

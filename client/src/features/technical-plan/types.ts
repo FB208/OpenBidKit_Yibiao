@@ -1,4 +1,4 @@
-import type { ExportTemplateScope, OutlineContentMode, TechnicalPlanOutlineData as OutlineData, OutlineExpansionMode, OutlineMode, OutlineRuleBasis, OutlineWordControlOptions } from '../../shared/types';
+import type { ExportTemplateScope, OutlineContentMode, TechnicalPlanOutlineData as OutlineData, OutlineExpansionMode, OutlineMode, OutlineWordControlOptions } from '../../shared/types';
 
 export type TechnicalPlanStep = 'document-analysis' | 'generation-settings' | 'bid-analysis' | 'outline-generation' | 'global-facts' | 'content-edit' | 'expand';
 export type BidAnalysisMode = 'key' | 'full' | 'custom';
@@ -20,10 +20,9 @@ export type BidSectionExtractionStatus = 'idle' | 'running' | 'success' | 'error
 export type BackgroundTaskType = 'bid-section-extraction' | 'bid-analysis' | 'outline-generation' | 'outline-adjustment' | 'bid-template-extraction' | 'rule-page-compile' | 'global-facts-generation' | 'global-facts-adjustment' | 'content-generation' | 'bid-document-adjustment';
 export type BackgroundTaskStatus = 'running' | 'pausing' | 'paused' | 'success' | 'error';
 export type ContentGenerationSectionStatus = 'idle' | 'running' | 'success' | 'error';
-export type ContentGenerationPhase = 'planning' | 'restoring' | 'generating' | 'sections-completed' | 'word-converting' | 'word-completed' | 'auditing' | 'table-cleaning' | 'layout-checking' | 'business-filling' | 'done';
+export type ContentGenerationPhase = 'planning' | 'restoring' | 'generating' | 'specialized-generating' | 'sections-completed' | 'word-converting' | 'word-completed' | 'auditing' | 'table-cleaning' | 'layout-checking' | 'business-filling' | 'done';
 export type ContentTableRequirement = 'none' | 'light' | 'moderate' | 'heavy';
 export type SaveOutlineReason = 'sort' | 'edit' | 'delete' | 'add-root' | 'add-child' | 'replace';
-export type OutlineAttribute = '通用' | '商务/资信' | '技术' | '其他' | '目录' | '报价' | '业绩';
 export type GlobalFactsMode = 'fabricate' | 'omit' | 'placeholder';
 
 export interface SaveOutlineRequest {
@@ -32,43 +31,11 @@ export interface SaveOutlineRequest {
   affectedNodeIds?: string[];
 }
 
-// 一级目录候选在招标原文中的位置，由 Main 核对后原样回传，Renderer 不使用。
+// 目录节点在招标原文中的位置区间，供后续重新提取投标模版按 ID 查找。
 export interface OutlineSourceRange {
   source?: string;
   start: number;
   end: number;
-}
-
-// 一级目录候选树：attr 只在一级目录上，content_mode 只在叶子上。
-export interface OutlineSelectionItem {
-  id: string;
-  number: string;
-  title: string;
-  description: string;
-  attr?: OutlineAttribute;
-  content_mode?: OutlineContentMode;
-  content_mode_note?: string;
-  rule_basis?: OutlineRuleBasis;
-  post_award?: boolean;
-  source?: OutlineSourceRange;
-  children?: OutlineSelectionItem[];
-}
-
-// 完整投标文件和商务标独立成册的目录依据：招标文件格式章节，或响应文件要求。
-export type OutlineSelectionBasis = 'format-template' | 'response-requirements';
-
-export interface OutlineSelectionState {
-  items: OutlineSelectionItem[];
-  selected_ids: string[];
-  confirmed: boolean;
-  auto_answer_at?: string;
-  basis?: OutlineSelectionBasis;
-}
-
-export interface SaveOutlineSelectionRequest {
-  taskId: string;
-  items: OutlineSelectionItem[];
-  selectedIds: string[];
 }
 
 export type ContentImageQuantity = 0 | 10 | 20 | 30 | 40 | 50 | 60 | 70 | 80 | 90 | 100;
@@ -171,8 +138,8 @@ export interface BackgroundTaskState {
     agent?: {
       task_key: string;
       run_id: string;
-      status: 'created' | 'running' | 'waiting-outline-selection' | 'success' | 'interrupted' | 'error';
-      phase?: 'initial-outline' | 'outline-selection' | 'score-planning' | 'leaf_allocation' | 'children_generation' | 'leaf_adjustment' | 'leaf_final_decision' | 'outline_review_compaction' | 'outline_review' | 'completed' | string;
+      status: 'created' | 'running' | 'success' | 'interrupted' | 'error';
+      phase?: 'initial-outline' | 'score-planning' | 'leaf_allocation' | 'children_generation' | 'leaf_adjustment' | 'leaf_final_decision' | 'outline_review_compaction' | 'outline_review' | 'completed' | string;
       agent_connection?: 'idle' | 'running';
       session_file?: string;
       resume_payload?: {
@@ -183,7 +150,7 @@ export interface BackgroundTaskState {
         no_technical_score_mode?: boolean;
       };
     };
-    outline_selection?: OutlineSelectionState;
+    format_sources?: Record<string, OutlineSourceRange>;
     /** 目录生成时并行的投标模版提取；status=error 时目录已保存，模版需在“下一步”时重新提取。 */
     template_agent?: {
       task_key: string;

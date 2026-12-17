@@ -11,7 +11,8 @@ import { generationSettingsTabs, type GenerationSettingsTab } from '../generatio
 import { bidAnalysisTasks, getRequiredBidAnalysisTasks, isMissingBidAnalysisResult, isMissingTechnicalScoreItems } from '../services/bidAnalysisWorkflow';
 import { trackPageView } from '../../../shared/analytics/analytics';
 import { AppDialog, FloatingToolbar, ProgressBar, ToolbarArrowLeftIcon, ToolbarArrowRightIcon, ToolbarDocumentIcon, ToolbarSparkleIcon, useToast } from '../../../shared/ui';
-import type { BackgroundTaskState, BidAnalysisTasks, BidTemplateInspection, BusinessFillReviewSubmission, ContentGenerationOptions, GlobalFactGroupState, GlobalFactsMode, SaveOutlineRequest, SaveOutlineSelectionRequest, TechnicalPlanState, TechnicalPlanStep } from '../types';
+import type { BackgroundTaskState, BidAnalysisTasks, BidTemplateInspection, BusinessFillReviewSubmission, ContentGenerationOptions, GlobalFactGroupState, GlobalFactsMode, SaveOutlineRequest, TechnicalPlanState, TechnicalPlanStep } from '../types';
+import { isHtmlBodyContentMode } from '../../../shared/types';
 import type { TechnicalPlanOutlineData as OutlineData, TechnicalPlanOutlineItem as OutlineItem, OutlineMode, OutlineWordControlOptions, WordExportProgressEvent } from '../../../shared/types';
 import type { ExportTemplateRecord, ExportTemplateScope } from '../../../shared/types/exportFormat';
 import { ExportTemplateEditorDialog } from '../../export-format/pages/ExportFormatPage';
@@ -65,12 +66,6 @@ const stepLabels: Record<TechnicalPlanStep, string> = {
 
 function collectLeafItems(items: OutlineItem[]): OutlineItem[] {
   return items.flatMap((item) => item.children?.length ? collectLeafItems(item.children) : [item]);
-}
-
-// 全局事实只服务 AI 正文的统一口径；目录已生成但没有 AI 小节时跳过该步骤。
-function shouldSkipGlobalFacts(outlineData: OutlineData | null | undefined) {
-  return Boolean(outlineData?.outline?.length)
-    && !collectLeafItems(outlineData?.outline || []).some((item) => item.content_mode === 'ai-generate');
 }
 
 function isOutlineLeafCountOutsideRange(outlineData: OutlineData, options: OutlineWordControlOptions) {
@@ -206,8 +201,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
   const outlineWordControlLeaveResolverRef = useRef<((allowed: boolean) => void) | null>(null);
   const bidTemplateMismatchResolverRef = useRef<((choice: BidTemplateMismatchChoice) => void) | null>(null);
   const shownWordControlWarningTaskIdsRef = useRef(new Set<string>());
-  const skipGlobalFacts = shouldSkipGlobalFacts(state.outlineData);
-  const steps = skipGlobalFacts ? technicalPlanSteps.filter((step) => step !== 'global-facts') : technicalPlanSteps;
+  const steps = technicalPlanSteps;
   const activeIndex = Math.max(0, steps.indexOf(state.step));
   const activeStepNumber = String(activeIndex + 1).padStart(2, '0');
   const requiredBidAnalysisReady = areRequiredBidAnalysisTasksReady(state.bidAnalysisTasks, state.outlineMode);
@@ -234,9 +228,9 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
   const isGlobalFactsAdjusting = state.globalFactsAdjustmentTask?.status === 'running' || state.globalFactsAdjustmentTask?.status === 'pausing';
   const contentTaskStatus = state.contentGenerationTask?.status;
   const isBidTemplateExtracting = state.bidTemplateExtractionTask?.status === 'running' || state.bidTemplateExtractionTask?.status === 'pausing';
-  // AI 正文在会话 HTML 中；已完成记录及生成中保存的进度都需要清空确认。
+  // HTML 正文小节在会话工作区中；已完成记录及生成中保存的进度都需要清空确认。
   const hasGeneratedBody = Boolean(state.contentGenerationTask?.stats?.content?.generation_completed)
-    || collectLeafItems(state.outlineData?.outline || []).some(item => item.content_mode === 'ai-generate' && (
+    || collectLeafItems(state.outlineData?.outline || []).some(item => isHtmlBodyContentMode(item.content_mode) && (
       state.contentGenerationSections?.[item.id]?.status === 'success'
       || Object.hasOwn(state.contentGenerationRuntime?.section_words || {}, item.id)
       || state.contentGenerationRuntime?.html_output?.word_sections.some(section => section.section_id === item.id)
@@ -390,15 +384,6 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
     void window.yibiao?.ui?.setCurrentView({ section: 'technical-plan', step: state.step });
   }, [hydrated, state.originalPlanFile, state.step]);
 
-  // 停在已跳过的全局事实步骤时退回目录生成，避免步骤序号和上一步、下一步错位。
-  useEffect(() => {
-    if (!hydrated || !skipGlobalFacts || state.step !== 'global-facts') return;
-    setState((prev) => ({ ...prev, step: 'outline-generation' }));
-    window.yibiao?.technicalPlan.updateStep('outline-generation').catch((error) => {
-      showToast(error instanceof Error ? error.message : '保存技术方案步骤失败', 'error');
-    });
-  }, [hydrated, setState, showToast, skipGlobalFacts, state.step]);
-
   useEffect(() => {
     if (!hydrated || wordControlWarningDialog) return;
     const currentStepTask = state.step === 'outline-generation'
@@ -476,7 +461,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
           }
         }
       }
-      targetStep = shouldSkipGlobalFacts(finalOutlineData) ? 'content-edit' : 'global-facts';
+      targetStep = 'global-facts';
     }
 
     // 进入生成设置时决定落在哪个页签：默认第一项，从后一步退回时落在最后一项。
@@ -928,10 +913,6 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
     await runAndRefreshTechnicalPlan(() => window.yibiao!.technicalPlan.saveOutline(request));
   };
 
-  const saveOutlineSelection = async (request: SaveOutlineSelectionRequest) => {
-    await window.yibiao?.technicalPlan.saveOutlineSelection(request);
-  };
-
   const saveGenerationOutlineMode = async (outlineMode: TechnicalPlanState['outlineMode']) => {
     const saved = await window.yibiao!.technicalPlan.saveGenerationConfig({ outlineMode });
     setState((prev) => ({ ...prev, outlineMode: saved.outlineMode }));
@@ -1329,7 +1310,6 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
           templateExtractionTask={state.bidTemplateExtractionTask}
           rulePageCompileTask={state.rulePageCompileTask}
           onOutlineSaved={saveOutline}
-          onOutlineSelectionSaved={saveOutlineSelection}
           onSortGuardChange={(guard) => {
             sortGuardRef.current = guard;
           }}

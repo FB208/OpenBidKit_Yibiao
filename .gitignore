@@ -30,6 +30,7 @@ openxmlhelper/**/bin/
 openxmlhelper/**/obj/
 client/vendor/openxml-tools/
 client/vendor/mutool/
+client/vendor/orchestrator/
 
 # 空转诊断资料：构建时从提交导出
 client/vendor/diagnosis-source/

@@ -5,6 +5,7 @@ const { captureExportFailure, readExportFailure, buildExportRepairRequirement } 
 const { createContentGenerationImageTools, imageToolNames } = require('./contentGenerationImageTools.cjs');
 const { resolveImageKinds } = require('./contentImageKinds.cjs');
 const { NATIVE_AGENT_TOOLS } = require('./agent/agentToolEnvironment.cjs');
+const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
 
 // 正文首次生成后的人工要求、小节修改补写和导出修复共用独立持久会话；收尾只刷新实际改动。
 async function runBidDocumentAdjustmentTask({ app, agentService, aiService, workspaceStore, openXmlHelperService,
@@ -47,8 +48,11 @@ async function runBidDocumentAdjustmentTask({ app, agentService, aiService, work
     before = result.snapshot;
     markPending();
   }
-  // 配图方式沿用用户的正文配图设置。
-  const imageKinds = resolveImageKinds(context.plan.contentGenerationOptions);
+  // 配图方式沿用用户的正文配图设置；若目录含工程附表则确保开放 HTML/SVG 本地转图。
+  const baseImageKinds = resolveImageKinds(context.plan.contentGenerationOptions);
+  const imageKinds = context.sections.some(item => item.content_mode === 'engineering-appendix')
+    ? [...new Set([...baseImageKinds, 'html', 'svg'])]
+    : baseImageKinds;
   try {
     // 导出修复不另设诊断：调整会话按失败现场自行定位和修改，结束本轮后由验收实际整本导出。
     // 人工修改与导出修复共用会话，任务类型决定提示中的完成方式和验收目标。
@@ -75,7 +79,7 @@ async function runBidDocumentAdjustmentTask({ app, agentService, aiService, work
       create_tools: toolContext => context.bodyDir ? createContentGenerationImageTools({
         aiService, signal, imageKinds, onActivity: activity, resourceWorkspaceDir: context.bodyDir,
         codingImageOptimization: context.plan.contentGenerationOptions?.codingImageOptimization === true,
-        getSections: () => adjustmentSections(workspaceStore.loadTechnicalPlan().outlineData?.outline).filter(item => item.content_mode === 'ai-generate'),
+        getSections: () => adjustmentSections(workspaceStore.loadTechnicalPlan().outlineData?.outline).filter(item => isHtmlBodyMode(item.content_mode)),
       }, toolContext) : [],
       onSessionStarted() { markPending(); },
       onActivity: activity,

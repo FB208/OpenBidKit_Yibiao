@@ -102,7 +102,7 @@ static class ApplyTemplateFieldsAction
                         {
                             Id = $"f{definitions.Fields.Count + 1:D4}",
                             Name = part.Name,
-                            Subject = item.Selection.Subject,
+                            Subject = part.Subject,
                             Section = ResolveSection(item.Candidate),
                             FillBy = part.FillBy,
                             // 人工字段的位置标签或 Agent 定的字段名符合扫描器的签字、签章、手印、盖章规则时，记为签章位置。
@@ -301,14 +301,15 @@ static class ApplyTemplateFieldsAction
         }
     }
 
-    /// <summary>规范化后的分类：Fields 为最终字段的名称、说明与填写方式，拆分的附件按部分顺序展开。</summary>
+    /// <summary>规范化后的分类：Fields 为最终字段的名称、主体、说明与填写方式，拆分的附件按部分顺序展开。</summary>
     sealed record NormalizedSelection(
         TemplateFieldCandidate Candidate,
         TemplateFieldSelection Selection,
         IReadOnlyList<NormalizedField> Fields);
 
-    sealed record NormalizedField(string Name, string? Instruction, string FillBy);
+    sealed record NormalizedField(string Name, string Subject, string? Instruction, string FillBy);
 
+    /// <summary>校验并规范化字段分类，将拆分附件各部分的独立主体与填写方式展开为最终字段列表。</summary>
     static List<NormalizedSelection> NormalizeSelections(
         ApplyTemplateFieldsRequest request,
         TemplateFieldCandidateFile candidateFile,
@@ -332,6 +333,8 @@ static class ApplyTemplateFieldsAction
             Parts = item.Parts?.Select(part => new TemplateFieldPart
             {
                 Name = (part.Name ?? "").Trim(),
+                Subject = string.IsNullOrWhiteSpace(part.Subject) ? null : part.Subject.Trim(),
+                FillBy = string.IsNullOrWhiteSpace(part.FillBy) ? null : part.FillBy.Trim().ToLowerInvariant(),
                 Instruction = string.IsNullOrWhiteSpace(part.Instruction) ? null : part.Instruction.Trim(),
             }).ToList(),
         }).ToList();
@@ -440,6 +443,7 @@ static class ApplyTemplateFieldsAction
             var parts = item.Parts!;
             if (parts.Count < 2) partErrors.Add($"{item.CandidateId} 的 parts 至少需要两项，只有一张图片时不要使用 parts");
             if (parts.Any(part => part.Name.Length == 0)) partErrors.Add($"{item.CandidateId} 的 parts 存在空名称");
+            if (parts.Any(part => part.FillBy is not (null or "ai" or "manual"))) partErrors.Add($"{item.CandidateId} 的 parts.fill_by 只能是 ai 或 manual");
             var duplicatedParts = parts.GroupBy(part => part.Name, StringComparer.Ordinal).Where(group => group.Count() > 1).Select(group => group.Key).ToList();
             if (duplicatedParts.Count > 0) partErrors.Add($"{item.CandidateId} 的 parts 名称重复：{string.Join('、', duplicatedParts)}");
         }
@@ -449,31 +453,38 @@ static class ApplyTemplateFieldsAction
         }
 
         // 非自动填写章节的字段改为人工；同名字段在自动填写章节中由程序填写时，这些位置沿用同一个值。拆分的附件按各部分名称分别判断。
-        IEnumerable<string> SelectionNames(TemplateFieldSelection item) => item.Parts?.Select(part => part.Name) ?? [item.Name];
+        IEnumerable<string> AutoFilledSelectionNames(TemplateFieldSelection item) => item.Parts is { } parts
+            ? parts.Where(part => (part.FillBy ?? item.FillBy) == "ai").Select(part => part.Name)
+            : item.FillBy == "ai" ? [item.Name] : [];
         var autoFilledNames = knownSelections
-            .Where(item => candidateMap[item.CandidateId].Chapter?.AutoFill != false && item.FillBy == "ai")
-            .SelectMany(SelectionNames)
+            .Where(item => candidateMap[item.CandidateId].Chapter?.AutoFill != false)
+            .SelectMany(AutoFilledSelectionNames)
             .ToHashSet(StringComparer.Ordinal);
 
         var normalized = knownSelections.Select(item =>
         {
             var manualChapter = candidateMap[item.CandidateId].Chapter?.AutoFill == false;
-            NormalizedField ToField(string name, string? instruction) => new(
+            NormalizedField ToField(string name, string subject, string? instruction, string rawFillBy) => new(
                 name,
+                subject,
                 instruction,
-                manualChapter ? (autoFilledNames.Contains(name) ? "ai" : "manual") : item.FillBy);
+                manualChapter ? (autoFilledNames.Contains(name) ? "ai" : "manual") : rawFillBy);
             return new NormalizedSelection(
                 candidateMap[item.CandidateId],
                 item,
                 item.Parts is { } parts
-                    ? parts.Select(part => ToField(part.Name, part.Instruction ?? item.Instruction)).ToList()
-                    : [ToField(item.Name, item.Instruction)]);
+                    ? parts.Select(part => ToField(
+                        part.Name,
+                        part.Subject ?? item.Subject,
+                        part.Instruction ?? item.Instruction,
+                        part.FillBy ?? item.FillBy)).ToList()
+                    : [ToField(item.Name, item.Subject, item.Instruction, item.FillBy)]);
         }).ToList();
         var expanded = normalized
             .SelectMany(item => item.Fields.Select(field => (
                 field.Name,
                 field.Instruction,
-                item.Selection.Subject,
+                field.Subject,
                 field.FillBy,
                 item.Selection.CandidateId,
                 Kind: TemplateFieldKinds.ToFieldKind(item.Candidate.Kind))))

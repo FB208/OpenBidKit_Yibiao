@@ -8,6 +8,7 @@ const { collectOutlineExportEntries, formatPendingMark, getPendingContentModeMes
 const { findHtmlStructureIssues } = require('../utils/htmlStructure.cjs');
 const { fillTableOfContents } = require('./technicalPlanToc.cjs');
 const { captureExportFailure } = require('./bidDocumentExportFailure.cjs');
+const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
 
 /** 转义程序插入的项目名、目录标题和占位提示。 */
 function escapeHtml(text) {
@@ -76,7 +77,7 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
     inspect(snapshot) {
       const issues = [];
       for (const { item } of collectOutlineExportEntries(snapshot.outline, snapshot.export_template_scope === 'ai-only')) {
-        if (item.children?.length || item.content_mode !== 'ai-generate') continue;
+        if (item.children?.length || !isHtmlBodyMode(item.content_mode)) continue;
         const file = aiSectionFile(item);
         const section = readAiSection(snapshot.workspaceDir, file);
         if (section.body === undefined) continue;
@@ -124,7 +125,7 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
           .filter(chapter => chapter.id)
           .map(chapter => [chapter.id, chapter]));
         const businessIds = new Set(entries
-          .filter(({ item }) => !item.children?.length && !['ai-generate', 'directory-generate'].includes(item.content_mode) && templateChapters.has(item.id) && !templateChapters.get(item.id).generated)
+          .filter(({ item }) => !item.children?.length && !isHtmlBodyMode(item.content_mode) && item.content_mode !== 'directory-generate' && templateChapters.has(item.id) && !templateChapters.get(item.id).generated)
           .map(({ item }) => item.id));
         // 商务生成模板按所挂目录叶子归组：body 是只有标题的提取章节的正文，紧接该章；attach 带标题，放在该叶子内容之后。
         const generatedByNode = new Map();
@@ -240,7 +241,7 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
           let body = '';
           try {
             if (!item.children?.length) {
-              if (item.content_mode === 'ai-generate') {
+              if (isHtmlBodyMode(item.content_mode)) {
                 const file = aiSectionFile(item);
                 const section = readAiSection(snapshot.workspaceDir, file);
                 if (section.reason) {
@@ -290,7 +291,7 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
         developerLogger?.write('export.technical_plan.html.assembled', { section_count: entries.length, skipped_section_count: warnings.length, business_chapter_count: businessIds.size, html_chars: html.length, image_count: cheerio.load(html)('img').length });
         failureDetails = { phase: 'business', html,
           sections: entries.map(({ item }) => ({ id: item.id, number: item.number, title: item.title,
-            file: item.content_mode === 'ai-generate' ? aiSectionFile(item) : undefined })),
+            file: isHtmlBodyMode(item.content_mode) ? aiSectionFile(item) : undefined })),
           ranges: ranges.map(range => range.business || { pageKind: range.pageKind, useTemplate: range.useTemplate }) };
         let business = null;
         if (businessIds.size || usedGenerated.length) {

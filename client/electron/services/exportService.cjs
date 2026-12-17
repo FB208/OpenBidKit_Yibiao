@@ -8,6 +8,7 @@ const mime = require('mime-types');
 const { compactLogError, createDeveloperLogger, textMetrics } = require('../utils/developerLog.cjs');
 const { getGeneratedImagesDir, getImportedImagesDir } = require('../utils/paths.cjs');
 const { renderMarkdownHtml } = require('../utils/renderMarkdownHtml.cjs');
+const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
 const {
   renderChromePngs,
   loadChromeModule,
@@ -220,8 +221,6 @@ function getPendingContentModeMessage(item) {
     message = '生成或更新目录';
   } else if (item?.content_mode === 'manual-fill') {
     message = '补充本节内容';
-  } else if (item?.content_mode === 'other') {
-    message = String(item?.content_mode_note || '').trim() || '该小节采用其他特殊处理模式';
   }
   return message;
 }
@@ -2352,7 +2351,7 @@ function collectOutlineExportEntries(items, aiOnly, level = 1, prefix = '') {
     const descendants = collectOutlineExportEntries(item.children, aiOnly, level + 1, number);
     const useTemplate = !aiOnly || (descendants.length
       ? descendants.every((entry) => entry.useTemplate)
-      : item.content_mode === 'ai-generate');
+      : isHtmlBodyMode(item.content_mode));
     return [{
       item,
       level,
@@ -2992,11 +2991,12 @@ if (require.main === module) {
       { id: '1', title: '混合父标题', children: [
         { id: '1.1', title: '人工节点', content_mode: 'manual-fill' },
         { id: '1.2', title: 'AI节点', content_mode: 'ai-generate', content: 'AI正文\n\n## 正文内子标题\n\n正文续段\n\n---' },
-        { id: '1.3', title: '其他节点', content_mode: 'other' },
+        { id: '1.3', title: '模板节点', content_mode: 'template-fill' },
         { id: '1.4', title: '手工正文节点', content_mode: 'manual-fill', content: '## 框外子标题\n\n人工正文\n\n---' },
       ] },
       { id: '2', title: '纯AI父标题', children: [
         { id: '2.1', title: 'AI节点二', content_mode: 'ai-generate', content: 'AI正文二' },
+        { id: '2.2', title: '工程附表节点', content_mode: 'engineering-appendix', content: '工程附表说明' },
       ] },
     ];
     const format = require('./exportFormatDefaults.cjs').cloneDefaultExportFormat();
@@ -3013,11 +3013,11 @@ if (require.main === module) {
       const $ = cheerio.load(zip.readAsText('word/document.xml'), { xmlMode: true });
       const rels = cheerio.load(zip.readAsText('word/_rels/document.xml.rels'), { xmlMode: true });
       const isWhole = scope === 'document';
-      for (const text of ['混合父标题', '【待填写：补充本节内容】', '【待填写：该小节采用其他特殊处理模式】', '框外子标题']) {
+      for (const text of ['混合父标题', '【待填写：补充本节内容】', '【待填写：按招标文件格式补充本节内容】', '框外子标题']) {
         const p = $('w\\:p').filter((_, node) => $(node).text().includes(text)).first();
         assert.equal(p.find('w\\:pBdr').length, isWhole ? 1 : 0);
       }
-      for (const text of ['纯AI父标题', 'AI正文']) {
+      for (const text of ['纯AI父标题', 'AI正文', '工程附表说明']) {
         assert.equal($('w\\:p').filter((_, node) => $(node).text().includes(text)).first().find('w\\:pBdr').length, 1);
       }
       const bodyHeading = $('w\\:p').filter((_, node) => $(node).text() === '正文内子标题').first();

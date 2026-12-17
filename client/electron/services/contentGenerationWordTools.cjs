@@ -31,13 +31,14 @@ function countHtmlWords(html) {
 
 const readDecisions = workspaceDir => JSON.parse(fs.readFileSync(path.join(workspaceDir, '正文编排决策.json'), 'utf8'));
 
-// 每轮按真实小节结果统计字数；提交检查可传入本次已读取的 sections，避免再次扫描正文。
+// 每轮按真实小节结果统计通用 AI 正文字数（工程附表不计入正文字数控制）；提交检查可传入本次已读取的 sections，避免再次扫描正文。
 function checkWordCount(workspaceDir, { sections: inspectedSections } = {}) {
   const decisions = readDecisions(workspaceDir);
+  const aiTargets = decisions.targets.filter(section => section.content_mode !== 'engineering-appendix');
   const inspected = inspectedSections === undefined ? null : new Map(inspectedSections.map(section => [section.section_id, section]));
   const sections = [];
   const missing = [];
-  for (const section of decisions.targets) {
+  for (const section of aiTargets) {
     try {
       const words = inspected ? inspected.get(section.id)?.words || 0
         : countHtmlWords(fs.readFileSync(path.join(workspaceDir, section.file), 'utf8'));
@@ -102,7 +103,9 @@ function planWordAdjustment(workspaceDir) {
   if (minimum > 0 && maximum > 0) margin = Math.min(margin, Math.floor((maximum - minimum) / 2));
   const goal = direction === 'shrink' ? bound - margin : bound + margin;
   const sign = direction === 'shrink' ? 1 : -1;
-  const targetWords = new Map(readDecisions(workspaceDir).targets.map(section => [section.id, section.content_plan?.target_words || 0]));
+  const targetWords = new Map(readDecisions(workspaceDir).targets
+    .filter(section => section.content_mode !== 'engineering-appendix')
+    .map(section => [section.id, section.content_plan?.target_words || 0]));
   const sections = words.sections.map(section => {
     const adjustable = countHtmlWords(protectBlocks(fs.readFileSync(path.join(workspaceDir, section.file), 'utf8')).text);
     const target = targetWords.get(section.section_id);

@@ -8,7 +8,7 @@ const { CONTINUE_PROMPT, wasStagePrompted } = require('./contentGenerationAgent.
 const { CREDENTIAL_IMAGE_FIELD_LABELS } = require('./credentialLibraryService.cjs');
 const { appendGeneratedChapters, readTemplateLayout } = require('./pi/piOpenXmlTool.cjs');
 const { buildRuleTableFills, convertAgentPageRefs, createPageRefDisplay, isRuleField, numberedNodes, toAgentPageRefs } = require('./rulePageTables.cjs');
-const { buildOutlineInput, collectOutlineLeaves, numberOutline } = require('./technicalPlanOutline.cjs');
+const { buildOutlineInput, collectOutlineLeaves, isHtmlBodyMode, numberOutline } = require('./technicalPlanOutline.cjs');
 
 const BUSINESS_TEMPLATE_FILL_STAGE = 'business-template-fill';
 const FIELDS_INPUT_FILE = '商务模版待填字段.json';
@@ -1000,7 +1000,7 @@ async function loadBusinessFillScope({ workspaceStore, openXmlHelperService, sig
   const leaves = collectOutlineLeaves(workspaceStore.loadTechnicalPlan().outlineData?.outline);
   const allLeafIds = new Set(leaves.map(({ item }) => item.id));
   const leafIds = new Set(leaves
-    .filter(({ item }) => !['ai-generate', 'directory-generate'].includes(item.content_mode))
+    .filter(({ item }) => !isHtmlBodyMode(item.content_mode) && item.content_mode !== 'directory-generate')
     .map(({ item }) => item.id));
   const layout = await readTemplateLayout({ openXmlHelperService, input: workspaceStore.getBidTemplateBaseRelativePath(), signal });
   const extracted = (template.chapters || []).filter(chapter => !chapter.generated && leafIds.has(chapter.id));

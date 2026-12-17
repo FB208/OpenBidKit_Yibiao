@@ -1,4 +1,4 @@
-const { numberOutline, ruleBasisFields } = require('./technicalPlanOutline.cjs');
+const { isHtmlBodyMode, numberOutline, ruleBasisFields } = require('./technicalPlanOutline.cjs');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -48,6 +48,7 @@ const bidTemplateBaseRelativePath = path.join('technical-plan', 'bid-template-ba
 const BID_TEMPLATE_FILL_KEYS = ['value', 'selected', 'image_id', 'unresolved_reason', 'blank', 'link'];
 const originalPlanMarkdownRelativePath = path.join('technical-plan', 'original-plan.md').replace(/\\/g, '/');
 const originalOutlineRuntimeFileName = 'original-outline-runtime.json';
+const appendixSpecsFileName = 'appendix-specs.json';
 const defaultOutlineWordControlOptions = Object.freeze({
   enabled: false,
   minimumWords: 0,
@@ -440,7 +441,7 @@ function flattenOutlineItems(items, parentNodeId = null, level = 1, rows = []) {
       title: String(item?.title || '未命名章节').trim() || '未命名章节',
       description: String(item?.description || '').trim(),
       content_mode: item?.children?.length ? null : String(item?.content_mode || '').trim() || null,
-      content_mode_note: item?.children?.length || item?.content_mode !== 'other' ? null : String(item?.content_mode_note || '').trim() || null,
+      content_mode_note: null,
       rule_basis: item?.children?.length ? null : ruleBasisFields(item).rule_basis || null,
       source_requirement_id: item?.source_requirement_id ? String(item.source_requirement_id) : null,
       source_requirement_title: item?.source_requirement_title ? String(item.source_requirement_title) : null,
@@ -554,6 +555,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
   const bidTemplateBasePath = path.join(path.dirname(bidTemplatePath), 'bid-template-base.docx');
   const originalPlanMarkdownPath = getTechnicalPlanOriginalPlanMarkdownPath(app);
   const originalOutlineRuntimePath = path.join(path.dirname(originalPlanMarkdownPath), originalOutlineRuntimeFileName);
+  const appendixSpecsPath = path.join(path.dirname(tenderMarkdownPath), appendixSpecsFileName);
   const workspaceDir = path.dirname(path.dirname(tenderMarkdownPath));
   const tenderOriginalLogger = createDeveloperLogger({
     app,
@@ -1270,6 +1272,28 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     }
   }
 
+  // 清理工程附表原表二维规格文件。
+  function clearAppendixSpecs() {
+    if (!fs.existsSync(appendixSpecsPath)) return;
+    fs.rmSync(appendixSpecsPath, { force: true });
+  }
+
+  // 读取按目录稳定 node_id 索引的工程附表原表二维规格。
+  function readAppendixSpecs() {
+    if (!fs.existsSync(appendixSpecsPath)) return {};
+    const parsed = safeJsonParse(fs.readFileSync(appendixSpecsPath, 'utf-8'), {});
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  }
+
+  // 原子写入工程附表原表二维规格文件。
+  function writeAppendixSpecs(specs) {
+    const targetDir = path.dirname(appendixSpecsPath);
+    const tempPath = path.join(targetDir, `appendix-specs-${Date.now()}-${process.pid}.tmp.json`);
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.writeFileSync(tempPath, `${JSON.stringify(specs || {}, null, 2)}\n`, 'utf-8');
+    fs.renameSync(tempPath, appendixSpecsPath);
+  }
+
   function taskFromRow(row) {
     if (!row) return undefined;
     return {
@@ -1436,7 +1460,6 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
         title: row.title,
         description: row.description || '',
         content_mode: row.content_mode || undefined,
-        content_mode_note: row.content_mode_note || undefined,
         rule_basis: row.rule_basis || undefined,
         source_requirement_id: row.source_requirement_id || undefined,
         source_requirement_title: row.source_requirement_title || undefined,
@@ -1744,6 +1767,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     db.prepare('DELETE FROM technical_plan_outline_nodes').run();
     db.prepare('DELETE FROM technical_plan_global_fact_groups').run();
     clearOriginalOutlineRuntime();
+    clearAppendixSpecs();
     writeGenerationConfig(createDefaultGenerationConfig(configStore.load().technical_plan_default_export_template_id));
     updateMeta({
       step: 'document-analysis',
@@ -1777,6 +1801,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     db.prepare('DELETE FROM technical_plan_outline_nodes').run();
     db.prepare('DELETE FROM technical_plan_global_fact_groups').run();
     clearOriginalOutlineRuntime();
+    clearAppendixSpecs();
     updateMeta({
       step: 'bid-analysis',
       content_generation_runtime_json: null,
@@ -2068,6 +2093,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       if (!partial.outlineData?.outline?.length) stageContentWordRemoval(wordChanges);
       if (partial.outlineData === null) {
         db.prepare('DELETE FROM technical_plan_outline_nodes').run();
+        clearAppendixSpecs();
         updateMeta({
           outline_project_name: null,
           outline_project_overview: null,
@@ -2228,29 +2254,6 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     return saved;
   }
 
-  // 保存用户确认后的一级目录待扩展选择，不写入正式目录树。
-  function saveOutlineSelection({ taskId, items, selectedIds } = {}) {
-    const task = loadTask('outline-generation');
-    if (!task || task.task_id !== taskId || task.status !== 'success') {
-      throw new Error('一级目录生成结果已变化，请重新打开后再选择');
-    }
-
-    updateTechnicalPlan({
-      outlineGenerationTask: {
-        ...task,
-        updated_at: now(),
-        stats: {
-          ...(task.stats || {}),
-          outline_selection: {
-            items,
-            selected_ids: selectedIds,
-            confirmed: true,
-          },
-        },
-      },
-    });
-  }
-
   function resetTenderWorkingCopyToOriginal() {
     const originalMarkdown = readOriginalTenderMarkdown().trim();
     if (!originalMarkdown) {
@@ -2331,7 +2334,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
         const wasBranch = previousParents.has(id);
         const isBranch = nextParents.has(row.node_id);
         if (wasBranch !== isBranch && snapshot.nodes[id]) affectedIds.add(id);
-        if (!isBranch && row.content_mode === 'ai-generate' && (!snapshot.nodes[id] || wasBranch)) newLeafIds.push(row.node_id);
+        if (!isBranch && isHtmlBodyMode(row.content_mode) && (!snapshot.nodes[id] || wasBranch)) newLeafIds.push(row.node_id);
       }
       const outlineToSave = buildOutlineWithPersistedContent(outlineData, { snapshot, affectedIds, clearAll });
       const nextIds = new Set(flattenOutlineItems(outlineToSave?.outline || []).map(row => row.node_id));
@@ -2352,7 +2355,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
           direct_generation_item_ids: survivingIds(previousRuntime.direct_generation_item_ids),
           pending_item_ids: survivingIds(previousRuntime.pending_item_ids),
         };
-        const leafIds = new Set(rowsBeforeSave.filter(row => !nextParents.has(row.node_id) && row.content_mode === 'ai-generate').map(row => row.node_id));
+        const leafIds = new Set(rowsBeforeSave.filter(row => !nextParents.has(row.node_id) && isHtmlBodyMode(row.content_mode)).map(row => row.node_id));
         const keepLeafIds = ids => [...new Set(ids)].filter(id => leafIds.has(id));
         const keepResult = id => leafIds.has(id) && !affectedIds.has(id);
         updateMeta({ content_generation_runtime_json: clearAll ? null : JSON.stringify({
@@ -2883,10 +2886,13 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     readOriginalOutlineRuntime,
     saveOriginalOutlineRuntime,
     clearOriginalOutlineRuntime,
+    readAppendixSpecs,
+    writeAppendixSpecs,
+    clearAppendixSpecs,
+    resolveWorkspaceFilePath: (relativePath) => resolveMarkdownPath(relativePath),
     updateStep,
     setAgentWorkspaceChangeListener,
     saveBidAnalysisConfig,
-    saveOutlineSelection,
     saveOutline,
     saveGlobalFacts,
     saveContentGenerationOptions,

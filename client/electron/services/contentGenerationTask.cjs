@@ -19,6 +19,9 @@ const { runContentLayoutCheck, readWordLayout } = require('./contentGenerationLa
 const { BUSINESS_TEMPLATE_FILL_AGENT_TASK_KEY, RULE_PAGE_AGENT_TASK_KEY } = require('./businessTemplateFillAgentConfig.cjs');
 const { hasRulePageChapters, initialRulePageState, runRulePageCompile } = require('./rulePageCompileTask.cjs');
 const { runBusinessTemplateFill } = require('./businessTemplateFillTask.cjs');
+const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
+const orchestratorService = require('./orchestratorService.cjs');
+const { extractCredentialSpecializedInputs, buildBidRequirementsText } = require('./contentGenerationSpecialized.cjs');
 
 const DEFAULT_TEXT_CONCURRENCY_LIMIT = 10;
 const INTERRUPTED_SECTION_ERROR = '上次生成被中断，请继续生成。';
@@ -496,7 +499,7 @@ function renderKnowledgeItemsForPrompt(items) {
 }
 
 // 将当前完整目录转换为 Agent 工作区文件；已有编排只保留本阶段负责的字段。
-function buildContentPlanningOutline(items, storedContentPlans, root = true) {
+function buildContentPlanningOutline(items, storedContentPlans) {
   return (items || []).map((item) => {
     const children = normalizeChildren(item);
     const title = singleLine(item?.title) || '未命名章节';
@@ -505,17 +508,15 @@ function buildContentPlanningOutline(items, storedContentPlans, root = true) {
       number: item.number,
       title,
       description: String(item?.description || '').trim() || title,
-      ...(root ? { attr: singleLine(item?.attr) || '其他' } : {}),
     };
     if (children.length) {
-      return { ...node, children: buildContentPlanningOutline(children, storedContentPlans, false) };
+      return { ...node, children: buildContentPlanningOutline(children, storedContentPlans) };
     }
     const contentMode = String(item?.content_mode || '').trim();
     const stored = normalizeStoredContentPlan(storedContentPlans?.[node.id]);
     return {
       ...node,
       content_mode: contentMode,
-      ...(String(item?.content_mode_note || '').trim() ? { content_mode_note: String(item.content_mode_note).trim() } : {}),
       ...(contentMode === 'ai-generate' && stored?.plan ? {
         content_plan: {
           writing_focus: stored.plan.writing_focus,
@@ -1121,7 +1122,7 @@ function prepareContentGenerationStart(state, payload = {}) {
   };
   if (regenerate && state.outlineData) {
     partial.outlineData = { ...state.outlineData, outline: clearOutlineContent(state.outlineData.outline) };
-    const leaves = collectLeafContexts(partial.outlineData.outline).filter(({ item }) => item?.content_mode === 'ai-generate');
+    const leaves = collectLeafContexts(partial.outlineData.outline).filter(({ item }) => isHtmlBodyMode(item?.content_mode));
     partial.contentGenerationSections = createInitialSections(leaves, {});
     partial.contentGenerationPlans = {};
   }
@@ -1141,6 +1142,7 @@ const CONTENT_PHASE_LABELS = {
   planning: '正文编排',
   restoring: '原方案还原',
   generating: '正文生成',
+  'specialized-generating': '专项内容生成',
   'sections-completed': '小节全部完成',
   'word-converting': '批量转换',
   'word-completed': '转换完成',
@@ -1153,14 +1155,15 @@ const CONTENT_PHASE_LABELS = {
 
 const CONTENT_PROGRESS_PROFILES = {
   html: {
-    planning: [0, 12], restoring: [12, 18], generating: [18, 70], auditing: [70, 80], 'table-cleaning': [80, 83], 'layout-checking': [83, 88],
+    planning: [0, 12], restoring: [12, 18], generating: [18, 56], 'specialized-generating': [56, 70], auditing: [70, 80], 'table-cleaning': [80, 83], 'layout-checking': [83, 88],
     'sections-completed': [88, 88], 'word-converting': [88, 99], 'word-completed': [99, 99],
   },
   full: {
     planning: [0, 12],
     restoring: [12, 18],
-    generating: [18, 58],
-    auditing: [58, 90],
+    generating: [18, 52],
+    'specialized-generating': [52, 66],
+    auditing: [66, 90],
     'table-cleaning': [90, 99],
     done: [100, 100],
   },
@@ -1260,7 +1263,7 @@ function buildContentPhaseProgress(contentStats, latestLog = '', progressMode = 
     completed = stats.restoration_completed;
     total = stats.restoration_total;
     phaseProgress = percentageFor(completed, total);
-  } else if (phase === 'generating' || phase === 'sections-completed') {
+  } else if (phase === 'generating' || phase === 'specialized-generating' || phase === 'sections-completed') {
     completed = stats.generation_completed;
     total = stats.generation_total;
     phaseProgress = percentageFor(completed, total);
@@ -1428,23 +1431,26 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
   const continuingConsistency = Boolean((resume || retryFailedSections) && contentRuntime.phase === 'auditing');
   const continuingTableCleanup = Boolean((resume || retryFailedSections) && contentRuntime.phase === 'table-cleaning');
   const continuingLayout = Boolean((resume || retryFailedSections) && contentRuntime.phase === 'layout-checking');
-  const continuingBody = Boolean((resume || retryFailedSections) && ['generating', 'auditing', 'table-cleaning'].includes(contentRuntime.phase));
+  const continuingSpecialized = Boolean((resume || retryFailedSections) && contentRuntime.phase === 'specialized-generating');
+  const continuingBody = Boolean((resume || retryFailedSections) && ['generating', 'specialized-generating', 'auditing', 'table-cleaning'].includes(contentRuntime.phase));
   const continuingConversion = Boolean((resume || retryFailedSections)
     && ['sections-completed', 'word-converting', 'word-completed'].includes(contentRuntime.phase) && contentRuntime.html_output);
   const regenerate = !resume && !retryContentCorrection && !retryFailedSections && Boolean(payload.regenerate);
   const directGenerationIds = new Set(contentRuntime.direct_generation_item_ids);
 
-  let leaves = collectLeafContexts(outlineData.outline)
-    .filter(({ item }) => item?.content_mode === 'ai-generate');
+  const allOutlineLeaves = collectLeafContexts(outlineData.outline);
+  let leaves = allOutlineLeaves
+    .filter(({ item }) => isHtmlBodyMode(item?.content_mode));
+  const aiLeaves = leaves.filter(({ item }) => item?.content_mode === 'ai-generate');
   // 商务模版填写与正文并行；内容矫正不参与。
   const hasBidTemplate = Boolean(workspaceStore.hasBidTemplate?.());
   if (!leaves.length && !hasBidTemplate) {
-    throw new Error('当前目录没有 AI 生成小节，也没有可填写的商务模版');
+    throw new Error('当前目录没有可生成的正文或附表小节，也没有可填写的商务模版');
   }
-  // 没有 AI 小节时不启动正文主 Agent，只执行商务模版填写。
+  // 没有 HTML 正文/附表小节时不启动正文主 Agent，只执行商务模版填写。
   const businessOnly = !leaves.length;
-  // 全局事实只服务 AI 正文的统一口径；没有 AI 小节时不检查，商务填写也不使用。
-  if (!businessOnly && (!globalFactsText || storedPlan.globalFactsTask?.status !== 'success')) {
+  // 全局事实设定统一支撑技术正文、工程附表与商务响应文件，所有模式下启动生成前均必须完成。
+  if (!globalFactsText || storedPlan.globalFactsTask?.status !== 'success') {
     throw new Error('请先完成全局事实设定，再生成正文');
   }
   const generationOptions = retryFailedSections
@@ -1454,10 +1460,10 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
   const aiConfig = aiService.getConfig ? aiService.getConfig() : {};
   const contentConcurrency = normalizeContentConcurrency(aiConfig.concurrency_limit);
   const tableRequirement = normalizeTableRequirement(generationOptions.tableRequirement ?? generationOptions.table_requirement);
-  let maxTables = maxTablesForRequirement(tableRequirement, leaves.length);
+  let maxTables = maxTablesForRequirement(tableRequirement, aiLeaves.length);
   const referenceKnowledgeDocumentIds = normalizeReferenceDocumentIds(storedPlan);
   const contentStats = {
-    phase: continuingLayout ? 'layout-checking' : continuingTableCleanup ? 'table-cleaning' : continuingConsistency ? 'auditing' : continuingBody ? 'generating' : 'planning',
+    phase: continuingLayout ? 'layout-checking' : continuingTableCleanup ? 'table-cleaning' : continuingConsistency ? 'auditing' : continuingSpecialized ? 'specialized-generating' : continuingBody ? 'generating' : 'planning',
     planning_total: 0,
     planning_completed: 0,
     workflow_progress: resume || retryFailedSections ? structuredClone(previousState?.contentGenerationTask?.stats?.content?.workflow_progress) : undefined,
@@ -1547,8 +1553,9 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
   };
 
   function refreshRunLimits(targets = tasksToRun) {
-    const taskItemIds = new Set(targets.map(({ item }) => item.id));
-    maxTables = maxTablesForRequirement(tableRequirement, leaves.length);
+    const aiTargets = targets.filter(({ item }) => item.content_mode === 'ai-generate');
+    const taskItemIds = new Set(aiTargets.map(({ item }) => item.id));
+    maxTables = maxTablesForRequirement(tableRequirement, aiLeaves.length);
     const retainedTableCount = maxTables === null ? 0 : countRetainedTablePlans(storedContentPlans, taskItemIds);
     runLimits = {
       maxTablesForRun: maxTables === null ? null : Math.max(0, maxTables - retainedTableCount),
@@ -1595,7 +1602,7 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
   }
 
   const htmlWorkflow = !retryContentCorrection
-    && (!resume || !contentRuntime.phase || ['planning', 'restoring', 'generating', 'auditing', 'table-cleaning', 'layout-checking', 'sections-completed', 'word-converting', 'word-completed'].includes(contentRuntime.phase));
+    && (!resume || !contentRuntime.phase || ['planning', 'restoring', 'generating', 'specialized-generating', 'auditing', 'table-cleaning', 'layout-checking', 'sections-completed', 'word-converting', 'word-completed'].includes(contentRuntime.phase));
   const progressMode = businessOnly
     ? 'business'
     : resume && storedPlan.contentGenerationTask?.progress_detail?.mode
@@ -1761,7 +1768,7 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
       continuing: continuingPlanning,
       prompt: createContentPlanningPrompt({
         targetItemIds, tableRequirement, maxTables,
-        totalSections: leaves.length, wordControl, isIncremental,
+        totalSections: aiLeaves.length, wordControl, isIncremental,
       }),
       files: [
         { path: CONTENT_PLANNING_KNOWLEDGE_FILE, content: renderKnowledgeItemsForPrompt(knowledgeItems) },
@@ -1778,7 +1785,7 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
         try {
           const plans = extractContentPlanningPlans(readContentPlanningJson(content), outlineData.outline,
             allowedKnowledgeItemIds, new Set(targetItemIds));
-          allocateContentWordTargets(plans, wordControl, leaves.length, isIncremental);
+          allocateContentWordTargets(plans, wordControl, aiLeaves.length, isIncremental);
           return { value: plans, issues: [] };
         } catch (error) {
           if (error.code || error.constructor !== Error) throw error;
@@ -1812,7 +1819,7 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
   function rebuildContentWordCounts() {
     contentWordCounts.clear();
     totalContentWords = 0;
-    for (const { item } of leaves) {
+    for (const { item } of aiLeaves) {
       updateContentWordCount(item.id, getLeafContentForWords(item));
     }
   }
@@ -1825,7 +1832,7 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
 
   function statsSnapshot() {
     contentStats.current_words = htmlWorkflow
-      ? leaves.reduce((sum, { item }) => sum + (contentRuntime.section_words[item.id] || 0), 0)
+      ? aiLeaves.reduce((sum, { item }) => sum + (contentRuntime.section_words[item.id] || 0), 0)
       : countTotalContentWords();
     contentStats.minimum_words = wordControl.minimumWords;
     contentStats.maximum_words = wordControl.maximumWords;
@@ -2038,7 +2045,7 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
     });
     businessFlow = runBusinessTemplateFill({
       agentService, workspaceStore, credentialLibraryService, openXmlHelperService,
-      inputs: { bidKeyInfoText: formatBidKeyInfoForPrompt(projectOverview, bidAnalysisFactsText), globalFactsText: businessOnly ? '' : globalFactsText },
+      inputs: { bidKeyInfoText: formatBidKeyInfoForPrompt(projectOverview, bidAnalysisFactsText), globalFactsText },
       state,
       primarySession: businessOnly,
       signal: AbortSignal.any([taskControl.signal, controller.signal]),
@@ -2114,7 +2121,7 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
     const isPaused = error => isPauseRequested() || isPauseLikeError(error) || isPauseLikeError(controller.signal.reason);
     rulePageFlow = runRulePageCompile({
       agentService, workspaceStore, credentialLibraryService, openXmlHelperService,
-      inputs: { bidKeyInfoText: formatBidKeyInfoForPrompt(projectOverview, bidAnalysisFactsText), globalFactsText: businessOnly ? '' : globalFactsText },
+      inputs: { bidKeyInfoText: formatBidKeyInfoForPrompt(projectOverview, bidAnalysisFactsText), globalFactsText },
       state,
       signal: AbortSignal.any([taskControl.signal, controller.signal]),
       isPauseError: isPaused,
@@ -2417,7 +2424,7 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
         ...(originalMaterial ? { original_material: originalMaterial } : {}),
       }, tableRequirement);
     }
-    const selectedImageIds = selectContentImageTargets(leaves, nextPlans, imageQuantity);
+    const selectedImageIds = selectContentImageTargets(aiLeaves, nextPlans, imageQuantity);
     for (const { item } of targets) {
       const plan = { ...nextPlans[item.id].plan, image_needed: selectedImageIds.has(item.id) };
       nextPlans[item.id] = { ...nextPlans[item.id], plan, updated_at: now() };
@@ -2437,13 +2444,18 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
     return storedContentPlans;
   }
 
-  // 复用已保存编排，只把缺失目标交给主会话，再统一保存本轮结果。
+  // 复用已保存编排，只把缺失的通用 AI 正文目标交给主会话，工程附表不进入通用字数/配图编排。
   function preparePlanning() {
-    refreshRunLimits(tasksToRun);
+    const aiTasksToRun = tasksToRun.filter(({ item }) => item.content_mode === 'ai-generate');
+    if (!aiTasksToRun.length) {
+      markStageCompleted('planning');
+      return null;
+    }
+    refreshRunLimits(aiTasksToRun);
     contentStats.phase = 'planning';
-    contentStats.planning_total = tasksToRun.length;
+    contentStats.planning_total = aiTasksToRun.length;
     const planningTargets = [];
-    for (const context of tasksToRun) {
+    for (const context of aiTasksToRun) {
       const storedContentPlan = getReusableStoredContentPlan(context.item.id);
       if (storedContentPlan?.plan) {
         contentPlans.set(context.item.id, storedContentPlan.plan);
@@ -2451,11 +2463,11 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
         planningTargets.push(context);
       }
     }
-    contentStats.planning_completed = tasksToRun.length - planningTargets.length;
+    contentStats.planning_completed = aiTasksToRun.length - planningTargets.length;
     contentStats.generation_total = tasksToRun.length;
-    logs = [...logs, planningTargets.length === tasksToRun.length
-      ? `开始整体编排决策，共 ${tasksToRun.length} 个小节。`
-      : `继续整体编排决策，共 ${tasksToRun.length} 个小节，复用 ${tasksToRun.length - planningTargets.length} 个历史编排。`];
+    logs = [...logs, planningTargets.length === aiTasksToRun.length
+      ? `开始整体编排决策，共 ${aiTasksToRun.length} 个小节。`
+      : `继续整体编排决策，共 ${aiTasksToRun.length} 个小节，复用 ${aiTasksToRun.length - planningTargets.length} 个历史编排。`];
     publishTaskUpdate({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() });
 
     const missingPlanItemIds = planningTargets.map(({ item }) => item.id);
@@ -2469,7 +2481,7 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
         if (tableRequirement === 'none') contentPlan = clearContentPlanTable(contentPlan);
         contentPlans.set(item.id, contentPlan);
       }
-      contentStats.planning_completed = tasksToRun.length;
+      contentStats.planning_completed = aiTasksToRun.length;
       reportWorkflowProgress({ step: 'planning-save', label: '小节编排结果已保存', done: true });
       const tableCandidates = planningTargets.filter(({ item }) => contentPlans.get(item.id)?.table.needed);
       const selectedTableIds = runLimits.maxTablesForRun === null
@@ -2629,6 +2641,23 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
     checkpointTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() });
   }
 
+  // 正文生成启动时统一调用闭源调度器获取首轮批次计划（同时校验闭源模块完好性）。
+  const completedHtmlNodeIds = leaves
+    .filter(({ item }) => sections[item.id]?.status === 'success' && !tasksToRun.some(target => target.item.id === item.id))
+    .map(({ item }) => item.id);
+  const nonHtmlRunnableNodeIds = allOutlineLeaves
+    .filter(({ item }) => !isHtmlBodyMode(item?.content_mode) && !['directory-generate', 'manual-fill'].includes(item?.content_mode))
+    .map(({ item }) => item.id);
+  const initialSchedule = !continuingConversion && !continuingStageRun
+    ? orchestratorService.startSchedule({
+      outline: outlineData.outline,
+      target_node_ids: [...tasksToRun.map(({ item }) => item.id), ...(hasBidTemplate ? nonHtmlRunnableNodeIds : [])],
+      completed_node_ids: completedHtmlNodeIds,
+    })
+    : null;
+  const credentialInputs = extractCredentialSpecializedInputs(credentialLibraryService);
+  const bidRequirementsText = buildBidRequirementsText(storedPlan);
+
   // 每十秒统计已保存正文，Agent 完成后由程序逐节转换，不再请求 AI。
   async function runContentGeneration(targets) {
     const controller = new AbortController();
@@ -2654,12 +2683,44 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
         // 格式自检及修复为 Step02 可选项；关闭时不传检测入口，审计或去表格后直接转换 Word。
         const layoutExporter = storedPlan.contentGenerationOptions?.layoutCheck === true
           ? createTechnicalPlanExport({ technicalPlanStore: workspaceStore, templateStore, agentService, openXmlHelperService, credentialLibraryService }) : null;
+        const aiTargetCount = targets.filter(({ item }) => item.content_mode === 'ai-generate').length;
+        const hasSpecializedTargets = targets.some(({ item }) => item.content_mode === 'engineering-appendix');
         result = await runContentGenerationAgent({
           agentService, aiService, resume: continuingBody || continuingLayout, planning,
           generationOptions: storedPlan.contentGenerationOptions,
           hasKnowledgeBase: referenceKnowledgeDocumentIds.length > 0,
           hasOriginalPlan, resolveOriginalImagePath: workspaceStore.resolveOriginalImagePath,
           signal,
+          orchestratorContext: {
+            initialSchedule,
+            hasSpecializedTargets,
+            outline: outlineData.outline,
+            projectOverview,
+            bidRequirementsText,
+            globalFactsMarkdown: globalFactsText,
+            appendixSpecs: workspaceStore.readAppendixSpecs?.() || {},
+            credentialEquipmentItems: credentialInputs.credential_equipment_items,
+            forbiddenIdentityTerms: credentialInputs.forbidden_identity_terms,
+          },
+          onSpecializedProgress(state) {
+            if (state.status === 'quality_accepted') {
+              logs = [...logs, `专项内容校验结束，保留 ${state.accepted_issues.length} 项质量优化遗留项并继续流程：${state.accepted_issues.join('；')}`];
+              checkpointTask({ status: 'running', logs, stats: statsSnapshot() }, { contentGenerationRuntime: syncRuntime() });
+              return;
+            }
+            if (state.status === 'running') {
+              const entering = contentStats.phase !== 'specialized-generating';
+              contentStats.phase = 'specialized-generating';
+              if (entering) {
+                recordContentWorkflowProgress(contentStats, {
+                  step: 'specialized',
+                  label: `${state.phase_label || '专项内容生成'}（${state.target_node_ids?.length || 0} 节）`,
+                });
+                logs = [...logs, `进入${state.phase_label || '专项内容生成'}阶段，本次处理 ${state.target_node_ids?.length || 0} 个专项小节${state.dark_bid_monochrome ? '（暗标黑白脱敏模式）' : ''}。`];
+              }
+              checkpointTask({ status: 'running', logs, stats: statsSnapshot() }, { contentGenerationRuntime: syncRuntime({ phase: 'specialized-generating' }) });
+            }
+          },
           // 批量工具判定服务端不可用时直接结束本次任务，不交回 Agent 反复重试。
           failTask(error) {
             if (!controller.signal.aborted) controller.abort(error);
@@ -2670,10 +2731,10 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
               markStageCompleted('restoring');
               pauseIfRequested('正文生成已在原方案还原阶段暂停，可点击继续。');
             }
-            startContentGenerationStage();
+            if (aiTargetCount > 0) startContentGenerationStage();
             return buildContentGenerationFiles({
               outline: outlineData.outline, targets, plans: storedContentPlans, sectionStates: sections,
-              checkTotalWords: targets.length === leaves.length,
+              checkTotalWords: aiTargetCount > 0 && aiTargetCount === aiLeaves.length,
               projectOverview, globalFacts, globalFactsMode, wordControl,
               generationOptions: storedPlan.contentGenerationOptions,
               hasOriginalPlan,
@@ -2681,8 +2742,8 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
                 const state = getOriginalMaterialRuntimeState(item);
                 return state.validRestored ? [[item.id, state.content]] : [];
               })) : {},
-              // 已生成 HTML 用保存的字数；未生成的小节仍统计还原底稿，避免漏算或重复计算。
-              existingTotalWords: hasOriginalPlan ? leaves.reduce((sum, { item }) => sum + (contentRuntime.section_words[item.id] ?? countReadableWords(sections[item.id]?.content || item.content || '')), 0) : 0,
+              // 已生成 HTML 用保存的字数；未生成的通用 AI 小节仍统计还原底稿，工程附表不计入正文字数上限。
+              existingTotalWords: hasOriginalPlan ? aiLeaves.reduce((sum, { item }) => sum + (contentRuntime.section_words[item.id] ?? countReadableWords(sections[item.id]?.content || item.content || '')), 0) : 0,
               template: templateStore.getTemplate(storedPlan.exportTemplateId),
               knowledgeBaseService, documentIds: referenceKnowledgeDocumentIds,
             });
@@ -2693,8 +2754,11 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
               signal: context.signal, onActivity: context.onActivity, layoutDocument });
           } : null,
           onWorkspaceReady(workspaceDir) {
-            const decisions = JSON.parse(fs.readFileSync(path.join(workspaceDir, '正文编排决策.json'), 'utf8'));
-            contentStats.generation_total = decisions.targets.length;
+            const readAllTargets = () => {
+              const currentDecisions = JSON.parse(fs.readFileSync(path.join(workspaceDir, '正文编排决策.json'), 'utf8'));
+              return [...(currentDecisions.targets || []), ...(currentDecisions.specialized_targets || [])];
+            };
+            contentStats.generation_total = readAllTargets().length;
             const steps = contentStats.workflow_progress?.steps || {};
             for (const item of Object.values(steps['generating/0/images']?.items || {})) {
               if (item.source_file && !fs.existsSync(path.join(workspaceDir, item.source_file))) item.source_ready = false;
@@ -2704,7 +2768,7 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
             // 非空 HTML 只用于进度和目录预览展示，不提前提交正式成功状态或 Word 转换记录。
             const scan = () => {
               try {
-                const readyIds = scanGeneratedSections(workspaceDir, decisions.targets);
+                const readyIds = scanGeneratedSections(workspaceDir, readAllTargets());
                 const count = Math.max(contentStats.generation_completed, readyIds.length);
                 const previousIds = contentStats.preview_ready_section_ids;
                 if (count === contentStats.generation_completed && readyIds.length === previousIds.length

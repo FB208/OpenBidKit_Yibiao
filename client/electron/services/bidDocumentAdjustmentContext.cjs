@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { getWorkspaceDir, getWorkspaceDatabasePath } = require('../utils/paths.cjs');
 const { ensureDiagnosisSource } = require('./diagnosisSourceService.cjs');
-const { numberOutline } = require('./technicalPlanOutline.cjs');
+const { isHtmlBodyMode, numberOutline } = require('./technicalPlanOutline.cjs');
 
 const BID_DOCUMENT_ADJUSTMENT_KEY = 'technical-plan-document-adjustment';
 const CONTENT_TASK_KEY = 'technical-plan-content-generation';
@@ -64,7 +64,7 @@ function compactOutline(items = []) {
       ...(item.description ? { description: item.description } : {}),
       ...(leaf ? { content_mode: item.content_mode } : {}),
       ...(item.rule_basis ? { rule_basis: item.rule_basis } : {}),
-      ...(leaf && item.content_mode === 'ai-generate' ? { file: `正文/${encodeURIComponent(item.id)}.html` } : {}),
+      ...(leaf && isHtmlBodyMode(item.content_mode) ? { file: `正文/${encodeURIComponent(item.id)}.html` } : {}),
       ...(leaf ? {} : { children: compactOutline(item.children) }),
     };
   });
