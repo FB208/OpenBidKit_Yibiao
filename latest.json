@@ -1,36 +1,36 @@
 {
-  "version": "v2.34.6",
-  "name": "v2.34.6",
-  "body": "## 更新内容\n\n- 优化生成设置的提示说明 (9937d560)\n- 增加选型-从招标文件提取的模板，标题可以选择不应用自设模板的样式和序号 (515ecfbb)\n- openxml格式检验报错，一次报全，避免多轮重试；优化诊断agent失败重跑机制 (7845ad77)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.34.5...v2.34.6\n",
-  "released_at": "2026-12-15T15:26:43+08:00",
+  "version": "v2.35.1",
+  "name": "v2.35.1",
+  "body": "## 更新内容\n\n- 优化工程附表规则 (e0c1f5a5)\n- 专项指南框架+工程附表 (6d352c9d)\n- 副agent进度会在主agent结束后显示，防止看起来像卡住了 (cfb11f90)\n- 修复部分 .doc 文件被本机 Word 文件验证拦截导致解析失败 (3481816a)\n- 公告支持显示重点色 (81fa21ba)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.34.6...v2.35.1\n",
+  "released_at": "2026-12-17T21:10:50+08:00",
   "files": [
     {
-      "name": "Yibiao-2.34.6-mac-arm64.dmg",
-      "size": 314821422
+      "name": "Yibiao-2.35.1-mac-arm64.dmg",
+      "size": 315019622
     },
     {
-      "name": "Yibiao-2.34.6-mac-arm64.zip",
-      "size": 303583782
+      "name": "Yibiao-2.35.1-mac-arm64.zip",
+      "size": 303758676
     },
     {
-      "name": "Yibiao-2.34.6-mac-x64.dmg",
-      "size": 327386270
+      "name": "Yibiao-2.35.1-mac-x64.dmg",
+      "size": 327569101
     },
     {
-      "name": "Yibiao-2.34.6-mac-x64.zip",
-      "size": 315987748
+      "name": "Yibiao-2.35.1-mac-x64.zip",
+      "size": 316167268
     },
     {
-      "name": "Yibiao-2.34.6-win-x64.exe",
-      "size": 253088768
+      "name": "Yibiao-2.35.1-win-x64.exe",
+      "size": 253222786
     },
     {
-      "name": "Yibiao-2.34.6-win-x64.msi",
-      "size": 271474476
+      "name": "Yibiao-2.35.1-win-x64.msi",
+      "size": 271675322
     },
     {
-      "name": "Yibiao-2.34.6-win-x64.zip",
-      "size": 340485216
+      "name": "Yibiao-2.35.1-win-x64.zip",
+      "size": 340666836
     }
   ]
 }
