@@ -1,4 +1,4 @@
-<# 
+﻿<# 
 .SYNOPSIS
     Sync .env.secrets to GitHub Secrets
 
@@ -10,6 +10,12 @@
 #>
 
 $ErrorActionPreference = "Stop"
+
+# 强制控制台与外部进程管道使用无 BOM 的 UTF-8，避免 chcp 65001 下向 gh 管道写入 EF BB BF
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[Console]::InputEncoding = $Utf8NoBom
+[Console]::OutputEncoding = $Utf8NoBom
+$OutputEncoding = $Utf8NoBom
 
 # Get project root directory
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
