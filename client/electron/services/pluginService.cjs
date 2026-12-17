@@ -318,31 +318,42 @@ class PluginService {
     
     return new Promise((resolve, reject) => {
       const file = fs.createWriteStream(zipPath);
-      
+      const removePartial = () => {
+        try {
+          fs.unlinkSync(zipPath);
+        } catch {
+          // 文件可能根本没建出来，清理失败不应覆盖原始错误
+        }
+      };
+      let activeResponse = null;
+      const fail = (err) => {
+        // 写入失败后 pipe() 只会 unpipe 并暂停响应，不会关闭连接；这里主动销毁以中止传输
+        if (activeResponse && !activeResponse.destroyed) activeResponse.destroy();
+        file.destroy();
+        removePartial();
+        reject(err);
+      };
+      // 磁盘满、无权限、路径被占用等写入错误；没有监听器时会变成未捕获异常拖垮主进程
+      file.on('error', fail);
+
+      const save = (res) => {
+        activeResponse = res;
+        res.on('error', fail);
+        res.pipe(file);
+        file.on('finish', () => {
+          file.close();
+          resolve(zipPath);
+        });
+      };
+
       https.get(releaseUrl, (response) => {
         if (response.statusCode === 302 || response.statusCode === 301) {
           // 处理重定向
-          https.get(response.headers.location, (redirectResponse) => {
-            redirectResponse.pipe(file);
-            file.on('finish', () => {
-              file.close();
-              resolve(zipPath);
-            });
-          }).on('error', (err) => {
-            fs.unlinkSync(zipPath);
-            reject(err);
-          });
+          https.get(response.headers.location, save).on('error', fail);
         } else {
-          response.pipe(file);
-          file.on('finish', () => {
-            file.close();
-            resolve(zipPath);
-          });
+          save(response);
         }
-      }).on('error', (err) => {
-        fs.unlinkSync(zipPath);
-        reject(err);
-      });
+      }).on('error', fail);
     });
   }
 
