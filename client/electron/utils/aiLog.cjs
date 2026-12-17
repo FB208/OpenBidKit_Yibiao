@@ -51,8 +51,12 @@ function buildAiLogFileName(payload) {
   return `${requestId}-${logTitle}.json`;
 }
 
-// 按请求 ID 写入或更新 AI 请求摘要。
-function writeAiLog(app, payload) {
+// 按请求 ID 写入 AI 请求日志；普通模式仅保存失败记录，开发者模式记录完整生命周期。
+function writeAiLog(app, config, payload) {
+  if (!config?.developer_mode && !String(payload?.type || '').endsWith('-error')) {
+    return;
+  }
+
   try {
     const logsDir = getAiLogsDir(app);
     const logTitle = sanitizeAiLogTitle(payload.log_title);

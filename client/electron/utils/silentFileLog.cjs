@@ -57,6 +57,57 @@ function enqueueJsonLine(filePath, entry) {
   });
 }
 
+// 单次打开文件句柄连续批量追加 JSONL，关闭时统一释放句柄以减少杀毒软件重复扫描。
+function createJsonLineWriter(filePath) {
+  const pending = [];
+  let closed = false;
+  let stopped = false;
+  let notify = null;
+
+  const wake = () => {
+    const resolve = notify;
+    notify = null;
+    resolve?.();
+  };
+
+  const op = enqueueFileOperation(filePath, async (targetPath) => {
+    await fs.mkdir(path.dirname(targetPath), { recursive: true });
+    const handle = await fs.open(targetPath, 'a');
+    try {
+      while (!closed || pending.length > 0) {
+        if (pending.length > 0) {
+          await handle.write(pending.splice(0).join(''), null, 'utf-8');
+        } else {
+          await new Promise((resolve) => {
+            notify = resolve;
+          });
+        }
+      }
+    } finally {
+      stopped = true;
+      pending.length = 0;
+      await handle.close();
+    }
+  });
+  void op?.finally(() => {
+    stopped = true;
+    pending.length = 0;
+  });
+
+  return {
+    write(entry) {
+      if (closed || stopped) return;
+      pending.push(`${serializeJson(entry)}\n`);
+      wake();
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      wake();
+    },
+  };
+}
+
 // 异步覆盖 JSON 文件，可在终态写入失败时尽力清理旧文件。
 function enqueueJsonReplace(filePath, payload, options = {}) {
   try {
@@ -111,6 +162,7 @@ async function enqueueLogRemoval(filePath, snapshot) {
 }
 
 module.exports = {
+  createJsonLineWriter,
   enqueueDailyJsonLine,
   enqueueJsonLine,
   enqueueJsonReplace,

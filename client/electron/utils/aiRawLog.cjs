@@ -1,7 +1,7 @@
 const path = require('node:path');
 const { getAiRawLogsDir } = require('./paths.cjs');
 const { buildAiLogFileName } = require('./aiLog.cjs');
-const { enqueueJsonLine } = require('./silentFileLog.cjs');
+const { createJsonLineWriter } = require('./silentFileLog.cjs');
 
 // 保存错误原文及原因链，不用响应正文覆盖本地异常。
 function serializeRawLogError(error) {
@@ -17,18 +17,21 @@ function serializeRawLogError(error) {
   };
 }
 
-// 同一请求的原始数据按时间追加到独立文件；日志异常不影响模型调用。
-function createAiRawLog(app, requestId, logTitle) {
+// 开发者模式下将同一请求的原始数据按单句柄连续追加到独立文件；普通模式关闭。
+function createAiRawLog(app, config, requestId, logTitle) {
+  if (!config?.developer_mode) return null;
   const fileName = buildAiLogFileName({ request_id: requestId, log_title: logTitle }).replace(/\.json$/, '.jsonl');
   const filePath = path.join(getAiRawLogsDir(app), fileName);
+  const writer = createJsonLineWriter(filePath);
   const startedAt = Date.now();
   let attempts = 0;
   let totalBytes = 0;
+  let closed = false;
 
-  // 复用逐文件 FIFO 队列，保存完整记录且不等待磁盘写入。
+  // 写入单请求流队列，内存合并分片且不等待磁盘写入。
   function record(type, data = {}) {
     try {
-      enqueueJsonLine(filePath, { type, created_at: new Date().toISOString(), ...data });
+      writer.write({ type, created_at: new Date().toISOString(), ...data });
     } catch {
       // 日志采集不能打断请求。
     }
@@ -132,14 +135,17 @@ function createAiRawLog(app, requestId, logTitle) {
         },
       };
     },
-    // 业务调用结束时追加总结果，不覆盖此前的请求或响应。
+    // 业务调用结束时追加总结果并关闭文件句柄，不覆盖此前的请求或响应。
     finish(status, error, signal) {
+      if (closed) return;
       record('end', {
         request_id: requestId, status, attempts,
         duration_ms: Date.now() - startedAt, received_bytes: totalBytes,
         error: serializeRawLogError(error),
         abort_reason: signal?.aborted ? serializeRawLogError(signal.reason) : null,
       });
+      closed = true;
+      writer.close();
     },
   };
 }
