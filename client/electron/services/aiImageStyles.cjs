@@ -8,6 +8,7 @@ const AI_IMAGE_STYLES = {
   cutaway_illustration: { label: '剖视透视插画', usage: '剖视图、物理结构、原理', hint: '画面采用剖切透视的技术插画风格，剖开外壳或结构层展示内部构造，层次与连接关系清楚。' },
   exploded_view: { label: '爆炸分解图', usage: '组件构成、装配关系', hint: '画面采用爆炸分解图风格，各组成部件沿装配方向有序分离排布，装配关系清楚。' },
   line_drawing: { label: '技术线稿', usage: '工艺、结构、操作要点', hint: '画面采用简洁的单色技术线稿风格，线条规整、疏密有度，重点部位清晰。' },
+  cad_drawing: { label: 'CAD工程制图', usage: '平面布置、总图、工程图纸', hint: '画面采用标准 AutoCAD 二维垂直正俯视工程图纸制图风格，纯白图纸底色、标准CAD双线图框与图例表、精确二维正交几何线型与CAD剖面斜线填充图案（Hatch），严禁三维立体、轴测倾斜视角、透视光影与航拍实景照片。' },
   flat_illustration: { label: '扁平矢量插画', usage: '概念图、对比示意', hint: '画面采用扁平矢量插画风格，色块简洁、造型概括，主题关系清晰。' },
 };
 

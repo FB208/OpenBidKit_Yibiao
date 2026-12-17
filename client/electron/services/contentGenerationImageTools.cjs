@@ -227,8 +227,8 @@ function imageToolNames(kinds) {
 // registerImageKinds 控制会话启动时注册的工具集合；getImageConfig 支持在普通正文阶段与专项指南阶段之间动态切换生效的生成方式和源码附加规则。
 function createContentGenerationImageTools({
   aiService, signal, localImageRenderService, onActivity, codingImageOptimization = false,
-  imageKinds = [], registerImageKinds = imageKinds, imagePromptAppendix = '',
-  getImageConfig = () => ({ imageKinds, imagePromptAppendix }),
+  imageKinds = [], registerImageKinds = imageKinds, imagePromptAppendix = '', aiImagePromptAppendix = '',
+  getImageConfig = () => ({ imageKinds, imagePromptAppendix, aiImagePromptAppendix }),
   sections = [], getSections = () => sections, beforeApply = () => {}, failTask = () => {},
   taskDir = TASK_DIR, listDir = LIST_DIR, resourceWorkspaceDir,
 }, { Type, workspaceDir: taskWorkspaceDir }) {
@@ -241,6 +241,7 @@ function createContentGenerationImageTools({
       kinds,
       generations: allowedImageGenerations(kinds),
       promptAppendix: config.imagePromptAppendix ?? imagePromptAppendix,
+      aiPromptAppendix: config.aiImagePromptAppendix ?? aiImagePromptAppendix,
     };
   };
   // 记录图片产物与对应 Coding 源码文件的精确关联，供专项校验按实际引用图片定位源码。
@@ -513,14 +514,16 @@ function createContentGenerationImageTools({
     description: generateDescription,
     parameters: Type.Object({}, { additionalProperties: false }),
     async execute(_callId, _params, toolSignal, onUpdate) {
-      const { kinds: currentKinds, promptAppendix } = activeConfig();
+      const { kinds: currentKinds, promptAppendix, aiPromptAppendix } = activeConfig();
       if (!currentKinds.length) throw new Error('当前阶段未开启图片生成');
       const { images } = readTaskFile(taskWorkspaceDir, 'images', taskDir, currentKinds);
       return runImageBatch(images, toolSignal, onUpdate, async (image, result, combinedSignal) => {
         const { image_id, kind, prompt, frame_size, svg_mode } = image;
         if (kind === 'ai') {
           const { image_id: _id, kind: _kind, regenerate: _regenerate, ...params } = image;
-          const generated = await aiService.generateImage({ ...params, signal: combinedSignal });
+          const aiAppendix = String(aiPromptAppendix || '').trim();
+          const finalPrompt = aiAppendix ? `${params.prompt}\n\n${aiAppendix}` : params.prompt;
+          const generated = await aiService.generateImage({ ...params, prompt: finalPrompt, signal: combinedSignal });
           combinedSignal.throwIfAborted();
           // 生图服务的本地路径和预览地址只供程序复制，不写入模型上下文。
           Object.assign(result, { status: 'success', asset_ref: saveImage(fs.readFileSync(generated.file_path), path.extname(generated.file_path)) });

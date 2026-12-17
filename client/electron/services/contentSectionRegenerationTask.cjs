@@ -121,6 +121,7 @@ async function runContentSectionRegenerationTask({ agentService, aiService, work
     const bidRequirementsText = buildBidRequirementsText(stored);
     const globalFactsMarkdown = formatGlobalFactsForPrompt(stored.globalFacts || []);
     const credentialInputs = extractCredentialSpecializedInputs(credentialLibraryService);
+    const userImageKinds = resolveImageKinds(stored.contentGenerationOptions);
     const planResponse = orchestratorService.getExecutionPlan({
       requests: [{
         content_mode: section.content_mode,
@@ -134,6 +135,7 @@ async function runContentSectionRegenerationTask({ agentService, aiService, work
       credential_equipment_items: credentialInputs.credential_equipment_items,
       forbidden_identity_terms: credentialInputs.forbidden_identity_terms,
       current_year: new Date().getFullYear(),
+      ai_image_enabled: userImageKinds.includes('ai'),
     });
     const plan = planResponse.plans?.[section.content_mode];
     if (!plan) throw new Error(`闭源专项指南未返回 ${section.content_mode} 的单节执行方案`);
@@ -154,6 +156,7 @@ async function runContentSectionRegenerationTask({ agentService, aiService, work
     ? (specializedContext.plan.allowed_image_kinds?.length ? specializedContext.plan.allowed_image_kinds : ['html', 'svg'])
     : resolveImageKinds(stored.contentGenerationOptions);
   const imagePromptAppendix = specializedContext?.plan.image_prompt_appendix || '';
+  const aiImagePromptAppendix = specializedContext?.plan.ai_image_prompt_appendix || '';
   const runtime = {
     ...previousRuntime, generation_started: true, target_item_id: id,
     section_words: { ...(previousRuntime.section_words || {}) },
@@ -309,7 +312,7 @@ async function runContentSectionRegenerationTask({ agentService, aiService, work
           if (!continuing) context.baseline?.setGroup(BASELINE_GROUPS.sections, listSectionFiles(workspaceDir).filter(item => item !== file));
           // 配图遇服务端连续失败时直接结束本次修改，不交回 Agent 反复重试。
           return createContentGenerationImageTools({
-            aiService, signal, codingImageOptimization, imageKinds, imagePromptAppendix,
+            aiService, signal, codingImageOptimization, imageKinds, imagePromptAppendix, aiImagePromptAppendix,
             sections: [{ ...(specializedContext?.targetNode || section), file }],
             failTask: error => { if (!controller.signal.aborted) controller.abort(error); },
             taskDir: TASK_SUBDIR, listDir: `${LIST_DIR}/${SECTION_MODIFICATION_SUBDIR}`,

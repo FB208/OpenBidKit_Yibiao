@@ -664,8 +664,12 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
   const generationToolNames = () => [...planningTools, ...generationTools.map(tool => tool.name).filter(name => !disabledUserImageTools.has(name))];
   const specializedToolNames = (allowedKinds = ['html', 'svg']) => [...planningTools, ...imageToolNames(allowedKinds), SUBMISSION_FIX_TOOL];
   const getImageConfig = () => stage === 'specialized-generating' && specializedState?.status === 'running'
-    ? { imageKinds: specializedState.allowed_image_kinds || ['html', 'svg'], imagePromptAppendix: specializedState.image_prompt_appendix || '' }
-    : { imageKinds, imagePromptAppendix: '' };
+    ? {
+      imageKinds: specializedState.allowed_image_kinds || ['html', 'svg'],
+      imagePromptAppendix: specializedState.image_prompt_appendix || '',
+      aiImagePromptAppendix: specializedState.ai_image_prompt_appendix || '',
+    }
+    : { imageKinds, imagePromptAppendix: '', aiImagePromptAppendix: '' };
   const getActiveTargets = workspaceDir => {
     const decisions = JSON.parse(fs.readFileSync(path.join(workspaceDir, INPUT_FILES.decisions), 'utf8'));
     if (stage === 'specialized-generating' && specializedState?.status === 'running') {
@@ -705,6 +709,7 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
       credential_equipment_items: orchestratorContext?.credentialEquipmentItems || [],
       forbidden_identity_terms: orchestratorContext?.forbiddenIdentityTerms || [],
       current_year: new Date().getFullYear(),
+      ai_image_enabled: imageKinds.includes('ai'),
     });
     const plan = response.plans?.[closedTask.content_mode];
     if (!plan) throw new Error(`闭源专项指南未返回 ${closedTask.content_mode} 的执行方案`);
@@ -721,6 +726,7 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
       allowed_image_kinds: allowedKinds,
       dark_bid_monochrome: Boolean(plan.dark_bid_monochrome),
       image_prompt_appendix: plan.image_prompt_appendix || '',
+      ai_image_prompt_appendix: plan.ai_image_prompt_appendix || '',
       last_retry_prompt: '',
     };
     return { plan, stageFiles, nextState, targetNodes };
