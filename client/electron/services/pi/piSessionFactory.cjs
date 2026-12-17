@@ -28,6 +28,8 @@ const { shouldSkipDiagnosis } = require('./piStallDiagnosis.cjs');
 // 业务工具连续失败诊断阈值：相同报错连续 3 次判定卡死；每次报错不同时允许推进修复，累计 6 次仍未成功再介入诊断。
 const BUSINESS_TOOL_SAME_ERROR_THRESHOLD = 3;
 const BUSINESS_TOOL_TOTAL_FAILURE_THRESHOLD = 6;
+// 模型 bash 工具未传 timeout 时的默认超时（秒），避免死循环命令无限挂起。
+const DEFAULT_BASH_TIMEOUT_SECONDS = 300;
 let piModulesPromise = null;
 const FIXED_TOOL_LIST_INSTRUCTIONS = '工具列表覆盖本任务的全部阶段。read、write、edit、bash、grep、find、ls 全程可用，优先按当前任务指导选择工具；业务工具仍按当前阶段使用。';
 
@@ -191,14 +193,26 @@ async function createPiSession({ workspaceDir, sessionsDir, sessionFile, environ
     ],
   });
   await resourceLoader.reload();
+  const localBashOps = codingAgent.createLocalBashOperations({ shellPath: environment.shellPath });
   const bashTool = codingAgent.createBashToolDefinition(workspaceDir, {
     shellPath: environment.shellPath,
     commandPrefix: environment.shellCommandPrefix,
+    operations: {
+      // 模型未传 timeout 时默认使用 300 秒；显式传入时按模型指定值执行。
+      exec: (command, cwd, options) => localBashOps.exec(command, cwd, {
+        ...options,
+        timeout: options?.timeout ?? DEFAULT_BASH_TIMEOUT_SECONDS,
+      }),
+    },
     spawnHook: ({ command, cwd, env }) => ({
       command,
       cwd,
       env: { ...env, ...environment.env },
     }),
+  });
+  bashTool.parameters = typebox.Type.Object({
+    command: typebox.Type.String({ description: 'Bash command to execute' }),
+    timeout: typebox.Type.Optional(typebox.Type.Number({ description: `Timeout in seconds (optional, default ${DEFAULT_BASH_TIMEOUT_SECONDS} seconds)` })),
   });
   const jsonValidationTool = codingAgent.defineTool(createPiJsonValidationTool({
     Type: typebox.Type,
