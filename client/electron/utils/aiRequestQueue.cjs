@@ -102,6 +102,18 @@ function createAiRequestQueue(options = {}) {
     }
   }
 
+  // 高优请求（如主 Agent 思考）排在普通等待子任务之前，同优先级保持先进先出。
+  function insertQueuedJob(job) {
+    if (job.priority === 'high') {
+      const index = queue.findIndex((item) => item.priority !== 'high');
+      if (index >= 0) {
+        queue.splice(index, 0, job);
+        return;
+      }
+    }
+    queue.push(job);
+  }
+
   function scheduleRetry(job) {
     job.state = 'retrying';
     retryingJobs.add(job);
@@ -110,7 +122,7 @@ function createAiRequestQueue(options = {}) {
       job.retryTimer = null;
       if (!rejectIfPaused(job)) {
         job.state = 'queued';
-        queue.push(job);
+        insertQueuedJob(job);
         pump();
       }
     }, getAiRetryDelayMs(job.attempts - 1));
@@ -150,6 +162,7 @@ function createAiRequestQueue(options = {}) {
         onAbort: null,
         attempts: 1,
         maxAttempts: Math.max(1, Math.floor(Number(options.maxAttempts) || AI_REQUEST_MAX_ATTEMPTS)),
+        priority: options.priority === 'high' ? 'high' : 'normal',
         retryTimer: null,
         state: 'queued',
         settled: false,
@@ -166,7 +179,7 @@ function createAiRequestQueue(options = {}) {
         return;
       }
 
-      queue.push(job);
+      insertQueuedJob(job);
       pump();
     });
   }

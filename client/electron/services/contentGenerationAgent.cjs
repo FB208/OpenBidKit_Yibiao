@@ -389,8 +389,7 @@ function readContentGenerationResult(workspaceDir, { checkStructure = false, ima
 // Agent 批量提交写作任务；复用 scoped AI 队列实现真实并发和统一取消。
 // submissionOptions 返回当前阶段的提交校验条件，供提交问题修复工具复查小节。
 // 批量请求遇服务端连续失败时 failTask 结束整个任务，避免交回 Agent 反复重试。
-function createContentGenerationTools({ aiService, agentService, generationOptions = {}, registerImageKinds, getImageConfig, getActiveTargets, hasKnowledgeBase = false, signal, onActivity, imageProtection, consistency, tableCleanup, wordAdjust, onProgress = () => {}, submissionOptions = () => ({}), failTask = () => {} }, { Type, workspaceDir, setActiveTools, baseline }) {
-  const activity = { pending: 0 };
+function createContentGenerationTools({ aiService, agentService, generationOptions = {}, registerImageKinds, getImageConfig, getActiveTargets, hasKnowledgeBase = false, signal, activity = { pending: 0 }, onActivity, imageProtection, consistency, tableCleanup, wordAdjust, onProgress = () => {}, submissionOptions = () => ({}), failTask = () => {} }, { Type, workspaceDir, setActiveTools, baseline }) {
   const read = file => fs.readFileSync(path.join(workspaceDir, file), 'utf8');
   const imageKinds = resolveImageKinds(generationOptions);
   const allRegisteredImageKinds = registerImageKinds || imageKinds;
@@ -520,7 +519,7 @@ ${job.references || '未提供'}`),
   ...createContentGenerationWordTools({ aiService, signal, activity, onActivity, imageProtection, inspectSection, wordAdjust, failTask,
     validateHtml: html => assertHtmlStructure(checkSectionHtml(html)) }, { Type, workspaceDir, setActiveTools }),
   ...createContentGenerationImageTools({
-    aiService, signal, onActivity, failTask,
+    aiService, signal, activity, allowAsyncBatch: true, onActivity, failTask,
     imageKinds, registerImageKinds: allRegisteredImageKinds,
     getImageConfig,
     getSections: activeTargets,
@@ -550,7 +549,7 @@ function mainImageToolSteps(kinds) {
     `在当前会话中完成所需图片：将本轮待生成的新增图片写入 ${taskFilePath('images')}，格式为 {"images":[{"image_id":"清单标识","kind":"${imageKindList(kinds)}","prompt":"…"}]}，写完后调用 generate-section-images 提交；每项提供清单 image_id、kind、prompt。`,
     kinds.includes('ai') ? 'AI 项 size 必填，逐图读取对应 figure 的 data-yb-size，按 square=1:1、wide=3:2、tall=3:4、panorama=16:9 选择匹配的具体生图尺寸；当前金龙 gpt-image-2-1k 的 tall 使用已验证的 768x1024。不能把画框名称作为尺寸，不得省略 size 或统一使用默认方图；prompt 中保留相同的宽高比例和横向/竖向构图方向。AI 项 style 必填，按 template 注明的画面形式选择对应值；prompt 正向描述画面，不写与 style 冲突的风格，也不重复罗列品牌、水印、无关文字等由程序统一追加的限制。' : '',
     source ? `${sourceLabel} 项必填 frame_size（与正文画框一致）${svg ? '；SVG 项另必填 svg_mode（按配图类型对照表.md 中 svg: 后的子模式填写 infographic、diagram 或 anatomy）' : ''}，prompt 写明图片类型、表达目的、主要对象/分区/节点及其空间或逻辑关系、准确内容和数据，不只给文件路径或要求并发模型自行检索。` : '',
-    `程序读取全部条目，向对应生成队列提交任务，超限自动排队${source ? '；源码生成、本地 Coding 转图及源码报错/版面优化修复均在 generate-section-images 工具内部自动闭环完成，无须手工读取或修改绘图源码' : ''}。已有有效图片的项自动跳过，需要替换已有图片时该项加 "regenerate": true，原方案图片不重新生成。每张成功图片由程序立即回填正文；提交结束后按返回的 unresolved 检查 status、stage 和 error 处理未成功项。`,
+    `程序读取全部条目，向对应生成队列提交任务，超限自动排队${source ? '；源码生成、本地 Coding 转图及源码报错/版面优化修复均在 generate-section-images 工具内部自动闭环完成，无须手工读取或修改绘图源码' : ''}。图片较少时一次写入直接调用（默认 wait=true）；图片较多需分批读取与编写时，前几批调用 generate-section-images 传 {"wait":false} 非阻塞投递后台并发执行并立即返回，无须等待即可覆盖写入下一批继续提交，最后一批传 {"wait":true}（或不传 wait）统一等待全部已投递批次完成并汇总结果（分批投递汇合完成前不要编辑已生成的小节 HTML）。已有有效图片的项自动跳过，需要替换已有图片时该项加 "regenerate": true，原方案图片不重新生成。每张成功图片由程序立即回填正文；汇合结束后按返回的 unresolved 检查 status、stage 和 error 处理未成功项。`,
     source ? `${sourceLabel} 项若返回 stage="exhausted"，说明内部自动修复已耗尽、原提示词构图过于复杂无法成图：禁止读取或修改旧源码，也不要调用 render 转图工具修补；直接将该插图位置更换为节点更少、结构更简单的图片内容（按需同步调整对应正文 figure 的提示词与图注，必要时在允许的配图方式内选用更简洁的表达形式），更新 ${taskFilePath('images')} 后重新提交 generate-section-images 重绘（仅限 1 次机会）。` : '',
     `图片工具成功后由程序直接更新对应 img 的引用，无须再调用 apply-section-images，也不必手工编辑正文。仅对返回 applied=false 的项，按 apply_error 刷新清单后写入 ${taskFilePath('applyImages')}（每项 image_id、图片工具返回的 asset_ref 和 previous_asset_ref），再调用 apply-section-images 重试。不要回填状态非 success 的项，不填写 src，不虚构路径，不把源码嵌入正文。图组中每张图片均须生成。暂停恢复时先核对最新图片清单（成功图片已回填）；已完成的图片再次提交时自动跳过，未完成项继续提交 generate-section-images。失败不得默认为成功。`,
   ].join('');
@@ -611,6 +610,7 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
   let toolContext;
   let imageProtection;
   let generationTools;
+  const generationActivity = { pending: 0 };
   // 本任务注册的全部业务工具，空转收尾时由程序代为执行单工具阶段的工具。
   let stageTools = [];
   // 程序代执行工具后重新读取的正文结果；之后有新的提交验收时清空。
@@ -1162,7 +1162,7 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
       generationTools = createContentGenerationTools({
         aiService, agentService, generationOptions,
         registerImageKinds: registeredImageKinds, getImageConfig, getActiveTargets,
-        hasKnowledgeBase, signal, onProgress, onActivity, wordAdjust,
+        hasKnowledgeBase, signal, activity: generationActivity, onProgress, onActivity, wordAdjust,
         imageProtection: protection, consistency, tableCleanup, submissionOptions, failTask,
       }, context);
       const layoutTools = createContentGenerationLayoutTools({ aiService, signal, layout, onActivity, failTask }, context);
@@ -1175,6 +1175,12 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
         const file = path.join(context.workspace_dir, planning.outputFile);
         if (!fs.existsSync(file)) return { value: null, issues: [{ severity: 'blocking', file: planning.outputFile, message: planning.outputFile + ' 尚未生成，请按本阶段要求保存结果。' }] };
         return planning.validate(fs.readFileSync(file, 'utf8'));
+      }
+      if (generationActivity.pending > 0) {
+        return {
+          value: null,
+          issues: [{ severity: 'blocking', message: '仍有后台配图批次尚未汇合完成，请先调用 generate-section-images（传 wait=true 或不传 wait）等待全部配图完成后再提交。' }],
+        };
       }
       if (stage === 'specialized-generating') {
         onActivity?.({ progress: { step: 'result-check', label: '正在按专项指南校验图表与算术结果' } });

@@ -16,6 +16,10 @@ const SVG_MODE_EXTENSIONS = { infographic: '.infographic', diagram: '.svg', anat
 const INFOGRAPHIC_ICON_LIST = INFOGRAPHIC_ICON_KEYS.join('、');
 const IMAGE_SOURCE_MAP_FILE = '图片/源码映射.json';
 const CODING_SOURCE_MAX_REPAIRS = 2;
+const CODING_SOURCE_FIRST_BYTE_TIMEOUT_MS = 150000;
+const CODING_SOURCE_STREAM_IDLE_TIMEOUT_MS = 60000;
+const CODING_SOURCE_NORMAL_TIMEOUT_MS = 210000;
+const CODING_SOURCE_MAX_ATTEMPTS = 2;
 
 // Agent 的源码路径和正文图片引用均限定为当前工作区内的相对路径。
 function resolveImageWorkspaceFile(workspaceDir, file) {
@@ -227,7 +231,7 @@ function imageToolNames(kinds) {
 
 // registerImageKinds 控制会话启动时注册的工具集合；getImageConfig 支持在普通正文阶段与专项指南阶段之间动态切换生效的生成方式和源码附加规则。
 function createContentGenerationImageTools({
-  aiService, signal, localImageRenderService, onActivity, codingImageOptimization = false,
+  aiService, signal, localImageRenderService, onActivity, activity = { pending: 0 }, allowAsyncBatch = false, codingImageOptimization = false,
   imageKinds = [], registerImageKinds = imageKinds, imagePromptAppendix = '', aiImagePromptAppendix = '',
   getImageConfig = () => ({ imageKinds, imagePromptAppendix, aiImagePromptAppendix }),
   sections = [], getSections = () => sections, beforeApply = () => {}, failTask = () => {},
@@ -237,6 +241,18 @@ function createContentGenerationImageTools({
   const workspaceDir = resourceWorkspaceDir || taskWorkspaceDir;
   // 记录已耗尽过一轮内部自循环仍无法成图的 image_id，限制最多 1 次简化换图重绘。
   const exhaustedImageIds = new Set();
+  // 跨多批 wait=false 非阻塞投递共享的在途配图会话，在 wait=true 汇合或任务中止时释放。
+  let flightSession = null;
+
+  function releaseFlightSession(session) {
+    if (!session || session.released) return;
+    session.released = true;
+    if (session.pendingTracked) {
+      session.pendingTracked = false;
+      activity.pending = Math.max(0, activity.pending - 1);
+    }
+    if (flightSession === session) flightSession = null;
+  }
   const activeConfig = () => {
     const config = getImageConfig() || {};
     const kinds = Array.isArray(config.imageKinds) ? config.imageKinds : imageKinds;
@@ -399,6 +415,10 @@ function createContentGenerationImageTools({
         signal: combinedSignal,
         logTitle: `Agent 配图源码-${logKind}-${image_id}${attempt ? `-修复${attempt}` : ''}`,
         messages,
+        first_byte_timeout_ms: CODING_SOURCE_FIRST_BYTE_TIMEOUT_MS,
+        stream_idle_timeout_ms: CODING_SOURCE_STREAM_IDLE_TIMEOUT_MS,
+        normal_timeout_ms: CODING_SOURCE_NORMAL_TIMEOUT_MS,
+        max_attempts: CODING_SOURCE_MAX_ATTEMPTS,
       });
       combinedSignal.throwIfAborted();
 
@@ -543,6 +563,137 @@ function createContentGenerationImageTools({
     return output;
   }
 
+  // 支持多批 wait=false 非阻塞投递与末批 wait=true 统一汇合；相同 image_id 在途或本轮已成图自动去重复用。
+  async function submitOrJoinImageFlight(images, wait, toolSignal, onUpdate, processImage) {
+    const callerSignal = AbortSignal.any([signal, toolSignal].filter(Boolean));
+    callerSignal.throwIfAborted();
+    beforeApply();
+    if (new Set(images.map(image => image.image_id)).size !== images.length) throw new Error('同一任务文件中图片的 image_id 不能重复');
+    const currentImage = readImageReferences(images);
+    const skipped = image => { try { return completedImage(currentImage(image), image); } catch { return false; } };
+
+    let session = flightSession;
+    if (!session) {
+      session = {
+        entries: new Map(),
+        guard: createAiBatchGuard({ signal }),
+        fatalError: null,
+        pendingTracked: false,
+        released: false,
+      };
+      flightSession = session;
+      signal?.addEventListener?.('abort', () => releaseFlightSession(session), { once: true });
+    }
+
+    const newImages = images.filter((image) => {
+      const existing = session.entries.get(image.image_id);
+      if (!existing) return true;
+      if (!existing.settled) return false;
+      return existing.result.status !== 'success' && existing.result.status !== 'skipped';
+    });
+
+    if (newImages.length) {
+      report('images', '正在生成图片与本地转图', newImages.map(image => skipped(image)
+        ? { id: image.image_id, kind: image.kind, status: 'success', asset_ref: currentImage(image).asset_ref }
+        : { id: image.image_id, kind: image.kind, status: 'generating', source_ready: false }));
+    }
+
+    for (const image of newImages) {
+      const result = {
+        image_id: image.image_id,
+        kind: image.kind,
+        ...(image.kind !== 'ai' ? { frame_size: image.frame_size } : {}),
+        stage: 'generate',
+      };
+      const entry = { result, settled: false, promise: null };
+      entry.promise = (async () => {
+        try {
+          session.guard.signal.throwIfAborted();
+          const current = currentImage(image);
+          if (completedImage(current, image)) {
+            Object.assign(result, { status: 'skipped', stage: 'complete', asset_ref: current.asset_ref });
+          } else {
+            const fatal = await processImage(image, result, session.guard.signal);
+            if (fatal && !session.fatalError) session.fatalError = fatal;
+            session.guard.success();
+            if (result.status === 'success') {
+              result.stage = 'complete';
+              const latestCurrent = readImageReferences([image])(image);
+              const [applied] = applyImageReferences([{ image_id: image.image_id, asset_ref: result.asset_ref, previous_asset_ref: latestCurrent.asset_ref }]);
+              Object.assign(result, applied.status === 'success' ? { applied: true } : { applied: false, previous_asset_ref: latestCurrent.asset_ref, apply_error: applied.error });
+            }
+          }
+        } catch (error) {
+          const cancelled = isBatchCancelled(error, session.guard.signal);
+          if (!cancelled) session.guard.failure(error);
+          Object.assign(result, { status: cancelled ? 'cancelled' : 'error', error: error.message });
+        } finally {
+          entry.settled = true;
+        }
+        report('images', '正在生成图片与本地转图', [imageProgress(result)]);
+        return result;
+      })();
+      session.entries.set(image.image_id, entry);
+    }
+
+    if (wait === false) {
+      if (!session.pendingTracked) {
+        session.pendingTracked = true;
+        activity.pending += 1;
+      }
+      const allEntries = [...session.entries.values()];
+      const summary = {
+        queued_this_batch: newImages.length,
+        total_submitted: allEntries.length,
+        in_flight: allEntries.filter(entry => !entry.settled).length,
+        completed_so_far: allEntries.filter(entry => entry.settled && entry.result.status === 'success').length,
+        skipped_so_far: allEntries.filter(entry => entry.settled && entry.result.status === 'skipped').length,
+        waiting: false,
+      };
+      return toolResult(summary);
+    }
+
+    try {
+      const allPromises = Promise.all([...session.entries.values()].map(entry => entry.promise));
+      if (toolSignal) {
+        await Promise.race([
+          allPromises,
+          new Promise((_, reject) => {
+            if (toolSignal.aborted) reject(toolSignal.reason || new Error('工具调用已取消'));
+            else toolSignal.addEventListener('abort', () => reject(toolSignal.reason || new Error('工具调用已取消')), { once: true });
+          }),
+        ]);
+      } else {
+        await allPromises;
+      }
+    } finally {
+      if ([...session.entries.values()].every(entry => entry.settled) || signal?.aborted) {
+        releaseFlightSession(session);
+      }
+    }
+
+    const results = [...session.entries.values()].map(entry => entry.result);
+    if (session.guard.error) failTask(session.guard.error);
+    const applied = results.filter(result => result.applied !== undefined);
+    if (applied.length) report('image-apply', '正在回填图片地址', applied.map(result => ({ id: result.image_id, status: result.applied ? 'success' : 'error' })));
+    if (!session.guard.error && session.fatalError && !callerSignal.aborted) {
+      failTask(session.fatalError);
+      throw session.fatalError;
+    }
+    const unresolved = results.filter(result => result.status !== 'skipped' && (result.status !== 'success' || !result.applied));
+    const cancelled = session.guard.signal.aborted ? { cancelled: true } : {};
+    const output = toolResult({ results, ...cancelled }, {
+      total: results.length,
+      applied: applied.filter(result => result.applied).length,
+      skipped: results.filter(result => result.status === 'skipped').length,
+      unresolved,
+      ...cancelled,
+    });
+    if (unresolved.length) output.isError = true;
+    onUpdate?.(toolResult({ completed: results.length, total: results.length }));
+    return output;
+  }
+
   // 主流程在编排与还原后提供最终目标；单节修改直接传入固定目标；投标文件调整按当前目录读取 AI 小节。
   const getTargets = () => new Map(getSections().map(section => [section.id, section]));
   const listFile = `${listDir}/正文图片清单.json`;
@@ -558,7 +709,8 @@ function createContentGenerationImageTools({
     sourceKinds.length ? `${sourceLabel} 项必填 frame_size（与正文 figure 的 data-yb-size 一致）${hasSvg ? '；SVG 项另必填 svg_mode（按配图类型对照表.md 中 svg: 后的子模式填写 infographic、diagram 或 anatomy：infographic=AntV信息图DSL，diagram=出版级蓝图纯SVG，anatomy=iso-kit 3D等轴测工程图脚本）' : ''}，prompt 写明图片类型、表达目的、主要对象/分区/节点及其空间或逻辑关系、准确内容和数据，保留与正文画框一致的宽高比例及构图方向，不只给文件路径或要求模型检索。` : '',
     `${skipNote}${TASK_FILE_WRITING}`,
     `${[hasAi && 'AI 使用生图队列', sourceKinds.length && `${sourceLabel} 使用文本队列生成源码并自动进入本地 Coding 转图队列（工具内自动完成源码提取校验、报错修复与版面优化）`].filter(Boolean).join('，')}；超限自动排队。`,
-    '每张成功后程序立即回填正文图片引用，无须再调用回填工具。返回 total、applied（本次成功并回填的数量）、skipped（已有图片跳过的数量）和 unresolved；unresolved 只列未成功或回填失败的项，含 status、stage、asset_ref、error，回填失败另有 apply_error 与 previous_asset_ref，可刷新清单后用回填工具重试。',
+    allowAsyncBatch ? '图片较少时一次写完直接调用（默认 wait=true）；图片较多需分多批编写时，前几批传 {"wait":false} 非阻塞投递后台并发执行并立即返回，无须等待即可继续覆盖编写并提交下一批，最后一批传 {"wait":true}（或不传 wait）统一等待全部批次完成并汇总结果。' : '',
+    `每张成功后程序立即回填正文图片引用，无须再调用回填工具。${allowAsyncBatch ? 'wait=true 汇合时' : ''}返回全量 total、applied（成功并回填数量）、skipped（已有图片跳过数量）和 unresolved；unresolved 只列未成功或回填失败的项，含 status、stage、asset_ref、error，回填失败另有 apply_error 与 previous_asset_ref，可刷新清单后用回填工具重试。`,
     sourceKinds.length ? `${sourceLabel} 若返回 stage="exhausted" 表示内部自动修复已耗尽、原提示词无法成图：禁止读取或修改旧源码，直接将该插图位置更换为节点更少、结构更简单的图片内容（按需同步调整正文 figure 提示词与图注）后重新提交本工具重绘（仅限 1 次机会，二次仍失败任务将终止）。` : '',
     '暂停结果保留已完成产物，恢复仅补未完成项。',
   ].join('');
@@ -588,8 +740,10 @@ function createContentGenerationImageTools({
       const added = parsed.filter(image => !image.reused_original);
       const count = (list, key) => list.reduce((counts, item) => ({ ...counts, [key(item)]: (counts[key(item)] || 0) + 1 }), {});
       const tables = new Set(added.filter(image => image.table).map(image => image.table));
+      const inFlightCount = flightSession ? [...flightSession.entries.values()].filter(entry => !entry.settled).length : 0;
       const summary = {
         new_images: added.length, reused_original_images: parsed.length - added.length,
+        ...(inFlightCount ? { in_flight_images: inFlightCount } : {}),
         new_images_by_generation: { ...Object.fromEntries([...generations].map(generation => [generation, 0])), ...count(added, image => image.generation) },
         new_layout_groups: { single: added.filter(image => image.layout === 'single').length, imageText: 0, threeImages: 0, fourImages: 0,
           ...count([...tables], table => table.attribs['data-yb-preset'] || 'unknown') },
@@ -615,6 +769,9 @@ function createContentGenerationImageTools({
     async execute(_callId, _params, toolSignal) {
       const combinedSignal = AbortSignal.any([signal, toolSignal].filter(Boolean));
       combinedSignal.throwIfAborted();
+      if (flightSession && [...flightSession.entries.values()].some(entry => !entry.settled)) {
+        throw new Error('仍有后台配图批次正在生成，请先调用 generate-section-images（wait=true）等待全部配图汇合完成');
+      }
       beforeApply();
       const { images } = readTaskFile(taskWorkspaceDir, 'applyImages', taskDir);
       report('image-apply', '正在回填图片地址', images.map(image => ({ id: image.image_id, status: 'running' })));
@@ -626,12 +783,15 @@ function createContentGenerationImageTools({
   }, ...(registerImageKinds.length ? [{
     name: 'generate-section-images', label: '批量生成正文图片', executionMode: 'sequential',
     description: generateDescription,
-    parameters: Type.Object({}, { additionalProperties: false }),
-    async execute(_callId, _params, toolSignal, onUpdate) {
+    parameters: Type.Object(allowAsyncBatch ? {
+      wait: Type.Optional(Type.Boolean({ description: '是否等待已投递批次全部完成后再返回；多批投递时前几批传 false 立即返回继续准备下一批，最后一批传 true（默认 true）统一汇合结果。' })),
+    } : {}, { additionalProperties: false }),
+    async execute(_callId, params, toolSignal, onUpdate) {
       const { kinds: currentKinds, promptAppendix, aiPromptAppendix } = activeConfig();
       if (!currentKinds.length) throw new Error('当前阶段未开启图片生成');
       const { images } = readTaskFile(taskWorkspaceDir, 'images', taskDir, currentKinds);
-      return runImageBatch(images, toolSignal, onUpdate, async (image, result, combinedSignal) => {
+      const wait = !allowAsyncBatch || params?.wait !== false;
+      return submitOrJoinImageFlight(images, wait, toolSignal, onUpdate, async (image, result, combinedSignal) => {
         const { image_id, kind, prompt, frame_size, svg_mode } = image;
         if (kind === 'ai') {
           const { image_id: _id, kind: _kind, regenerate: _regenerate, ...params } = image;

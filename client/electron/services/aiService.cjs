@@ -33,6 +33,8 @@ const { buildImageStylePrompt } = require('./aiImageStyles.cjs');
 const { normalizeTokenUsage } = textTokenStatsStore;
 
 const AI_REQUEST_TIMEOUT_MS = 600000;
+const AI_STREAM_FIRST_BYTE_TIMEOUT_MS = 180000;
+const AI_STREAM_IDLE_TIMEOUT_MS = 60000;
 const IMAGE_DOWNLOAD_ATTEMPT_TIMEOUT_MS = 60000;
 const IMAGE_DOWNLOAD_FAMILIES = [4, 6];
 const MULTIMODAL_IMAGE_MAX_EDGE = 2048;
@@ -155,7 +157,11 @@ function extractGoogleUsage(responseData) {
   return normalizeTokenUsage(responseData?.usageMetadata || responseData?.usage_metadata);
 }
 
-function normalizeRequestTimeoutMs(request) {
+function normalizeRequestTimeoutMs(request, requestMode) {
+  if (requestMode === 'normal') {
+    const normalTimeoutMs = Number(request?.normal_timeout_ms);
+    if (Number.isFinite(normalTimeoutMs) && normalTimeoutMs > 0) return normalTimeoutMs;
+  }
   const timeoutMs = Number(request?.timeout_ms);
   return Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : AI_REQUEST_TIMEOUT_MS;
 }
@@ -364,6 +370,62 @@ async function runWithOperationTimeout(runner, timeoutMs = AI_REQUEST_TIMEOUT_MS
   } finally {
     timeout.clear();
   }
+}
+
+// 流式请求两段式活水秒表：首包前按 firstByteTimeoutMs 计时，收到首块流字节后每次重置为 idleTimeoutMs。
+function createStreamWatchdog({
+  firstByteTimeoutMs = AI_STREAM_FIRST_BYTE_TIMEOUT_MS,
+  idleTimeoutMs = AI_STREAM_IDLE_TIMEOUT_MS,
+  parentSignal,
+} = {}) {
+  const controller = new AbortController();
+  const firstMs = Number(firstByteTimeoutMs) > 0 ? Math.floor(Number(firstByteTimeoutMs)) : AI_STREAM_FIRST_BYTE_TIMEOUT_MS;
+  const idleMs = Number(idleTimeoutMs) > 0 ? Math.floor(Number(idleTimeoutMs)) : AI_STREAM_IDLE_TIMEOUT_MS;
+  let hasFirstByte = false;
+  let timer = null;
+  let timeoutError = null;
+  let rejectTimeout = null;
+  const timeoutPromise = new Promise((_resolve, reject) => {
+    rejectTimeout = reject;
+  });
+  timeoutPromise.catch(() => {});
+
+  const reset = () => {
+    if (controller.signal.aborted || parentSignal?.aborted) return;
+    if (timer) clearTimeout(timer);
+    const waitMs = hasFirstByte ? idleMs : firstMs;
+    timer = setTimeout(() => {
+      const message = hasFirstByte
+        ? `AI 流式响应中断超时（${Math.round(idleMs / 1000)} 秒无数据）`
+        : `AI 流式首包响应超时（${Math.round(firstMs / 1000)} 秒）`;
+      timeoutError = markAiRequestError(new Error(message), { retryable: true });
+      controller.abort(timeoutError);
+      rejectTimeout(timeoutError);
+    }, waitMs);
+  };
+
+  const clear = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  parentSignal?.addEventListener?.('abort', clear, { once: true });
+  reset();
+
+  return {
+    signal: parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal,
+    get error() { return timeoutError; },
+    touch() {
+      hasFirstByte = true;
+      reset();
+    },
+    race(promise) {
+      return Promise.race([promise, timeoutPromise]);
+    },
+    clear,
+  };
 }
 
 // 向指定 Jev 端点和模型请求二分类答案，沿用文本请求统计。
@@ -1204,27 +1266,36 @@ async function readSseJsonStream(response, options = {}) {
     throw markAiRequestError(new Error(options.unreadableMessage || 'AI 流式响应不可读'), { retryable: true });
   }
 
+  const { watchdog } = options;
   const decoder = new TextDecoder('utf-8');
   const state = { done: false };
   let buffer = '';
 
-  while (!state.done) {
-    const { value, done } = await reader.read();
-    if (done) {
-      break;
-    }
-
-    if (value?.byteLength) notifyAiResponse();
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() || '';
-
-    for (const line of lines) {
-      await readSseJsonDataLine(line, state, options);
-      if (state.done) {
+  try {
+    while (!state.done) {
+      const { value, done } = watchdog ? await watchdog.race(reader.read()) : await reader.read();
+      if (done) {
         break;
       }
+
+      if (value?.byteLength) {
+        watchdog?.touch();
+        notifyAiResponse();
+      }
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+
+      for (const line of lines) {
+        await readSseJsonDataLine(line, state, options);
+        if (state.done) {
+          break;
+        }
+      }
     }
+  } catch (error) {
+    try { reader.cancel().catch(() => {}); } catch {}
+    throw watchdog?.error || error;
   }
 
   buffer += decoder.decode();
@@ -1239,10 +1310,11 @@ async function readSseJsonStream(response, options = {}) {
   }
 }
 
-async function readOpenAIChatStream(response) {
+async function readOpenAIChatStream(response, watchdog) {
   const state = { usage: null, contentParts: [], finishReason: null };
 
   await readSseJsonStream(response, {
+    watchdog,
     unreadableMessage: 'AI 流式响应不可读',
     parseErrorMessage: 'AI 流式响应解析失败',
     failureMessage: 'AI 流式请求失败',
@@ -1292,9 +1364,20 @@ async function requestTextAiNormal(app, config, requestBody, options = {}) {
 
 // 消费流式文本响应，原始日志由统一接口入口采集。
 async function requestTextAiStream(app, config, requestBody, options = {}) {
-  const response = await fetchChatCompletion(app, config, requestBody, { signal: options.signal, rawAttempt: options.rawAttempt });
-  await ensureTextAiResponseOk(response, 'AI 请求失败', config);
-  return readOpenAIChatStream(response);
+  const watchdog = createStreamWatchdog({
+    firstByteTimeoutMs: options.firstByteTimeoutMs,
+    idleTimeoutMs: options.streamIdleTimeoutMs,
+    parentSignal: options.signal,
+  });
+  try {
+    const response = await watchdog.race(fetchChatCompletion(app, config, requestBody, { signal: watchdog.signal, rawAttempt: options.rawAttempt }));
+    await ensureTextAiResponseOk(response, 'AI 请求失败', config);
+    return await readOpenAIChatStream(response, watchdog);
+  } catch (error) {
+    throw watchdog.error || error;
+  } finally {
+    watchdog.clear();
+  }
 }
 
 // 每次实际请求独立记录结果，自动重试仍归入同一原始日志文件。
@@ -1383,10 +1466,11 @@ function appendOpenAICompatibleImagePayload(payload, state) {
   appendOpenAICompatibleImageItem(state, payload);
 }
 
-async function readOpenAICompatibleImageStream(response) {
+async function readOpenAICompatibleImageStream(response, watchdog) {
   const state = { images: [], errors: [], completed: null, usage: null };
 
   await readSseJsonStream(response, {
+    watchdog,
     unreadableMessage: '生图流式响应不可读',
     parseErrorMessage: '生图流式响应解析失败',
     failureMessage: '生图流式请求失败',
@@ -1407,10 +1491,18 @@ async function readOpenAICompatibleImageStream(response) {
 
 async function requestOpenAICompatibleImageData(baseUrl, apiKey, requestBody, fallbackMessage, options = {}) {
   return withAiResponseActivity(async () => {
-    const response = await fetchOpenAICompatibleImageResponse(baseUrl, apiKey, requestBody, fallbackMessage, options);
     if (requestBody.stream) {
-      return readOpenAICompatibleImageStream(response);
+      const watchdog = createStreamWatchdog({ parentSignal: options.signal });
+      try {
+        const response = await watchdog.race(fetchOpenAICompatibleImageResponse(baseUrl, apiKey, requestBody, fallbackMessage, { ...options, signal: watchdog.signal }));
+        return await readOpenAICompatibleImageStream(response, watchdog);
+      } catch (error) {
+        throw watchdog.error || error;
+      } finally {
+        watchdog.clear();
+      }
     }
+    const response = await fetchOpenAICompatibleImageResponse(baseUrl, apiKey, requestBody, fallbackMessage, options);
     try {
       return await response.json();
     } catch (error) {
@@ -1486,10 +1578,11 @@ function appendGoogleImagePayload(payload, state) {
   state.parts.push(...extractGoogleCandidateParts(payload));
 }
 
-async function readGoogleImageStream(response) {
+async function readGoogleImageStream(response, watchdog) {
   const state = { parts: [], usageMetadata: null };
 
   await readSseJsonStream(response, {
+    watchdog,
     unreadableMessage: '生图流式响应不可读',
     parseErrorMessage: '生图流式响应解析失败',
     failureMessage: 'Google AI Studio 生图流式请求失败',
@@ -1507,6 +1600,32 @@ async function readGoogleImageStream(response) {
 
 async function requestGoogleImageData(baseUrl, imageConfig, requestBody, requestMode, fallbackMessage, options = {}) {
   return withAiResponseActivity(async () => {
+    if (requestMode === 'stream') {
+      const watchdog = createStreamWatchdog({ parentSignal: options.signal });
+      try {
+        const response = await watchdog.race((async () => {
+          let res = null;
+          try {
+            res = await fetchWithRedirect(createGoogleImageUrl(baseUrl, imageConfig.model_name, requestMode), {
+              method: 'POST',
+              headers: createGoogleHeaders(imageConfig.api_key),
+              body: JSON.stringify(requestBody),
+              signal: watchdog.signal,
+            });
+          } catch (error) {
+            throw watchdog.error || markAiRequestError(error, { retryable: true });
+          }
+          await ensureOk(res, fallbackMessage, { source: 'google-image-model' });
+          return res;
+        })());
+        return await readGoogleImageStream(response, watchdog);
+      } catch (error) {
+        throw watchdog.error || error;
+      } finally {
+        watchdog.clear();
+      }
+    }
+
     let response = null;
     try {
       response = await fetchWithRedirect(createGoogleImageUrl(baseUrl, imageConfig.model_name, requestMode), {
@@ -1520,9 +1639,6 @@ async function requestGoogleImageData(baseUrl, imageConfig, requestBody, request
     }
 
     await ensureOk(response, fallbackMessage, { source: 'google-image-model' });
-    if (requestMode === 'stream') {
-      return readGoogleImageStream(response);
-    }
     try {
       return await response.json();
     } catch (error) {
@@ -1568,7 +1684,11 @@ async function chatWithConfig(app, config, request) {
   let responseData = null;
   let errorMessage = '';
   let analyticsTracked = false;
-  const timeoutMs = normalizeRequestTimeoutMs(request);
+  const timeoutMs = normalizeRequestTimeoutMs(request, requestMode);
+  const streamOptions = {
+    firstByteTimeoutMs: request.first_byte_timeout_ms,
+    streamIdleTimeoutMs: request.stream_idle_timeout_ms,
+  };
 
   try {
     writeAiLog(app, config, {
@@ -1584,16 +1704,16 @@ async function chatWithConfig(app, config, request) {
     let result = null;
     result = await runWithAiRetry(() => runWithOperationTimeout(async (signal) => {
       try {
-        return await requestTextAi(app, config, requestBody, { signal, requestMode, rawLog });
+        return await requestTextAi(app, config, requestBody, { signal, requestMode, rawLog, ...streamOptions });
       } catch (error) {
         if (!preparedRequest.response_format || !error.responseFormatUnsupported) {
           throw error;
         }
 
         requestBody = createChatRequestBody(config, preparedRequest, { omitResponseFormat: true, stream: requestMode === 'stream' });
-        return requestTextAi(app, config, requestBody, { signal, requestMode, rawLog });
+        return requestTextAi(app, config, requestBody, { signal, requestMode, rawLog, ...streamOptions });
       }
-    }, timeoutMs, request.signal));
+    }, timeoutMs, request.signal), { maxAttempts: request.max_attempts, signal: request.signal });
 
     responseData = result.responseData;
     recordTextTokenStats(config, result.usage);
@@ -2652,6 +2772,7 @@ function createAiService({ app, configStore }) {
       scopeId: getQueueScopeId(request),
       signal: options.signal,
       maxAttempts: options.maxAttempts,
+      priority: options.priority,
     });
   }
 
@@ -2677,8 +2798,9 @@ function createAiService({ app, configStore }) {
         return runAgentChatCompletionWithConfig(app, config, request);
       }, {
         signal: request?.signal,
-        // Pi Session 保留回合级原生重试，本队列只负责统一调度和并发控制。
+        // Pi Session 保留回合级原生重试，本队列只负责统一调度和并发控制；主/副会话思考请求排高优先级，避免被批量子请求积压堵住。
         maxAttempts: 1,
+        priority: 'high',
       });
     },
 
