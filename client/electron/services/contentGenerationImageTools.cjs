@@ -15,6 +15,7 @@ const AI_IMAGE_STYLE_OPTIONS = Object.entries(AI_IMAGE_STYLES).map(([key, { labe
 const SVG_MODE_EXTENSIONS = { infographic: '.infographic', diagram: '.svg', anatomy: '.iso.js' };
 const INFOGRAPHIC_ICON_LIST = INFOGRAPHIC_ICON_KEYS.join('、');
 const IMAGE_SOURCE_MAP_FILE = '图片/源码映射.json';
+const CODING_SOURCE_MAX_REPAIRS = 2;
 
 // Agent 的源码路径和正文图片引用均限定为当前工作区内的相对路径。
 function resolveImageWorkspaceFile(workspaceDir, file) {
@@ -234,6 +235,8 @@ function createContentGenerationImageTools({
 }, { Type, workspaceDir: taskWorkspaceDir }) {
   // 调整会话把任务清单留在自己的工作区，正文、图片和源码保留正式资源根。
   const workspaceDir = resourceWorkspaceDir || taskWorkspaceDir;
+  // 记录已耗尽过一轮内部自循环仍无法成图的 image_id，限制最多 1 次简化换图重绘。
+  const exhaustedImageIds = new Set();
   const activeConfig = () => {
     const config = getImageConfig() || {};
     const kinds = Array.isArray(config.imageKinds) ? config.imageKinds : imageKinds;
@@ -343,25 +346,32 @@ function createContentGenerationImageTools({
     return current.asset_exists && (current.reused_original || !image.regenerate);
   }
 
-  // 首次生成和源码修复共用转图逻辑；源码一就绪即进入本地 Coding 转图队列，SVG 按扩展名自动路由到对应子引擎。
-  async function renderImage(result, combinedSignal) {
+  // 按源码类型与后缀路由到本地 Coding 转图引擎渲染，返回图像 Buffer 与可选排版质检结果。
+  async function renderCodingSource(kind, source, sourceFile, frameSize, combinedSignal) {
     combinedSignal.throwIfAborted();
     const renderer = localImageRenderService || require('./localImageRenderService.cjs').getLocalImageRenderService();
     const pauseOptions = { isPauseRequested: () => combinedSignal.aborted, createPauseError: () => combinedSignal.reason };
-    const source = fs.readFileSync(resolveImageWorkspaceFile(workspaceDir, result.source_file), 'utf8');
-    report('images', '正在生成图片与本地转图', [imageProgress(result)]);
-    const renderOptions = { ...pauseOptions, frameSize: result.frame_size, checkLayout: codingImageOptimization };
+    const renderOptions = { ...pauseOptions, frameSize, checkLayout: codingImageOptimization };
     let rendered;
-    if (result.kind === 'html') {
+    if (kind === 'html') {
       rendered = await renderer.renderHtmlToPng(source, renderOptions);
-    } else if (result.source_file.endsWith('.infographic')) {
+    } else if (sourceFile.endsWith('.infographic')) {
       rendered = await renderer.renderInfographicToPng(source, renderOptions);
-    } else if (result.source_file.endsWith('.iso.js')) {
+    } else if (sourceFile.endsWith('.iso.js')) {
       rendered = await renderer.renderIsoScriptToPng(source, renderOptions);
     } else {
       rendered = await renderer.renderSvgToPng(source, renderOptions);
     }
     combinedSignal.throwIfAborted();
+    return rendered;
+  }
+
+  // 供独立 render 工具重新渲染已有源码文件；SVG 按扩展名自动路由到对应子引擎。
+  async function renderImage(result, combinedSignal) {
+    combinedSignal.throwIfAborted();
+    const source = fs.readFileSync(resolveImageWorkspaceFile(workspaceDir, result.source_file), 'utf8');
+    report('images', '正在生成图片与本地转图', [imageProgress(result)]);
+    const rendered = await renderCodingSource(result.kind, source, result.source_file, result.frame_size, combinedSignal);
     // 转图结果落盘前压缩，Word 转换和格式自检直接使用压缩后的图片。
     const compressed = compressGeneratedImage(rendered.buffer, 'png');
     const assetRef = saveImage(compressed.buffer, `.${compressed.extension}`);
@@ -371,6 +381,105 @@ function createContentGenerationImageTools({
       layout_issues: rendered.layout_issues,
       status: rendered.layout_issues?.length ? 'needs_repair' : 'success',
     });
+  }
+
+  // Coding 配图单图闭环生成与轻量修复：提取失败、渲染报错或版面瑕疵均在内部最多修 2 次，已出图候选保底采纳。
+  async function generateAndRepairCodingImage(image, result, promptAppendix, combinedSignal) {
+    const { image_id, kind, prompt, frame_size, svg_mode } = image;
+    const extractKind = kind === 'svg' ? svg_mode : kind;
+    const ext = kind === 'html' ? '.html' : SVG_MODE_EXTENSIONS[svg_mode];
+    const logKind = kind === 'svg' ? `svg-${svg_mode}` : kind;
+    const systemPrompt = buildImageSourcePrompt(kind, frame_size, svg_mode, promptAppendix);
+    let messages = [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }];
+    let bestCandidate = null;
+    let lastError = '';
+
+    for (let attempt = 0; attempt <= CODING_SOURCE_MAX_REPAIRS; attempt += 1) {
+      const response = await aiService.chat({
+        signal: combinedSignal,
+        logTitle: `Agent 配图源码-${logKind}-${image_id}${attempt ? `-修复${attempt}` : ''}`,
+        messages,
+      });
+      combinedSignal.throwIfAborted();
+
+      let source;
+      try {
+        source = extractAiSource(response, extractKind);
+      } catch (extractError) {
+        lastError = extractError.message;
+        if (attempt < CODING_SOURCE_MAX_REPAIRS) {
+          messages = [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: prompt },
+            { role: 'assistant', content: response },
+            { role: 'user', content: `上一版输出未能提取有效源码：${lastError}\n请在上一版内容基础上修正格式与完整性问题，只返回完整的纯源码，不要输出 Markdown 代码围栏或任何解释文字。` },
+          ];
+        }
+        continue;
+      }
+
+      const sourceFile = saveImage(Buffer.from(source, 'utf8'), ext);
+      report('images', '正在生成图片与本地转图', [{ id: image_id, status: 'rendering', kind, source_ready: true, source_file: sourceFile }]);
+      let rendered;
+      try {
+        rendered = await renderCodingSource(kind, source, sourceFile, frame_size, combinedSignal);
+      } catch (renderError) {
+        combinedSignal.throwIfAborted();
+        lastError = renderError.message;
+        if (attempt < CODING_SOURCE_MAX_REPAIRS) {
+          messages = [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: prompt },
+            { role: 'assistant', content: source },
+            { role: 'user', content: `上一版源码本地转图渲染失败：${lastError}\n请在上一版源码基础上修正该报错，保持原有准确内容与画框尺寸不变，只返回修正后的完整源码，不要输出 Markdown 代码围栏或解释。` },
+          ];
+        }
+        continue;
+      }
+
+      const issues = rendered.layout_issues || [];
+      if (!bestCandidate || issues.length < bestCandidate.issues.length) {
+        bestCandidate = { rendered, sourceFile, issues };
+      }
+      if (!issues.length) break;
+      if (attempt < CODING_SOURCE_MAX_REPAIRS) {
+        messages = [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: prompt },
+          { role: 'assistant', content: source },
+          { role: 'user', content: `本地渲染版面体检发现以下排版问题：\n- ${issues.join('\n- ')}\n请在上一版源码基础上仅针对上述问题做最小必要修正（保持原有准确数据、主体结构与画框比例不变），只返回修正后的完整源码，不要输出 Markdown 代码围栏或解释。` },
+        ];
+      }
+    }
+
+    if (bestCandidate) {
+      const compressed = compressGeneratedImage(bestCandidate.rendered.buffer, 'png');
+      const assetRef = saveImage(compressed.buffer, `.${compressed.extension}`);
+      recordImageSourceMapping(assetRef, bestCandidate.sourceFile);
+      Object.assign(result, {
+        source_file: bestCandidate.sourceFile,
+        asset_ref: assetRef,
+        width: compressed.width,
+        height: compressed.height,
+        status: 'success',
+      });
+      return null;
+    }
+
+    if (exhaustedImageIds.has(image_id)) {
+      const fatal = new Error(`配图 ${image_id} 在更换简化内容重绘后仍无法生成（最后错误：${lastError}）`);
+      fatal.diagnosed = true;
+      Object.assign(result, { status: 'error', stage: 'exhausted', error: fatal.message });
+      return fatal;
+    }
+
+    exhaustedImageIds.add(image_id);
+    Object.assign(result, {
+      status: 'error',
+      stage: 'exhausted',
+      error: `内部自动生成与 ${CODING_SOURCE_MAX_REPAIRS} 次源码修复均无法成图（最后错误：${lastError}）。原提示词构图过于复杂或无法完成绘图，禁止读取或修改旧源码；请将该插图位置更换为节点更少、结构更简单的图片内容（按需同步调整正文 figure 提示词与图注）后重新提交 generate-section-images（仅限 1 次简化重绘机会）。`,
+    });
+    return null;
   }
 
   // 等待整批退出后返回结果；每张成功后立即回填正文，暂停时已完成图片已落入正文。
@@ -386,6 +495,7 @@ function createContentGenerationImageTools({
       ? { id: image.image_id, kind: image.kind, status: 'success', asset_ref: currentImage(image).asset_ref }
       : { id: image.image_id, kind: image.kind, status: image.source_file ? 'rendering' : 'generating', source_ready: Boolean(image.source_file) }));
     let completed = 0;
+    let batchFatalError = null;
     const guard = createAiBatchGuard({ signal: combinedSignal });
     const results = await Promise.all(images.map(async image => {
       const result = { image_id: image.image_id, kind: image.kind,
@@ -398,7 +508,8 @@ function createContentGenerationImageTools({
         if (completedImage(current, image)) {
           Object.assign(result, { status: 'skipped', stage: 'complete', asset_ref: current.asset_ref });
         } else {
-          await processImage(image, result, guard.signal);
+          const fatal = await processImage(image, result, guard.signal);
+          if (fatal && !batchFatalError) batchFatalError = fatal;
           guard.success();
           if (result.status === 'success') {
             result.stage = 'complete';
@@ -416,10 +527,14 @@ function createContentGenerationImageTools({
       onUpdate?.(toolResult({ completed: ++completed, total: images.length, result }));
       return result;
     }));
-    // 与暂停一样先保留本批结果，再由所属任务以服务端错误结束。
+    // 与暂停一样先保留本批结果，再由所属任务以服务端错误或二次重绘耗尽错误结束。
     if (guard.error) failTask(guard.error);
     const applied = results.filter(result => result.applied !== undefined);
     if (applied.length) report('image-apply', '正在回填图片地址', applied.map(result => ({ id: result.image_id, status: result.applied ? 'success' : 'error' })));
+    if (!guard.error && batchFatalError && !combinedSignal.aborted) {
+      failTask(batchFatalError);
+      throw batchFatalError;
+    }
     const unresolved = results.filter(result => result.status !== 'skipped' && (result.status !== 'success' || !result.applied));
     const cancelled = guard.signal.aborted ? { cancelled: true } : {};
     const output = toolResult({ results, ...cancelled }, { total: results.length, applied: applied.filter(result => result.applied).length,
@@ -442,10 +557,9 @@ function createContentGenerationImageTools({
     hasAi ? `AI 项 prompt 按主体、可见元素、视角景别与构图、环境光线依次正向描述画面，写出区分本图的具体视觉元素，保留与正文画框一致的宽高比例及构图方向；画面形式由 style 决定，不写冲突的风格描述，品牌、水印和无关文字的限制由程序统一追加，无须重复罗列。AI 项必填 size：逐图依据正文 data-yb-size 选择对应比例的具体尺寸，square=1:1、wide=3:2、tall=3:4、panorama=16:9，当前金龙 gpt-image-2-1k 的 tall 使用 768x1024，不得传画框名称或省略尺寸；必填 style，按该图 template 中注明的画面形式选择：${AI_IMAGE_STYLE_OPTIONS}；可选 title 为简短图名。` : '',
     sourceKinds.length ? `${sourceLabel} 项必填 frame_size（与正文 figure 的 data-yb-size 一致）${hasSvg ? '；SVG 项另必填 svg_mode（按配图类型对照表.md 中 svg: 后的子模式填写 infographic、diagram 或 anatomy：infographic=AntV信息图DSL，diagram=出版级蓝图纯SVG，anatomy=iso-kit 3D等轴测工程图脚本）' : ''}，prompt 写明图片类型、表达目的、主要对象/分区/节点及其空间或逻辑关系、准确内容和数据，保留与正文画框一致的宽高比例及构图方向，不只给文件路径或要求模型检索。` : '',
     `${skipNote}${TASK_FILE_WRITING}`,
-    `${[hasAi && 'AI 使用生图队列', sourceKinds.length && `${sourceLabel} 使用文本队列生成源码，每张源码完成后立即进入本地 Coding 转图队列`].filter(Boolean).join('，')}；超限自动排队。`,
-    `每张成功后程序立即回填正文图片引用，无须再调用回填工具。返回 total、applied（本次成功并回填的数量）、skipped（已有图片跳过的数量）和 unresolved；unresolved 只列未成功或回填失败的项，含 status、stage、asset_ref${sourceKinds.length ? '、source_file' : ''}、error，回填失败另有 apply_error 与 previous_asset_ref，可刷新清单后用回填工具重试。`,
-    sourceKinds.length && codingImageOptimization ? `${sourceLabel} 返回 needs_repair 时，按 layout_issues 修改源码后调用对应 render 工具转图，直到成功。` : '',
-    sourceKinds.length ? '有 source_file 的失败项直接修复并调用 render 工具，不重新生成源码；无源码的失败项才重试生成。' : '',
+    `${[hasAi && 'AI 使用生图队列', sourceKinds.length && `${sourceLabel} 使用文本队列生成源码并自动进入本地 Coding 转图队列（工具内自动完成源码提取校验、报错修复与版面优化）`].filter(Boolean).join('，')}；超限自动排队。`,
+    '每张成功后程序立即回填正文图片引用，无须再调用回填工具。返回 total、applied（本次成功并回填的数量）、skipped（已有图片跳过的数量）和 unresolved；unresolved 只列未成功或回填失败的项，含 status、stage、asset_ref、error，回填失败另有 apply_error 与 previous_asset_ref，可刷新清单后用回填工具重试。',
+    sourceKinds.length ? `${sourceLabel} 若返回 stage="exhausted" 表示内部自动修复已耗尽、原提示词无法成图：禁止读取或修改旧源码，直接将该插图位置更换为节点更少、结构更简单的图片内容（按需同步调整正文 figure 提示词与图注）后重新提交本工具重绘（仅限 1 次机会，二次仍失败任务将终止）。` : '',
     '暂停结果保留已完成产物，恢复仅补未完成项。',
   ].join('');
   const tools = [{
@@ -528,31 +642,21 @@ function createContentGenerationImageTools({
           // 生图服务的本地路径和预览地址只供程序复制，不写入模型上下文。
           Object.assign(result, { status: 'success', asset_ref: saveImage(fs.readFileSync(generated.file_path), path.extname(generated.file_path)) });
         } else {
-          const extractKind = kind === 'svg' ? svg_mode : kind;
-          const response = await aiService.chat({
-            signal: combinedSignal, logTitle: `Agent 配图源码-${kind === 'svg' ? `svg-${svg_mode}` : kind}-${image_id}`,
-            messages: [{ role: 'system', content: buildImageSourcePrompt(kind, frame_size, svg_mode, promptAppendix) }, { role: 'user', content: prompt }],
-          });
-          combinedSignal.throwIfAborted();
-          const source = extractAiSource(response, extractKind);
-          const ext = kind === 'html' ? '.html' : SVG_MODE_EXTENSIONS[svg_mode];
-          result.source_file = saveImage(Buffer.from(source, 'utf8'), ext);
-          result.stage = 'render';
-          await renderImage(result, combinedSignal);
+          return generateAndRepairCodingImage(image, result, promptAppendix, combinedSignal);
         }
       });
     },
   }] : []), ...sourceKinds.map(kind => ({
     name: `render-${kind}-image`, label: kind === 'html' ? '批量 HTML 转图片' : '批量 SVG 转图片',
-    description: `读取 ${taskFile(kind === 'html' ? 'renderHtml' : 'renderSvg')} 中的全部转图任务并提交，格式为 {"images":[{"image_id":"沿用源码生成时的 image_id","source_file":"当前工作区内的源码相对路径，如 ${kind === 'html' ? '图片/示意图.html' : '图片/示意图.infographic、.svg 或 .iso.js'}","frame_size":"与正文 figure 的 data-yb-size 一致"}]}，源码使用 UTF-8，不带 Markdown 围栏。frame_size 设计尺寸：square=1240×1240，wide=1240×827，tall=1240×1653，panorama=1240×698；${kind === 'html' ? 'HTML 以 body 为固定画布（包含四周40px内边距），程序以2倍像素输出。' : '本工具按 source_file 后缀自动路由：.infographic 走本地 AntV Infographic 信息图引擎，.svg 走纯静态 SVG 渲染（含穿框/压线/重叠质检），.iso.js 走内置 iso-kit 3D 等轴测编译后渲染，统一按固定画布以2倍像素输出。'}${skipNote}${TASK_FILE_WRITING}由本地 Coding 转图队列控制并发并转为 PNG。每张成功后程序立即回填正文图片引用。返回 total、applied、skipped 和 unresolved，unresolved 只列未成功或回填失败的项及其 status、源码路径、layout_issues、error 或 apply_error。${codingImageOptimization ? '返回 needs_repair 时，按 layout_issues 修改源码后重新渲染，直到成功。' : ''}只对失败或需要修正的项修改源码后重新提交，保留其他结果。`,
+    description: `仅用于对工作区已有独立源码文件重新本地转图（如专项校验要求调整配色或用户明确要求局部微调已有图片文字样式后重转）；首次生图由 generate-section-images 自动完成转图与源码修复，无须调用本工具。读取 ${taskFile(kind === 'html' ? 'renderHtml' : 'renderSvg')} 中的全部转图任务并提交，格式为 {"images":[{"image_id":"沿用图片清单中的 image_id","source_file":"当前工作区内的源码相对路径，如 ${kind === 'html' ? '图片/示意图.html' : '图片/示意图.infographic、.svg 或 .iso.js'}","frame_size":"与正文 figure 的 data-yb-size 一致"}]}，源码使用 UTF-8，不带 Markdown 围栏。frame_size 设计尺寸：square=1240×1240，wide=1240×827，tall=1240×1653，panorama=1240×698；${kind === 'html' ? 'HTML 以 body 为固定画布（包含四周40px内边距），程序以2倍像素输出。' : '本工具按 source_file 后缀自动路由：.infographic 走本地 AntV Infographic 信息图引擎，.svg 走纯静态 SVG 渲染（含穿框/压线/重叠质检），.iso.js 走内置 iso-kit 3D 等轴测编译后渲染，统一按固定画布以2倍像素输出。'}提交条目默认按最新 source_file 重新转图并自动回填替换正文已有图片引用（原方案图片不重新生成）。${TASK_FILE_WRITING}由本地 Coding 转图队列控制并发并转为图片。返回 total、applied、skipped 和 unresolved，unresolved 只列未成功或回填失败的项及其 status、源码路径、layout_issues、error 或 apply_error。${codingImageOptimization ? '返回 needs_repair 时，按 layout_issues 修改源码后重新渲染，直到成功。' : ''}只对需要修正的项修改源码后重新提交，保留其他结果。`,
     executionMode: 'sequential',
     parameters: Type.Object({}, { additionalProperties: false }),
-    // 修复时只重新渲染已有源码，复用与首次生成相同的结果和取消处理。
+    // 对工作区已修改的源码重新本地转图并替换正文旧图片引用；默认启用 regenerate（原方案图片仍受保护跳过）。
     async execute(_callId, _params, toolSignal, onUpdate) {
       const { kinds: currentKinds } = activeConfig();
       if (!currentKinds.includes(kind)) throw new Error(`当前阶段未开启 ${kind.toUpperCase()} 转图`);
       const { images } = readTaskFile(taskWorkspaceDir, kind === 'html' ? 'renderHtml' : 'renderSvg', taskDir);
-      return runImageBatch(images.map(image => ({ ...image, kind })), toolSignal, onUpdate,
+      return runImageBatch(images.map(image => ({ ...image, kind, regenerate: image.regenerate ?? true })), toolSignal, onUpdate,
         async (_image, result, combinedSignal) => renderImage(result, combinedSignal));
     },
   }))];

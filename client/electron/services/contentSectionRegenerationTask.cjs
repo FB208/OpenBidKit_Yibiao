@@ -45,9 +45,9 @@ function modificationImageSteps(kinds) {
     `需要配图时先保存 figure 布局，再调用 list-section-images 读取本小节最新图片清单，可传本节 section_ids 直接取得明细；image_id 沿用清单标识，不自行重编，原图和未要求调整的有效图片直接复用。需要修正结构或提示词时可 read/edit 后重新提取。完成本次要求的配图生成、失败项修复和正文图片引用更新，保留有效的已有成果。清单${source ? '和源码' : ''}的读取、任务整理及处理批次由你自主决定，可分批读取、分批保存和提交，无需一次掌握全部图片明细。将本次待生成的新增图片写入 ${taskFilePath('images', TASK_SUBDIR)}，格式为 {"images":[{"image_id":"清单标识","kind":"${imageKindList(kinds)}","prompt":"…"}]}，再调用 generate-section-images 提交。每项提供清单 image_id、kind 和准确的内容与数据 prompt`,
     kinds.includes('ai') ? '；AI 另填与画框比例一致的具体 size 及与 template 画面形式一致的 style，prompt 正向描述画面且与已有图片在主体或视角景别上区分' : '',
     source ? `；${sourceLabel} 另填与正文画框一致的 frame_size${hasSvg ? '（SVG 项还须按配图类型对照表.md 填写 svg_mode：infographic、diagram 或 anatomy）' : ''}` : '',
-    `。已有有效图片的项自动跳过；用户要求替换已有图片时，对应项加 "regenerate": true，原方案图片不重新生成。${TASK_FILE_WRITING}程序向对应生成队列提交${source ? '，源码逐张完成后立即进入本地 Coding 转图队列' : ''}，超限自动排队。每张成功图片由程序立即回填正文；按返回的 unresolved 逐项检查 status、stage、layout_issues 和 error，按工具说明处理未成功项。`,
-    source ? `有 source_file 的失败或 needs_repair 项直接读取、修改源码后写入 ${renderFiles}（每项 image_id、source_file、frame_size），再调用对应 render 工具。无源码的失败项才重试生成。render 工具成功后同样自动回填，无须再调用 apply-section-images。` : '',
-    `仅对返回 applied=false 的项，按 apply_error 刷新清单后写入 ${taskFilePath('applyImages', TASK_SUBDIR)}（每项 image_id、图片工具返回的 asset_ref 和 previous_asset_ref），再调用 apply-section-images 重试；程序只更新对应 img 的引用。状态非 success 的项不回填。仅重试失败或需要修正的项，不覆盖已有图片文件。暂停恢复时核对最新清单（成功图片已回填）与会话中的未完成项${source ? '，复用已保存源码' : ''}；已完成的图片再次提交时自动跳过，${source ? '无源码的剩余项提交生成工具，已有源码的剩余项使用对应 render 工具' : '剩余项再次提交生成工具'}。`,
+    `。已有有效图片的项自动跳过；用户要求替换已有图片时，对应项加 "regenerate": true，原方案图片不重新生成。${TASK_FILE_WRITING}程序向对应生成队列提交${source ? '，源码提取校验、本地 Coding 转图及源码报错修复均在 generate-section-images 工具内自动完成' : ''}，超限自动排队。每张成功图片由程序立即回填正文；按返回的 unresolved 检查 status、stage 和 error 处理未成功项。`,
+    source ? `${sourceLabel} 新生图若返回 stage="exhausted"，表示内部自动修复已耗尽、原提示词无法成图：禁止读取或修改失败源码，直接将该插图位置更换为结构更简单的图片内容（按需同步调整 figure 提示词与图注）后重新提交 generate-section-images 重绘（仅限 1 次机会）。仅当用户明确要求对某张已成图的现有源码做文字或配色局部微调时，才编辑对应已有源码文件并写入 ${renderFiles}（每项 image_id、source_file、frame_size）调用对应 render 工具重转（默认按最新源码重新转图并自动替换正文旧引用）。` : '',
+    `仅对返回 applied=false 的项，按 apply_error 刷新清单后写入 ${taskFilePath('applyImages', TASK_SUBDIR)}（每项 image_id、图片工具返回的 asset_ref 和 previous_asset_ref），再调用 apply-section-images 重试；程序只更新对应 img 的引用。状态非 success 的项不回填。仅重试失败或需要修正的项，不覆盖已有图片文件。暂停恢复时核对最新清单（成功图片已回填）；已完成的图片再次提交时自动跳过，未完成项继续提交 generate-section-images。`,
   ].join('');
 }
 

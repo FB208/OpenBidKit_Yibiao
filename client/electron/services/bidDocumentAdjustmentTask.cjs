@@ -11,6 +11,8 @@ const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
 async function runBidDocumentAdjustmentTask({ app, agentService, aiService, workspaceStore, openXmlHelperService,
   credentialLibraryService, technicalPlanExport, payload, taskControl, updateTask, checkpointTask }) {
   const signal = taskControl.signal;
+  const controller = new AbortController();
+  const runSignal = AbortSignal.any([signal, controller.signal]);
   let task = checkpointTask({ stats: { adjustment: { origin: payload.origin, requirement: payload.requirement, section_ids: payload.sectionIds,
     failure_id: payload.failureId, export_options: payload.exportOptions, phase: 'preparing' } }, logs: ['正在准备投标文件 AI 调整'] }).task;
   if (workspaceStore.hasBidTemplate()) workspaceStore.ensureBidTemplateBlank();
@@ -73,13 +75,14 @@ async function runBidDocumentAdjustmentTask({ app, agentService, aiService, work
       workspace_instructions: `${adjustmentWorkspaceInstructions(context)}${failureId ? `\n可只读查阅导出失败现场：${readExportFailure(app, failureId).dir}` : ''}`,
       // 目录与材料说明按最新数据写入工作区，提示词只保留本次要求和结束方式；结果说明取结束总结。
       files: buildAdjustmentFiles(context),
-      signal, max_retries: 0, timeout_ms: 60 * 60 * 1000,
+      signal: runSignal, max_retries: 0, timeout_ms: 60 * 60 * 1000,
       active_tools: [...NATIVE_AGENT_TOOLS, 'ask-user', 'report-failure', 'json-validation',
         ...(context.bodyDir ? imageToolNames(imageKinds) : [])],
       create_tools: toolContext => context.bodyDir ? createContentGenerationImageTools({
-        aiService, signal, imageKinds, onActivity: activity, resourceWorkspaceDir: context.bodyDir,
+        aiService, signal: runSignal, imageKinds, onActivity: activity, resourceWorkspaceDir: context.bodyDir,
         codingImageOptimization: context.plan.contentGenerationOptions?.codingImageOptimization === true,
         getSections: () => adjustmentSections(workspaceStore.loadTechnicalPlan().outlineData?.outline).filter(item => isHtmlBodyMode(item.content_mode)),
+        failTask: error => { if (!controller.signal.aborted) controller.abort(error); },
       }, toolContext) : [],
       onSessionStarted() { markPending(); },
       onActivity: activity,

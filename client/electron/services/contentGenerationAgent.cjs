@@ -539,25 +539,20 @@ ${job.references || '未提供'}`),
   }, { Type, workspaceDir })];
 }
 
-// 主 Agent 的图片工具说明，只描述已开启生成方式的参数、源码和转图工具；无图时不提供。
+// 主 Agent 的图片工具说明，只描述已开启生成方式的参数与生成规则；无图时不提供。
 function mainImageToolSteps(kinds) {
   if (!kinds.length) return '';
   const html = kinds.includes('html');
   const svg = kinds.includes('svg');
   const source = html || svg;
   const sourceLabel = [html && 'HTML', svg && 'SVG'].filter(Boolean).join('/');
-  const renderFiles = [html && taskFilePath('renderHtml'), svg && taskFilePath('renderSvg')].filter(Boolean).join(' 或 ');
-  const renderTools = [html && 'render-html-image', svg && 'render-svg-image'].filter(Boolean).join(' 或 ');
   return [
     `在当前会话中完成所需图片：将本轮待生成的新增图片写入 ${taskFilePath('images')}，格式为 {"images":[{"image_id":"清单标识","kind":"${imageKindList(kinds)}","prompt":"…"}]}，写完后调用 generate-section-images 提交；每项提供清单 image_id、kind、prompt。`,
     kinds.includes('ai') ? 'AI 项 size 必填，逐图读取对应 figure 的 data-yb-size，按 square=1:1、wide=3:2、tall=3:4、panorama=16:9 选择匹配的具体生图尺寸；当前金龙 gpt-image-2-1k 的 tall 使用已验证的 768x1024。不能把画框名称作为尺寸，不得省略 size 或统一使用默认方图；prompt 中保留相同的宽高比例和横向/竖向构图方向。AI 项 style 必填，按 template 注明的画面形式选择对应值；prompt 正向描述画面，不写与 style 冲突的风格，也不重复罗列品牌、水印、无关文字等由程序统一追加的限制。' : '',
     source ? `${sourceLabel} 项必填 frame_size（与正文画框一致）${svg ? '；SVG 项另必填 svg_mode（按配图类型对照表.md 中 svg: 后的子模式填写 infographic、diagram 或 anatomy）' : ''}，prompt 写明图片类型、表达目的、主要对象/分区/节点及其空间或逻辑关系、准确内容和数据，不只给文件路径或要求并发模型自行检索。` : '',
-    `程序读取全部条目，向对应生成队列提交任务，超限自动排队${source ? '；每张源码生成完成立即进入本地 Coding 转图队列，不等其他图片完成' : ''}。已有有效图片的项自动跳过，需要替换已有图片时该项加 "regenerate": true，原方案图片不重新生成。每张成功图片由程序立即回填正文；提交结束后按返回的 unresolved 逐项检查 status、stage、layout_issues 和 error，按工具说明处理未成功项。`,
-    source ? `有 source_file 的失败或 needs_repair 项直接读取、修改源码后，${html && svg ? '按类型' : ''}写入 ${renderFiles}（每项 image_id、source_file、frame_size），再调用 ${renderTools}，不重复生成成功源码；无源码的失败项才重新提交生成工具。` : '',
-    html ? 'HTML 设计宽度1240px，square/wide/tall/panorama对应高度1240/827/1653/698px，尺寸包含程序统一设置的四周40px内边距；以 body 为画布，用 Flex/Grid 合理铺满内部区域，不额外包一层画布或重复添加外层边距。采用正式简洁的配色和清晰层次，不在底部留下大块空白，不靠无意义文字或空卡片填满；配图 HTML 可使用 CSS，不受正文受限 HTML 标签限制。' : '',
-    svg ? 'SVG 支持三套子引擎（square=1240×1240、wide=1240×827、tall=1240×1653、panorama=1240×698）：infographic 保存 .infographic（AntV 信息图 DSL）、diagram 保存 .svg（出版级四层纯 SVG，文字不小于22px且不穿框压线）、anatomy 保存 .iso.js（内置 iso-kit 3D 等轴测脚本）；修复后统一交由 render-svg-image 按扩展名自动路由渲染。' : '',
-    source ? '源码保存在图片/目录。' : '',
-    `图片工具成功后由程序直接更新对应 img 的引用，无须再调用 apply-section-images，也不必手工编辑正文。仅对返回 applied=false 的项，按 apply_error 刷新清单后写入 ${taskFilePath('applyImages')}（每项 image_id、图片工具返回的 asset_ref 和 previous_asset_ref），再调用 apply-section-images 重试。不要回填状态非 success 的项，不填写 src，不虚构路径，不把源码嵌入正文。图组中每张图片均须生成。暂停恢复时先核对最新图片清单（成功图片已回填）与会话中工具返回的未完成项${source ? '，复用已保存源码' : ''}；已完成的图片再次提交时自动跳过，${source ? '无源码的剩余项提交生成工具，已有源码的剩余项使用对应 render 工具' : '剩余项再次提交生成工具'}。执行错误按工具反馈修复，失败不得默认为成功或改换生成方式。`,
+    `程序读取全部条目，向对应生成队列提交任务，超限自动排队${source ? '；源码生成、本地 Coding 转图及源码报错/版面优化修复均在 generate-section-images 工具内部自动闭环完成，无须手工读取或修改绘图源码' : ''}。已有有效图片的项自动跳过，需要替换已有图片时该项加 "regenerate": true，原方案图片不重新生成。每张成功图片由程序立即回填正文；提交结束后按返回的 unresolved 检查 status、stage 和 error 处理未成功项。`,
+    source ? `${sourceLabel} 项若返回 stage="exhausted"，说明内部自动修复已耗尽、原提示词构图过于复杂无法成图：禁止读取或修改旧源码，也不要调用 render 转图工具修补；直接将该插图位置更换为节点更少、结构更简单的图片内容（按需同步调整对应正文 figure 的提示词与图注，必要时在允许的配图方式内选用更简洁的表达形式），更新 ${taskFilePath('images')} 后重新提交 generate-section-images 重绘（仅限 1 次机会）。` : '',
+    `图片工具成功后由程序直接更新对应 img 的引用，无须再调用 apply-section-images，也不必手工编辑正文。仅对返回 applied=false 的项，按 apply_error 刷新清单后写入 ${taskFilePath('applyImages')}（每项 image_id、图片工具返回的 asset_ref 和 previous_asset_ref），再调用 apply-section-images 重试。不要回填状态非 success 的项，不填写 src，不虚构路径，不把源码嵌入正文。图组中每张图片均须生成。暂停恢复时先核对最新图片清单（成功图片已回填）；已完成的图片再次提交时自动跳过，未完成项继续提交 generate-section-images。失败不得默认为成功。`,
   ].join('');
 }
 
