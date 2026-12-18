@@ -398,7 +398,7 @@ function registerWorkspaceDatabaseServices({ app, configStore, aiService, agentS
 function registerIpcHandlers({ app, mainWindow, checkAndDownloadUpdate, triggerUpdateDownload, isUpdateCacheInUse, quitAndInstall, getLatestVersion, getUpdateDownloadUrl, gpuStartupState = {}, gpuTrialArg = '--yibiao-trial-hardware-acceleration', forceDisableGpuArgs = [], openDeveloperTokenStatsWindow, closeDeveloperTokenStatsWindow, openDeveloperAgentMonitorWindow, closeDeveloperAgentMonitorWindow, getRendererWindowUrl }) {
   void checkRequiredOnlineServices();
   const configStore = createConfigStore(app);
-  initLocalImageRenderService({ configStore });
+  const localImageRenderService = initLocalImageRenderService({ configStore });
   const licenseService = createLicenseService({ app, configStore });
   const noticeMediaCacheService = createNoticeMediaCacheService({ app });
   const officialAccountService = createOfficialAccountService({ app, configStore, powerMonitor });
@@ -443,6 +443,7 @@ function registerIpcHandlers({ app, mainWindow, checkAndDownloadUpdate, triggerU
     await openXmlHelperService.closeBlindCheck?.();
     duplicateCheckService?.close?.();
     dualLayerPdfService.close();
+    localImageRenderService.close();
   };
 
   const closeServicesBeforeExit = async () => {
@@ -708,7 +709,10 @@ function registerIpcHandlers({ app, mainWindow, checkAndDownloadUpdate, triggerU
 
   return {
     closeServices,
-    closeHiddenWindows: () => dualLayerPdfService.close(),
+    closeHiddenWindows: () => {
+      dualLayerPdfService.close();
+      localImageRenderService.close();
+    },
   };
 }
 

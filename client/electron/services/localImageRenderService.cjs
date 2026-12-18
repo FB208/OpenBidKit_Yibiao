@@ -29,6 +29,7 @@ const ISO_KIT_PATH = path.join(__dirname, '../resources/coding-render/iso-kit.mj
 const MAX_CAPTURE_SEGMENT_HEIGHT = 8192;
 const LAYOUT_SETTLE_MS = 120;
 const PAUSE_POLL_MS = 100;
+const RENDER_WINDOW_IDLE_TTL_MS = 180000;
 
 let serviceInstance = null;
 let cachedInfographicBundle = null;
@@ -46,34 +47,6 @@ function clampConcurrency(value, fallback = DEFAULT_COMPONENT_CONCURRENCY) {
   const number = Number(value);
   if (!Number.isFinite(number)) return fallback;
   return Math.min(MAX_COMPONENT_CONCURRENCY, Math.max(MIN_COMPONENT_CONCURRENCY, Math.round(number)));
-}
-
-// 简易异步并发池。
-function createConcurrencyPool(getLimit) {
-  let active = 0;
-  const queue = [];
-
-  function pump() {
-    const limit = Math.max(1, Number(getLimit()) || DEFAULT_COMPONENT_CONCURRENCY);
-    while (active < limit && queue.length > 0) {
-      const job = queue.shift();
-      active += 1;
-      Promise.resolve()
-        .then(job.task)
-        .then(job.resolve, job.reject)
-        .finally(() => {
-          active -= 1;
-          pump();
-        });
-    }
-  }
-
-  return function run(task) {
-    return new Promise((resolve, reject) => {
-      queue.push({ task, resolve, reject });
-      pump();
-    });
-  };
 }
 
 // 等待指定毫秒。
@@ -101,6 +74,157 @@ function createRenderWindow(width, height) {
   });
   win.setMenuBarVisibility(false);
   return win;
+}
+
+// 监听窗口关闭与渲染进程崩溃，避免隐藏窗口销毁后 loadURL / executeJavaScript 一直挂起。
+function untilWindowGone(win, run) {
+  return new Promise((resolve, reject) => {
+    if (win.isDestroyed() || win.webContents.isDestroyed()) {
+      reject(new Error('渲染窗口已关闭'));
+      return;
+    }
+    const { webContents } = win;
+    const onGone = () => reject(new Error('渲染窗口已关闭'));
+    win.once('closed', onGone);
+    webContents.once('destroyed', onGone);
+    webContents.once('render-process-gone', onGone);
+    Promise.resolve()
+      .then(run)
+      .then(resolve, reject)
+      .finally(() => {
+        if (!win.isDestroyed()) {
+          win.removeListener('closed', onGone);
+        }
+        if (!webContents.isDestroyed()) {
+          webContents.removeListener('destroyed', onGone);
+          webContents.removeListener('render-process-gone', onGone);
+        }
+      });
+  });
+}
+
+// 创建支持并发上限、同页面形态优先复用、空闲 180 秒自动回收及脏窗口淘汰的隐藏窗口池。
+function createRenderWindowPool(getLimit, idleTtlMs = RENDER_WINDOW_IDLE_TTL_MS) {
+  const idleEntries = [];
+  const activeEntries = new Set();
+  const queue = [];
+
+  function clearIdleTimer(entry) {
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+  }
+
+  function disposeEntry(entry) {
+    clearIdleTimer(entry);
+    const index = idleEntries.indexOf(entry);
+    if (index !== -1) idleEntries.splice(index, 1);
+    activeEntries.delete(entry);
+    entry.reusable = false;
+    entry.infographicReady = false;
+    destroyWindow(entry.win);
+  }
+
+  function createEntry(width, height) {
+    const win = createRenderWindow(width, height);
+    const entry = {
+      win,
+      mode: 'empty',
+      infographicReady: false,
+      reusable: false,
+      idleTimer: null,
+    };
+    const onBroken = () => {
+      entry.reusable = false;
+      if (!activeEntries.has(entry)) {
+        disposeEntry(entry);
+      }
+    };
+    win.once('closed', onBroken);
+    win.webContents.once('destroyed', onBroken);
+    win.webContents.once('render-process-gone', onBroken);
+    return entry;
+  }
+
+  function acquireEntry(preferredMode, width, height, limit) {
+    for (let i = idleEntries.length - 1; i >= 0; i -= 1) {
+      if (idleEntries[i].win.isDestroyed() || idleEntries[i].win.webContents.isDestroyed()) {
+        disposeEntry(idleEntries[i]);
+      }
+    }
+    // 优先从尾部取最近归还的同形态热窗口，让低并发下多余窗口自然冷却到期回收。
+    for (let i = idleEntries.length - 1; i >= 0; i -= 1) {
+      if (idleEntries[i].mode === preferredMode) {
+        const [entry] = idleEntries.splice(i, 1);
+        clearIdleTimer(entry);
+        return entry;
+      }
+    }
+    if (activeEntries.size + idleEntries.length < limit) {
+      return createEntry(width, height);
+    }
+    const entry = idleEntries.shift();
+    clearIdleTimer(entry);
+    return entry;
+  }
+
+  function releaseEntry(entry) {
+    activeEntries.delete(entry);
+    const limit = Math.max(1, Number(getLimit()) || DEFAULT_COMPONENT_CONCURRENCY);
+    const canKeep = entry.reusable
+      && !entry.win.isDestroyed()
+      && !entry.win.webContents.isDestroyed()
+      && (activeEntries.size + idleEntries.length) < limit;
+    if (!canKeep) {
+      disposeEntry(entry);
+      return;
+    }
+    clearIdleTimer(entry);
+    entry.idleTimer = setTimeout(() => {
+      disposeEntry(entry);
+    }, idleTtlMs);
+    entry.idleTimer.unref?.();
+    idleEntries.push(entry);
+  }
+
+  function pump() {
+    const limit = Math.max(1, Number(getLimit()) || DEFAULT_COMPONENT_CONCURRENCY);
+    while (activeEntries.size < limit && queue.length > 0) {
+      const job = queue.shift();
+      const entry = acquireEntry(job.preferredMode, job.width, job.height, limit);
+      entry.reusable = false;
+      activeEntries.add(entry);
+      untilWindowGone(entry.win, () => job.task(entry))
+        .then(job.resolve, job.reject)
+        .finally(() => {
+          releaseEntry(entry);
+          pump();
+        });
+    }
+  }
+
+  function withWindow(preferredMode, width, height, task) {
+    return new Promise((resolve, reject) => {
+      queue.push({ preferredMode, width, height, task, resolve, reject });
+      pump();
+    });
+  }
+
+  function close() {
+    while (queue.length > 0) {
+      const job = queue.shift();
+      job.reject(new Error('本地转图服务已关闭'));
+    }
+    for (const entry of [...idleEntries]) {
+      disposeEntry(entry);
+    }
+    for (const entry of [...activeEntries]) {
+      disposeEntry(entry);
+    }
+  }
+
+  return { withWindow, close };
 }
 
 // 确保页面调试器已附着。
@@ -681,7 +805,7 @@ function getInfographicBundleSource() {
   return cachedInfographicBundle;
 }
 
-// 构造 AntV Infographic 离屏渲染壳页面。
+// 构造 AntV Infographic 离屏渲染壳页面（尺寸放入独立 style 节点，支持热窗口按画框动态调整）。
 function buildInfographicShellDocument(width, height) {
   const safeWidth = Math.max(1, Math.round(width));
   const safeHeight = Math.max(1, Math.round(height));
@@ -693,15 +817,11 @@ function buildInfographicShellDocument(width, height) {
     html, body {
       margin: 0 !important;
       padding: 0 !important;
-      width: ${safeWidth}px !important;
-      height: ${safeHeight}px !important;
       overflow: hidden !important;
       background: #ffffff !important;
       font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif;
     }
     #yibiao-infographic-root {
-      width: ${safeWidth}px;
-      height: ${safeHeight}px;
       overflow: hidden;
       background: #ffffff;
       display: flex;
@@ -714,6 +834,10 @@ function buildInfographicShellDocument(width, height) {
       max-height: 100%;
     }
   </style>
+  <style id="yibiao-infographic-size">
+    html, body { width: ${safeWidth}px !important; height: ${safeHeight}px !important; }
+    #yibiao-infographic-root { width: ${safeWidth}px; height: ${safeHeight}px; }
+  </style>
 </head>
 <body>
   <div id="yibiao-infographic-root"></div>
@@ -721,21 +845,17 @@ function buildInfographicShellDocument(width, height) {
 </html>`;
 }
 
-// 在离屏页内完成 AntV Infographic 离线字体接管、本地图标注册与 DSL 渲染。
-function buildInfographicRenderScript(dsl, width, height) {
-  const payload = JSON.stringify({
-    dsl: String(dsl || ''),
-    width: Math.max(1, Math.round(width)),
-    height: Math.max(1, Math.round(height)),
+// 在常驻 Infographic 壳页面中一次性完成离线字体接管、本地图标注册，并挂载热复用渲染与清理函数。
+function buildInfographicInitScript() {
+  const dictPayload = JSON.stringify({
     icons: INFOGRAPHIC_ICONS,
     aliases: ICON_ALIASES,
     fallbackIcon: FALLBACK_ICON_SVG,
-    waitMs: INFOGRAPHIC_RENDER_WAIT_MS,
   });
-  return `(async () => {
-    const cfg = ${payload};
+  return `(() => {
     const lib = window.AntVInfographic;
     if (!lib || !lib.Infographic) return { error: '本地 AntV Infographic 渲染引擎加载失败' };
+    const dict = ${dictPayload};
     // 禁用内置远端字体 CSS，改为本机系统中文字体，保证 100% 离线且无外网等待。
     const cjkFont = 'Microsoft YaHei, PingFang SC, Noto Sans SC, sans-serif';
     for (const font of (lib.getFonts ? lib.getFonts() : [])) {
@@ -744,90 +864,124 @@ function buildInfographicRenderScript(dsl, width, height) {
     }
     if (lib.setDefaultFont) lib.setDefaultFont(cjkFont);
 
-    const iconKeys = Object.keys(cfg.icons);
+    const iconKeys = Object.keys(dict.icons);
     const resolveOfflineSvg = (raw) => {
       const text = String(raw || '').trim();
-      if (!text) return cfg.fallbackIcon;
+      if (!text) return dict.fallbackIcon;
       const lower = text.toLowerCase();
       const stripped = lower.replace(/^(?:local|mdi|lucide|icon|ref:custom):?\\//, '').replace(/^(?:local|mdi|lucide):/, '').trim();
-      if (cfg.icons[stripped]) return cfg.icons[stripped];
-      if (cfg.aliases[stripped]) return cfg.icons[cfg.aliases[stripped]];
-      for (const [alias, target] of Object.entries(cfg.aliases)) {
-        if (lower.includes(alias) || text.includes(alias)) return cfg.icons[target];
+      if (dict.icons[stripped]) return dict.icons[stripped];
+      if (dict.aliases[stripped]) return dict.icons[dict.aliases[stripped]];
+      for (const [alias, target] of Object.entries(dict.aliases)) {
+        if (lower.includes(alias) || text.includes(alias)) return dict.icons[target];
       }
       for (const key of iconKeys) {
-        if (stripped.includes(key)) return cfg.icons[key];
+        if (stripped.includes(key)) return dict.icons[key];
       }
-      return cfg.fallbackIcon;
+      return dict.fallbackIcon;
     };
     lib.registerResourceLoader((resourceCfg) => lib.loadSVGResource(resolveOfflineSvg(resourceCfg?.data)));
 
-    const parsed = lib.parseSyntax(cfg.dsl);
-    if (parsed.errors && parsed.errors.length) {
-      const detail = parsed.errors.slice(0, 5).map((e) => '第' + (e.line || '?') + '行 ' + (e.message || e.code || '语法错误')).join('；');
-      return { error: 'Infographic DSL 语法错误：' + detail };
-    }
-    const templateName = parsed.options && parsed.options.template;
-    if (!templateName || !lib.getTemplate(templateName)) {
-      return { error: '未知的 Infographic 模板名：' + (templateName || '空') + '，请从提示词列出的精选模板中选择' };
-    }
-
-    const container = document.getElementById('yibiao-infographic-root');
-    return await new Promise((resolve) => {
-      let settled = false;
-      let renderError = '';
-      const finish = (result) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(result);
-      };
-      const timer = setTimeout(() => {
-        finish({ error: renderError || 'Infographic 渲染超时' });
-      }, cfg.waitMs);
-
-      const infographic = new lib.Infographic({
-        container,
-        width: cfg.width,
-        height: cfg.height,
-        padding: 28,
-        theme: 'light',
-        themeConfig: {
-          colorBg: '#ffffff',
-          colorPrimary: '#1d4ed8',
-          palette: ['#1d4ed8', '#0284c7', '#0f766e', '#2563eb', '#0d9488', '#334155'],
-          base: { text: { 'font-family': cjkFont } },
-        },
-      });
-      infographic.on('error', (err) => {
-        if (Array.isArray(err)) renderError = err.map((e) => e.message || String(e)).join('；');
-        else renderError = (err && err.message) || String(err || 'Infographic 渲染失败');
-      });
-      const verifySvg = () => {
-        const svgEl = container && container.querySelector('svg');
-        if (!svgEl) return finish({ error: renderError || 'Infographic 未生成有效 <svg>' });
-        svgEl.setAttribute('preserveAspectRatio', 'xMidYMid meet');
-        svgEl.style.width = cfg.width + 'px';
-        svgEl.style.height = cfg.height + 'px';
-        const hasVisible = Array.from(svgEl.querySelectorAll('path, rect, circle, ellipse, polygon, polyline, line, text, use')).some((el) => {
-          if (el.closest('defs, clipPath, mask, pattern, marker, symbol')) return false;
-          const style = getComputedStyle(el);
-          if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity || 1) <= 0) return false;
-          const rect = el.getBoundingClientRect();
-          if (rect.width <= 0 && rect.height <= 0) return false;
-          return !(el.tagName.toLowerCase() === 'rect' && rect.width >= cfg.width * 0.9 && rect.height >= cfg.height * 0.9);
-        });
-        if (!hasVisible) return finish({ error: renderError || 'Infographic 渲染结果为空，请检查 data 字段是否与模板匹配' });
-        finish({ ok: true });
-      };
-      infographic.on('loaded', () => setTimeout(verifySvg, 80));
-      try {
-        infographic.render(cfg.dsl);
-      } catch (err) {
-        finish({ error: 'Infographic 渲染异常：' + (err && err.message ? err.message : String(err)) });
+    window.__yibiaoActiveInfographic = null;
+    window.__yibiaoCleanupInfographic = () => {
+      if (window.__yibiaoActiveInfographic) {
+        try { window.__yibiaoActiveInfographic.destroy(); } catch {}
+        window.__yibiaoActiveInfographic = null;
       }
-    });
+      const container = document.getElementById('yibiao-infographic-root');
+      if (container) container.replaceChildren();
+    };
+
+    window.__yibiaoRenderInfographic = async (cfg) => {
+      window.__yibiaoCleanupInfographic();
+      const sizeStyle = document.getElementById('yibiao-infographic-size');
+      if (sizeStyle) {
+        sizeStyle.textContent = 'html, body { width: ' + cfg.width + 'px !important; height: ' + cfg.height + 'px !important; } #yibiao-infographic-root { width: ' + cfg.width + 'px; height: ' + cfg.height + 'px; }';
+      }
+
+      const parsed = lib.parseSyntax(cfg.dsl);
+      if (parsed.errors && parsed.errors.length) {
+        const detail = parsed.errors.slice(0, 5).map((e) => '第' + (e.line || '?') + '行 ' + (e.message || e.code || '语法错误')).join('；');
+        return { error: 'Infographic DSL 语法错误：' + detail };
+      }
+      const templateName = parsed.options && parsed.options.template;
+      if (!templateName || !lib.getTemplate(templateName)) {
+        return { error: '未知的 Infographic 模板名：' + (templateName || '空') + '，请从提示词列出的精选模板中选择' };
+      }
+
+      const container = document.getElementById('yibiao-infographic-root');
+      return await new Promise((resolve) => {
+        let settled = false;
+        let renderError = '';
+        const finish = (result) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (result && result.error) {
+            window.__yibiaoCleanupInfographic();
+          }
+          resolve(result);
+        };
+        const timer = setTimeout(() => {
+          finish({ error: renderError || 'Infographic 渲染超时', timedOut: true });
+        }, cfg.waitMs);
+
+        const infographic = new lib.Infographic({
+          container,
+          width: cfg.width,
+          height: cfg.height,
+          padding: 28,
+          theme: 'light',
+          themeConfig: {
+            colorBg: '#ffffff',
+            colorPrimary: '#1d4ed8',
+            palette: ['#1d4ed8', '#0284c7', '#0f766e', '#2563eb', '#0d9488', '#334155'],
+            base: { text: { 'font-family': cjkFont } },
+          },
+        });
+        window.__yibiaoActiveInfographic = infographic;
+        infographic.on('error', (err) => {
+          if (Array.isArray(err)) renderError = err.map((e) => e.message || String(e)).join('；');
+          else renderError = (err && err.message) || String(err || 'Infographic 渲染失败');
+        });
+        const verifySvg = () => {
+          const svgEl = container && container.querySelector('svg');
+          if (!svgEl) return finish({ error: renderError || 'Infographic 未生成有效 <svg>' });
+          svgEl.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+          svgEl.style.width = cfg.width + 'px';
+          svgEl.style.height = cfg.height + 'px';
+          const hasVisible = Array.from(svgEl.querySelectorAll('path, rect, circle, ellipse, polygon, polyline, line, text, use')).some((el) => {
+            if (el.closest('defs, clipPath, mask, pattern, marker, symbol')) return false;
+            const style = getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity || 1) <= 0) return false;
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 && rect.height <= 0) return false;
+            return !(el.tagName.toLowerCase() === 'rect' && rect.width >= cfg.width * 0.9 && rect.height >= cfg.height * 0.9);
+          });
+          if (!hasVisible) return finish({ error: renderError || 'Infographic 渲染结果为空，请检查 data 字段是否与模板匹配' });
+          finish({ ok: true });
+        };
+        infographic.on('loaded', () => setTimeout(verifySvg, 80));
+        try {
+          infographic.render(cfg.dsl);
+        } catch (err) {
+          finish({ error: 'Infographic 渲染异常：' + (err && err.message ? err.message : String(err)) });
+        }
+      });
+    };
+    return { ok: true };
   })()`;
+}
+
+// 生成在已初始化的 Infographic 壳页面中渲染单张 DSL 的轻量调用脚本。
+function buildInfographicInvokeScript(dsl, width, height) {
+  const payload = JSON.stringify({
+    dsl: String(dsl || ''),
+    width: Math.max(1, Math.round(width)),
+    height: Math.max(1, Math.round(height)),
+    waitMs: INFOGRAPHIC_RENDER_WAIT_MS,
+  });
+  return `window.__yibiaoRenderInfographic(${payload})`;
 }
 
 const ISO_TINT_SWATCHES = {
@@ -1122,220 +1276,228 @@ async function withTimeout(promise, timeoutMs, message) {
   }
 }
 
-// 创建本地 Coding 转图服务（HTML 与 SVG 共用并发池）。
-function createLocalImageRenderService({ configStore } = {}) {
-  const runCodingImage = createConcurrencyPool(() => clampConcurrency(
+// 创建本地 Coding 转图服务（HTML 与 SVG 共用隐藏窗口池）。
+function createLocalImageRenderService({ configStore, idleTtlMs = RENDER_WINDOW_IDLE_TTL_MS } = {}) {
+  const windowPool = createRenderWindowPool(() => clampConcurrency(
     configStore?.load?.()?.components?.coding_image_concurrency_limit,
     DEFAULT_COMPONENT_CONCURRENCY,
-  ));
+  ), idleTtlMs);
+
+  // 在复用窗口中重置 1 倍视口并导航加载新页面，清空上一张图的全局样式与脚本状态。
+  async function loadPageIntoEntry(entry, documentHtml, width, height, timeoutMessage, options) {
+    entry.mode = 'empty';
+    entry.infographicReady = false;
+    entry.win.setContentSize(Math.max(1, Math.round(width)), Math.max(1, Math.round(height)));
+    // 新窗口首次导航前离屏视图尚未初始化，仅对已挂载过调试器的复用窗口提前重置视口。
+    if (entry.win.webContents.debugger.isAttached()) {
+      await setDeviceMetrics(entry.win.webContents, width, height, 1);
+    }
+    await withTimeout(
+      loadHtmlDocument(entry.win, documentHtml, CODING_RENDER_TIMEOUT_MS, options),
+      CODING_RENDER_TIMEOUT_MS,
+      timeoutMessage,
+    );
+    await setDeviceMetrics(entry.win.webContents, width, height, 1);
+    entry.mode = 'page';
+  }
+
+  // 确保复用窗口已加载 Infographic 壳页面并一次性注入 878KB 渲染引擎与离线图标字典。
+  async function ensureInfographicEntry(entry, width, height, options) {
+    entry.win.setContentSize(Math.max(1, Math.round(width)), Math.max(1, Math.round(height)));
+    if (entry.mode === 'infographic' && entry.infographicReady) {
+      await setDeviceMetrics(entry.win.webContents, width, height, 1);
+      return;
+    }
+    entry.mode = 'empty';
+    entry.infographicReady = false;
+    if (entry.win.webContents.debugger.isAttached()) {
+      await setDeviceMetrics(entry.win.webContents, width, height, 1);
+    }
+    const shellHtml = buildInfographicShellDocument(width, height);
+    await withTimeout(
+      loadHtmlDocument(entry.win, shellHtml, CODING_RENDER_TIMEOUT_MS, options),
+      CODING_RENDER_TIMEOUT_MS,
+      'Infographic 页面加载超时',
+    );
+    throwIfPaused(options, 'Infographic 转图已暂停');
+    await setDeviceMetrics(entry.win.webContents, width, height, 1);
+    await entry.win.webContents.executeJavaScript(getInfographicBundleSource(), true);
+    const initResult = await entry.win.webContents.executeJavaScript(buildInfographicInitScript(), true);
+    if (initResult?.error) throw new Error(initResult.error);
+    entry.mode = 'infographic';
+    entry.infographicReady = true;
+  }
 
   // 按固定画布渲染 SVG 为 PNG，开启 checkLayout 时执行 Coding 绘图优化体检。
   async function renderSvgToPng(svgSource, options = {}) {
-    return runCodingImage(async () => {
+    throwIfPaused(options, 'SVG 转图已暂停');
+    const width = HTML_DESIGN_WIDTH;
+    const height = CODING_FRAME_HEIGHTS[options.frameSize];
+    if (!height) throw new Error(`SVG 配图画框比例无效：${options.frameSize || '空'}`);
+    const documentHtml = buildSvgDocument(svgSource, width, height);
+    return windowPool.withWindow('page', width, height, async (entry) => {
       throwIfPaused(options, 'SVG 转图已暂停');
-      const width = HTML_DESIGN_WIDTH;
-      const height = CODING_FRAME_HEIGHTS[options.frameSize];
-      if (!height) throw new Error(`SVG 配图画框比例无效：${options.frameSize || '空'}`);
-      const documentHtml = buildSvgDocument(svgSource, width, height);
-      const win = createRenderWindow(width, height);
-      try {
-        await withTimeout(
-          loadHtmlDocument(win, documentHtml, CODING_RENDER_TIMEOUT_MS, options),
-          CODING_RENDER_TIMEOUT_MS,
-          'SVG 页面加载超时',
-        );
-        throwIfPaused(options, 'SVG 转图已暂停');
-        await setDeviceMetrics(win.webContents, width, height);
-        const svgError = await win.webContents.executeJavaScript('String(window.__yibiaoSvgError || "")', true);
-        if (svgError) throw new Error(svgError);
-        await withTimeout(
-          waitForLayoutReady(win.webContents, CODING_RENDER_TIMEOUT_MS, width, options),
-          CODING_RENDER_TIMEOUT_MS,
-          'SVG 布局等待超时',
-        );
-        const layoutIssues = options.checkLayout === false ? [] : await probeSvgLayoutIssues(win.webContents, width, height);
-        throwIfPaused(options, 'SVG 转图已暂停');
-        const captured = await captureFullContent(win.webContents, width, height, {
-          ...options,
-          captureScale: HTML_CAPTURE_SCALE,
-        });
-        return { ...captured, layout_issues: layoutIssues };
-      } finally {
-        destroyWindow(win);
+      await loadPageIntoEntry(entry, documentHtml, width, height, 'SVG 页面加载超时', options);
+      throwIfPaused(options, 'SVG 转图已暂停');
+      const svgError = await entry.win.webContents.executeJavaScript('String(window.__yibiaoSvgError || "")', true);
+      if (svgError) {
+        entry.reusable = true;
+        throw new Error(svgError);
       }
+      await withTimeout(
+        waitForLayoutReady(entry.win.webContents, CODING_RENDER_TIMEOUT_MS, width, options),
+        CODING_RENDER_TIMEOUT_MS,
+        'SVG 布局等待超时',
+      );
+      const layoutIssues = options.checkLayout === false ? [] : await probeSvgLayoutIssues(entry.win.webContents, width, height);
+      throwIfPaused(options, 'SVG 转图已暂停');
+      const captured = await captureFullContent(entry.win.webContents, width, height, {
+        ...options,
+        captureScale: HTML_CAPTURE_SCALE,
+      });
+      entry.reusable = true;
+      return { ...captured, layout_issues: layoutIssues };
     });
   }
 
   // 按指定像素尺寸精确渲染 SVG，供开发者版面预算测试使用。
   async function renderExactSvgToPng({ svg, width, height, scale = 2 } = {}, options = {}) {
-    return runCodingImage(async () => {
+    throwIfPaused(options, 'SVG 转图已暂停');
+    const safeWidth = Math.max(1, Math.round(Number(width) || 1));
+    const safeHeight = Math.max(1, Math.round(Number(height) || 1));
+    const captureScale = Math.max(1, Math.round(Number(scale) || 2));
+    const documentHtml = buildSvgDocument(svg, safeWidth, safeHeight);
+    return windowPool.withWindow('page', safeWidth, safeHeight, async (entry) => {
       throwIfPaused(options, 'SVG 转图已暂停');
-      const safeWidth = Math.max(1, Math.round(Number(width) || 1));
-      const safeHeight = Math.max(1, Math.round(Number(height) || 1));
-      const captureScale = Math.max(1, Math.round(Number(scale) || 2));
-      const documentHtml = buildSvgDocument(svg, safeWidth, safeHeight);
-      const win = createRenderWindow(safeWidth, safeHeight);
-      try {
-        await withTimeout(
-          loadHtmlDocument(win, documentHtml, CODING_RENDER_TIMEOUT_MS, options),
-          CODING_RENDER_TIMEOUT_MS,
-          'SVG 页面加载超时',
-        );
-        throwIfPaused(options, 'SVG 转图已暂停');
-        await setDeviceMetrics(win.webContents, safeWidth, safeHeight, captureScale);
-        const svgError = await win.webContents.executeJavaScript('String(window.__yibiaoSvgError || "")', true);
-        if (svgError) throw new Error(svgError);
-        await delay(LAYOUT_SETTLE_MS);
-        throwIfPaused(options, 'SVG 转图已暂停');
-        const buffer = await captureClip(win.webContents, {
-          x: 0,
-          y: 0,
-          width: safeWidth,
-          height: safeHeight,
-        });
-        return getPngResult(buffer, safeWidth * captureScale, safeHeight * captureScale);
-      } finally {
-        destroyWindow(win);
+      await loadPageIntoEntry(entry, documentHtml, safeWidth, safeHeight, 'SVG 页面加载超时', options);
+      throwIfPaused(options, 'SVG 转图已暂停');
+      await setDeviceMetrics(entry.win.webContents, safeWidth, safeHeight, captureScale);
+      const svgError = await entry.win.webContents.executeJavaScript('String(window.__yibiaoSvgError || "")', true);
+      if (svgError) {
+        entry.reusable = true;
+        throw new Error(svgError);
       }
+      await delay(LAYOUT_SETTLE_MS);
+      throwIfPaused(options, 'SVG 转图已暂停');
+      const buffer = await captureClip(entry.win.webContents, {
+        x: 0,
+        y: 0,
+        width: safeWidth,
+        height: safeHeight,
+      });
+      entry.reusable = true;
+      return getPngResult(buffer, safeWidth * captureScale, safeHeight * captureScale);
     });
   }
 
   // 只做 HTML 渲染和布局质检，不生成 PNG
   async function probeHtmlLayoutOnly(html, options = {}) {
-    return runCodingImage(async () => {
+    throwIfPaused(options, 'HTML 质检已暂停');
+    const width = HTML_DESIGN_WIDTH;
+    const height = CODING_FRAME_HEIGHTS[options.frameSize];
+    const documentHtml = buildHtmlDocument(html, height);
+    return windowPool.withWindow('page', width, height, async (entry) => {
       throwIfPaused(options, 'HTML 质检已暂停');
-      const width = HTML_DESIGN_WIDTH;
-      const height = CODING_FRAME_HEIGHTS[options.frameSize];
-      const documentHtml = buildHtmlDocument(html, height);
-      const win = createRenderWindow(width, height);
-      try {
-        await withTimeout(
-          loadHtmlDocument(win, documentHtml, CODING_RENDER_TIMEOUT_MS, options),
-          CODING_RENDER_TIMEOUT_MS,
-          'HTML 页面加载超时',
-        );
-        throwIfPaused(options, 'HTML 质检已暂停');
-        await setDeviceMetrics(win.webContents, width, height);
-        await withTimeout(
-          waitForLayoutReady(win.webContents, CODING_RENDER_TIMEOUT_MS, HTML_DESIGN_WIDTH, options),
-          CODING_RENDER_TIMEOUT_MS,
-          'HTML 布局等待超时',
-        );
-        const layoutIssues = await probeHtmlLayoutIssues(win.webContents);
-        return { width, height, layout_issues: layoutIssues };
-      } finally {
-        destroyWindow(win);
-      }
+      await loadPageIntoEntry(entry, documentHtml, width, height, 'HTML 页面加载超时', options);
+      throwIfPaused(options, 'HTML 质检已暂停');
+      await withTimeout(
+        waitForLayoutReady(entry.win.webContents, CODING_RENDER_TIMEOUT_MS, HTML_DESIGN_WIDTH, options),
+        CODING_RENDER_TIMEOUT_MS,
+        'HTML 布局等待超时',
+      );
+      const layoutIssues = await probeHtmlLayoutIssues(entry.win.webContents);
+      entry.reusable = true;
+      return { width, height, layout_issues: layoutIssues };
     });
   }
 
   // 按固定画布截图，溢出通过 layout_issues 反馈，不扩展截图或缩小内容。
   async function renderHtmlToPng(html, options = {}) {
-    return runCodingImage(async () => {
+    throwIfPaused(options, 'HTML 转图已暂停');
+    const width = HTML_DESIGN_WIDTH;
+    const height = CODING_FRAME_HEIGHTS[options.frameSize];
+    const documentHtml = buildHtmlDocument(html, height);
+    return windowPool.withWindow('page', width, height, async (entry) => {
       throwIfPaused(options, 'HTML 转图已暂停');
-      const width = HTML_DESIGN_WIDTH;
-      const height = CODING_FRAME_HEIGHTS[options.frameSize];
-      const documentHtml = buildHtmlDocument(html, height);
-      const win = createRenderWindow(width, height);
-      try {
-        await withTimeout(
-          loadHtmlDocument(win, documentHtml, CODING_RENDER_TIMEOUT_MS, options),
-          CODING_RENDER_TIMEOUT_MS,
-          'HTML 页面加载超时',
-        );
-        throwIfPaused(options, 'HTML 转图已暂停');
-        // 布局和截图使用相同视口，避免百分比或视口单位在截图时发生重排。
-        await setDeviceMetrics(win.webContents, width, height);
-        await withTimeout(
-          waitForLayoutReady(win.webContents, CODING_RENDER_TIMEOUT_MS, HTML_DESIGN_WIDTH, options),
-          CODING_RENDER_TIMEOUT_MS,
-          'HTML 布局等待超时',
-        );
-        // 正文可关闭二次优化；其他调用默认保留现有布局检测。
-        const layoutIssues = options.checkLayout === false ? [] : await probeHtmlLayoutIssues(win.webContents);
-        throwIfPaused(options, 'HTML 转图已暂停');
-        const captured = await captureFullContent(win.webContents, width, height, {
-          ...options,
-          captureScale: HTML_CAPTURE_SCALE,
-        });
-        return { ...captured, layout_issues: layoutIssues };
-      } finally {
-        destroyWindow(win);
-      }
+      // 布局和截图使用相同视口，避免百分比或视口单位在截图时发生重排。
+      await loadPageIntoEntry(entry, documentHtml, width, height, 'HTML 页面加载超时', options);
+      throwIfPaused(options, 'HTML 转图已暂停');
+      await withTimeout(
+        waitForLayoutReady(entry.win.webContents, CODING_RENDER_TIMEOUT_MS, HTML_DESIGN_WIDTH, options),
+        CODING_RENDER_TIMEOUT_MS,
+        'HTML 布局等待超时',
+      );
+      // 正文可关闭二次优化；其他调用默认保留现有布局检测。
+      const layoutIssues = options.checkLayout === false ? [] : await probeHtmlLayoutIssues(entry.win.webContents);
+      throwIfPaused(options, 'HTML 转图已暂停');
+      const captured = await captureFullContent(entry.win.webContents, width, height, {
+        ...options,
+        captureScale: HTML_CAPTURE_SCALE,
+      });
+      entry.reusable = true;
+      return { ...captured, layout_issues: layoutIssues };
     });
   }
 
   async function renderExactHtmlToPng({ html, width, height, scale = 2 } = {}, options = {}) {
-    return runCodingImage(async () => {
+    throwIfPaused(options, 'HTML 转图已暂停');
+    const safeWidth = Math.max(1, Math.round(Number(width) || 1));
+    const safeHeight = Math.max(1, Math.round(Number(height) || 1));
+    const captureScale = Math.max(1, Math.round(Number(scale) || 2));
+    const documentHtml = buildExactHtmlDocument(html, safeWidth, safeHeight);
+    return windowPool.withWindow('page', safeWidth, safeHeight, async (entry) => {
       throwIfPaused(options, 'HTML 转图已暂停');
-      const safeWidth = Math.max(1, Math.round(Number(width) || 1));
-      const safeHeight = Math.max(1, Math.round(Number(height) || 1));
-      const captureScale = Math.max(1, Math.round(Number(scale) || 2));
-      const documentHtml = buildExactHtmlDocument(html, safeWidth, safeHeight);
-      const win = createRenderWindow(safeWidth, safeHeight);
-      try {
-        await withTimeout(
-          loadHtmlDocument(win, documentHtml, CODING_RENDER_TIMEOUT_MS, options),
-          CODING_RENDER_TIMEOUT_MS,
-          'HTML 页面加载超时',
-        );
-        throwIfPaused(options, 'HTML 转图已暂停');
-        await setDeviceMetrics(win.webContents, safeWidth, safeHeight, captureScale);
-        await delay(LAYOUT_SETTLE_MS);
-        throwIfPaused(options, 'HTML 转图已暂停');
-        const buffer = await captureClip(win.webContents, {
-          x: 0,
-          y: 0,
-          width: safeWidth,
-          height: safeHeight,
-        });
-        return getPngResult(buffer, safeWidth * captureScale, safeHeight * captureScale);
-      } finally {
-        destroyWindow(win);
-      }
+      await loadPageIntoEntry(entry, documentHtml, safeWidth, safeHeight, 'HTML 页面加载超时', options);
+      throwIfPaused(options, 'HTML 转图已暂停');
+      await setDeviceMetrics(entry.win.webContents, safeWidth, safeHeight, captureScale);
+      await delay(LAYOUT_SETTLE_MS);
+      throwIfPaused(options, 'HTML 转图已暂停');
+      const buffer = await captureClip(entry.win.webContents, {
+        x: 0,
+        y: 0,
+        width: safeWidth,
+        height: safeHeight,
+      });
+      entry.reusable = true;
+      return getPngResult(buffer, safeWidth * captureScale, safeHeight * captureScale);
     });
   }
 
-  // 离屏运行 @antv/infographic 引擎渲染信息图 DSL（纯本地字体与图标字典，无外网请求）。
+  // 离屏运行 @antv/infographic 引擎渲染信息图 DSL（纯本地字体与图标字典，无外网请求，跨图热复用引擎）。
   async function renderInfographicToPng(dslSource, options = {}) {
-    return runCodingImage(async () => {
+    throwIfPaused(options, 'Infographic 转图已暂停');
+    const width = HTML_DESIGN_WIDTH;
+    const height = CODING_FRAME_HEIGHTS[options.frameSize];
+    if (!height) throw new Error(`Infographic 配图画框比例无效：${options.frameSize || '空'}`);
+    const dsl = String(dslSource || '').trim();
+    if (!dsl) throw new Error('Infographic DSL 源码不能为空');
+    if (/\bref:(?:remote|url|search):/i.test(dsl)) {
+      throw new Error('Infographic 源码禁止引用外网资源（ref:remote/url/search），请使用内置离线图标名称');
+    }
+    return windowPool.withWindow('infographic', width, height, async (entry) => {
       throwIfPaused(options, 'Infographic 转图已暂停');
-      const width = HTML_DESIGN_WIDTH;
-      const height = CODING_FRAME_HEIGHTS[options.frameSize];
-      if (!height) throw new Error(`Infographic 配图画框比例无效：${options.frameSize || '空'}`);
-      const dsl = String(dslSource || '').trim();
-      if (!dsl) throw new Error('Infographic DSL 源码不能为空');
-      if (/\bref:(?:remote|url|search):/i.test(dsl)) {
-        throw new Error('Infographic 源码禁止引用外网资源（ref:remote/url/search），请使用内置离线图标名称');
+      await ensureInfographicEntry(entry, width, height, options);
+      throwIfPaused(options, 'Infographic 转图已暂停');
+      const rendered = await withTimeout(
+        entry.win.webContents.executeJavaScript(buildInfographicInvokeScript(dsl, width, height), true),
+        INFOGRAPHIC_RENDER_WAIT_MS + 5000,
+        'Infographic 渲染等待超时',
+      );
+      if (rendered?.error) {
+        if (!rendered.timedOut) {
+          entry.reusable = true;
+        }
+        throw new Error(rendered.error);
       }
-      const shellHtml = buildInfographicShellDocument(width, height);
-      const win = createRenderWindow(width, height);
-      try {
-        await withTimeout(
-          loadHtmlDocument(win, shellHtml, CODING_RENDER_TIMEOUT_MS, options),
-          CODING_RENDER_TIMEOUT_MS,
-          'Infographic 页面加载超时',
-        );
-        throwIfPaused(options, 'Infographic 转图已暂停');
-        await setDeviceMetrics(win.webContents, width, height);
-        await win.webContents.executeJavaScript(getInfographicBundleSource(), true);
-        throwIfPaused(options, 'Infographic 转图已暂停');
-        const rendered = await withTimeout(
-          win.webContents.executeJavaScript(buildInfographicRenderScript(dsl, width, height), true),
-          INFOGRAPHIC_RENDER_WAIT_MS + 5000,
-          'Infographic 渲染等待超时',
-        );
-        if (rendered?.error) throw new Error(rendered.error);
-        await delay(LAYOUT_SETTLE_MS);
-        throwIfPaused(options, 'Infographic 转图已暂停');
-        const captured = await captureFullContent(win.webContents, width, height, {
-          ...options,
-          captureScale: HTML_CAPTURE_SCALE,
-        });
-        return { ...captured, layout_issues: [] };
-      } finally {
-        destroyWindow(win);
-      }
+      await delay(LAYOUT_SETTLE_MS);
+      throwIfPaused(options, 'Infographic 转图已暂停');
+      const captured = await captureFullContent(entry.win.webContents, width, height, {
+        ...options,
+        captureScale: HTML_CAPTURE_SCALE,
+      });
+      await entry.win.webContents.executeJavaScript('window.__yibiaoCleanupInfographic && window.__yibiaoCleanupInfographic()', true);
+      entry.reusable = true;
+      return { ...captured, layout_issues: [] };
     });
   }
 
@@ -1349,6 +1511,11 @@ function createLocalImageRenderService({ configStore } = {}) {
     return renderSvgToPng(svg, options);
   }
 
+  // 关闭并销毁所有空闲与在用的隐藏渲染窗口，防止阻塞应用退出。
+  function close() {
+    windowPool.close();
+  }
+
   return {
     renderSvgToPng,
     renderInfographicToPng,
@@ -1357,12 +1524,14 @@ function createLocalImageRenderService({ configStore } = {}) {
     renderHtmlToPng,
     renderExactHtmlToPng,
     probeHtmlLayoutOnly,
+    close,
     htmlDesignWidth: HTML_DESIGN_WIDTH,
   };
 }
 
 // 初始化全局本地转图服务。
 function initLocalImageRenderService(options = {}) {
+  serviceInstance?.close?.();
   serviceInstance = createLocalImageRenderService(options);
   return serviceInstance;
 }
@@ -1380,6 +1549,7 @@ module.exports = {
   HTML_CAPTURE_SCALE,
   HTML_DESIGN_WIDTH,
   HTML_MAX_DESIGN_HEIGHT,
+  RENDER_WINDOW_IDLE_TTL_MS,
   createLocalImageRenderService,
   getLocalImageRenderService,
   initLocalImageRenderService,
