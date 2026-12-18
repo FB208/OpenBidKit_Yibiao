@@ -1,36 +1,36 @@
 {
-  "version": "v2.35.2",
-  "name": "v2.35.2",
-  "body": "## 更新内容\n\n- HTML/SVG 工具内自循环修图 + 彻底失败换简图重绘 1 次 (a0b5e8cd)\n- 修复大量并发日志导致windows defender占用CPU过高的问题 (7fd84b4c)\n- Update sync-secrets.ps1 (2d9a75cd)\n- bash命令强制5分钟超时，防止卡死 (460b9ac2)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.35.1...v2.35.2\n",
-  "released_at": "2026-12-18T09:37:16+08:00",
+  "version": "v2.35.3",
+  "name": "v2.35.3",
+  "body": "## 更新内容\n\n- 代码转图片，复用浏览器窗口，提高速度 (98545b43)\n- 1. agent流式无响应断流，防止超长等待。 2. coding绘图多批并发 3. agent向右ai队列的优先通道 (62c48ff6)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.35.2...v2.35.3\n",
+  "released_at": "2026-12-18T13:08:11+08:00",
   "files": [
     {
-      "name": "Yibiao-2.35.2-mac-arm64.dmg",
-      "size": 315017902
+      "name": "Yibiao-2.35.3-mac-arm64.dmg",
+      "size": 315062464
     },
     {
-      "name": "Yibiao-2.35.2-mac-arm64.zip",
-      "size": 303761266
+      "name": "Yibiao-2.35.3-mac-arm64.zip",
+      "size": 303784010
     },
     {
-      "name": "Yibiao-2.35.2-mac-x64.dmg",
-      "size": 327566606
+      "name": "Yibiao-2.35.3-mac-x64.dmg",
+      "size": 327611384
     },
     {
-      "name": "Yibiao-2.35.2-mac-x64.zip",
-      "size": 316169862
+      "name": "Yibiao-2.35.3-mac-x64.zip",
+      "size": 316191525
     },
     {
-      "name": "Yibiao-2.35.2-win-x64.exe",
-      "size": 253251119
+      "name": "Yibiao-2.35.3-win-x64.exe",
+      "size": 253234387
     },
     {
-      "name": "Yibiao-2.35.2-win-x64.msi",
-      "size": 271646650
+      "name": "Yibiao-2.35.3-win-x64.msi",
+      "size": 271658938
     },
     {
-      "name": "Yibiao-2.35.2-win-x64.zip",
-      "size": 340669357
+      "name": "Yibiao-2.35.3-win-x64.zip",
+      "size": 340680388
     }
   ]
 }
