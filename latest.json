@@ -1,36 +1,36 @@
 {
-  "version": "v2.35.1",
-  "name": "v2.35.1",
-  "body": "## 更新内容\n\n- 优化工程附表规则 (e0c1f5a5)\n- 专项指南框架+工程附表 (6d352c9d)\n- 副agent进度会在主agent结束后显示，防止看起来像卡住了 (cfb11f90)\n- 修复部分 .doc 文件被本机 Word 文件验证拦截导致解析失败 (3481816a)\n- 公告支持显示重点色 (81fa21ba)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.34.6...v2.35.1\n",
-  "released_at": "2026-12-17T21:10:50+08:00",
+  "version": "v2.35.2",
+  "name": "v2.35.2",
+  "body": "## 更新内容\n\n- HTML/SVG 工具内自循环修图 + 彻底失败换简图重绘 1 次 (a0b5e8cd)\n- 修复大量并发日志导致windows defender占用CPU过高的问题 (7fd84b4c)\n- Update sync-secrets.ps1 (2d9a75cd)\n- bash命令强制5分钟超时，防止卡死 (460b9ac2)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.35.1...v2.35.2\n",
+  "released_at": "2026-12-18T09:37:16+08:00",
   "files": [
     {
-      "name": "Yibiao-2.35.1-mac-arm64.dmg",
-      "size": 315019622
+      "name": "Yibiao-2.35.2-mac-arm64.dmg",
+      "size": 315017902
     },
     {
-      "name": "Yibiao-2.35.1-mac-arm64.zip",
-      "size": 303758676
+      "name": "Yibiao-2.35.2-mac-arm64.zip",
+      "size": 303761266
     },
     {
-      "name": "Yibiao-2.35.1-mac-x64.dmg",
-      "size": 327569101
+      "name": "Yibiao-2.35.2-mac-x64.dmg",
+      "size": 327566606
     },
     {
-      "name": "Yibiao-2.35.1-mac-x64.zip",
-      "size": 316167268
+      "name": "Yibiao-2.35.2-mac-x64.zip",
+      "size": 316169862
     },
     {
-      "name": "Yibiao-2.35.1-win-x64.exe",
-      "size": 253222786
+      "name": "Yibiao-2.35.2-win-x64.exe",
+      "size": 253251119
     },
     {
-      "name": "Yibiao-2.35.1-win-x64.msi",
-      "size": 271675322
+      "name": "Yibiao-2.35.2-win-x64.msi",
+      "size": 271646650
     },
     {
-      "name": "Yibiao-2.35.1-win-x64.zip",
-      "size": 340666836
+      "name": "Yibiao-2.35.2-win-x64.zip",
+      "size": 340669357
     }
   ]
 }
