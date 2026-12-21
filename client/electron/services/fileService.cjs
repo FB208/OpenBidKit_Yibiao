@@ -606,9 +606,15 @@ function createFileService({ app, configStore } = {}) {
   async function importTechnicalPlanDocument(documentLabel = '招标文件', options = {}) {
     const label = String(documentLabel || '招标文件').trim() || '招标文件';
     const multiple = options?.multiple === true;
-const config = configStore ? configStore.load() : { components: { file_parser: { provider: 'local' } } };
+    const config = configStore ? configStore.load() : { components: { file_parser: { provider: 'local' } } };
     const provider = config.components?.file_parser?.provider || 'local';
-    const supportedExtensions = getSelectableExtensions(provider);
+    const providerExtensions = getSelectableExtensions(provider);
+    const allowedExtensionList = Array.isArray(options?.allowedExtensions)
+      ? options.allowedExtensions.map((ext) => String(ext || '').trim().toLowerCase()).filter(Boolean)
+      : null;
+    const supportedExtensions = allowedExtensionList
+      ? new Set(allowedExtensionList.filter((ext) => providerExtensions.has(ext) || ['.pdf', '.docx', '.doc'].includes(ext)))
+      : providerExtensions;
     let selectedPaths = normalizeProvidedFilePaths(options?.filePaths);
     if (!multiple && selectedPaths.length > 1) {
       selectedPaths = selectedPaths.slice(0, 1);
@@ -618,8 +624,8 @@ const config = configStore ? configStore.load() : { components: { file_parser: {
         title: `选择${label}`,
         properties: multiple ? ['openFile', 'multiSelections'] : ['openFile'],
         filters: [
-          { name: parserLabels[provider] || label, extensions: [...supportedExtensions].map((item) => item.slice(1)) },
-          { name: '所有文件', extensions: ['*'] },
+          { name: allowedExtensionList ? label : (parserLabels[provider] || label), extensions: [...supportedExtensions].map((item) => item.slice(1)) },
+          ...(allowedExtensionList ? [] : [{ name: '所有文件', extensions: ['*'] }]),
         ],
       });
 
@@ -635,7 +641,10 @@ const config = configStore ? configStore.load() : { components: { file_parser: {
       const ext = path.extname(filePath).toLowerCase();
       const parser = resolveFileParser(config, filePath);
       if (!supportedExtensions.has(ext)) {
-        errors.push(`${path.basename(filePath)}：当前${parserLabels[provider] || '解析方式'}不支持该文件格式`);
+        const allowedHint = allowedExtensionList
+          ? `仅支持 ${[...supportedExtensions].map((item) => item.slice(1).toUpperCase()).join(' / ')} 格式`
+          : `当前${parserLabels[provider] || '解析方式'}不支持该文件格式`;
+        errors.push(`${path.basename(filePath)}：${allowedHint}`);
         continue;
       }
 

@@ -1226,6 +1226,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
           activeTab={generationSettingsTab}
           onActiveTabChange={setGenerationSettingsTab}
           originalPlanFile={state.originalPlanFile}
+          pricedBoqFile={state.pricedBoqFile}
           outlineMode={state.outlineMode}
           businessBlockedByPdf={businessBlockedByPdf}
           outlineModeRequiresRegeneration={outlineModeRequiresRegeneration}
@@ -1337,6 +1338,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
           documentExporting={isExporting}
           stepNumber={activeStepNumber}
           hasOriginalPlan={Boolean(state.originalPlanFile?.markdownPath)}
+          hasPricedBoq={Boolean(state.pricedBoqFile)}
           originalPlanContentHash={state.originalPlanFile?.contentHash}
           outlineWordControlSnapshot={state.outlineWordControlSnapshot}
           outlineData={state.outlineData}

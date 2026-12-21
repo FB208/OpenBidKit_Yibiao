@@ -1,7 +1,8 @@
 const fs = require('node:fs');
 const { NATIVE_AGENT_TOOLS } = require('./agent/agentToolEnvironment.cjs');
 const path = require('node:path');
-const { CONTENT_GENERATION_AGENT_TASK_KEY, CONTINUE_PROMPT, wasStagePrompted, BASELINE_GROUPS, checkSectionHtml, listSectionFiles } = require('./contentGenerationAgent.cjs');
+const { CONTENT_GENERATION_AGENT_TASK_KEY, CONTINUE_PROMPT, wasStagePrompted, BASELINE_GROUPS, checkSectionHtml, listSectionFiles, upsertLockedPriceInFactsContent } = require('./contentGenerationAgent.cjs');
+const { syncLockedBidTotalToBusinessTemplate } = require('./businessTemplateFillTask.cjs');
 const { createContentGenerationImageTools, validateContentImageReferences, imageToolNames } = require('./contentGenerationImageTools.cjs');
 const { resolveImageKinds, imageKindList } = require('./contentImageKinds.cjs');
 const { countHtmlWords } = require('./contentGenerationWordTools.cjs');
@@ -10,7 +11,12 @@ const { findHtmlStructureIssues } = require('../utils/htmlStructure.cjs');
 const { TASK_DIR, LIST_DIR, SECTION_MODIFICATION_SUBDIR, TASK_FILE_WRITING, taskFilePath, taskFileSchemas, clearTaskArtifacts } = require('./contentGenerationTaskFiles.cjs');
 const { isHtmlBodyMode, collectOutlineLeaves } = require('./technicalPlanOutline.cjs');
 const { formatGlobalFactsForPrompt } = require('./contentGenerationTask.cjs');
+const { normalizeGlobalFactsMode } = require('./globalFactsTask.cjs');
 const orchestratorService = require('./orchestratorService.cjs');
+const {
+  buildUploadedPricedBoqSpec,
+  extractTenderUnpricedBoqMarkdown,
+} = require('./pricedBoqMaterialService.cjs');
 const {
   extractCredentialSpecializedInputs,
   buildBidRequirementsText,
@@ -87,7 +93,7 @@ async function runContentSectionRegenerationTask({ agentService, aiService, work
   if (!agentService.hasPersistentTaskSession(CONTENT_GENERATION_AGENT_TASK_KEY)) throw new Error('原正文 Agent 会话不存在，无法修改小节');
   const { paths: { workspaceDir } } = agentService.loadPersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY);
   const codingImageOptimization = stored.contentGenerationOptions?.codingImageOptimization === true;
-  const isSpecialized = section.content_mode === 'engineering-appendix';
+  const isSpecialized = section.content_mode === 'engineering-appendix' || section.content_mode === 'priced-boq';
   const file = `正文/${encodeURIComponent(id)}.html`;
   if (!isSpecialized && !fs.existsSync(path.join(workspaceDir, file))) {
     throw new Error(`小节 ${section.number} ${section.title} 的正文 HTML 不存在，无法修改`);
@@ -120,6 +126,9 @@ async function runContentSectionRegenerationTask({ agentService, aiService, work
     const projectOverview = stored.outlineData?.project_overview || stored.projectOverview || '';
     const bidRequirementsText = buildBidRequirementsText(stored);
     const globalFactsMarkdown = formatGlobalFactsForPrompt(stored.globalFacts || []);
+    const globalFactsMode = normalizeGlobalFactsMode(stored.globalFactsMode);
+    const uploadedPricedBoq = section.content_mode === 'priced-boq' ? buildUploadedPricedBoqSpec(workspaceStore) : null;
+    const tenderUnpricedBoqMarkdown = section.content_mode === 'priced-boq' ? extractTenderUnpricedBoqMarkdown(workspaceStore, stored) : '';
     const credentialInputs = extractCredentialSpecializedInputs(credentialLibraryService);
     const userImageKinds = resolveImageKinds(stored.contentGenerationOptions);
     const planResponse = orchestratorService.getExecutionPlan({
@@ -132,6 +141,10 @@ async function runContentSectionRegenerationTask({ agentService, aiService, work
       project_overview: projectOverview,
       bid_requirements_text: bidRequirementsText,
       global_facts_markdown: globalFactsMarkdown,
+      global_facts_mode: globalFactsMode,
+      uploaded_priced_boq: uploadedPricedBoq,
+      has_own_cost_engineer: credentialInputs.has_own_cost_engineer,
+      tender_unpriced_boq_markdown: tenderUnpricedBoqMarkdown,
       credential_equipment_items: credentialInputs.credential_equipment_items,
       forbidden_identity_terms: credentialInputs.forbidden_identity_terms,
       current_year: new Date().getFullYear(),
@@ -146,6 +159,9 @@ async function runContentSectionRegenerationTask({ agentService, aiService, work
       projectOverview,
       bidRequirementsText,
       globalFactsMarkdown,
+      globalFactsMode,
+      uploadedPricedBoq,
+      tenderUnpricedBoqMarkdown,
       forbiddenIdentityTerms: credentialInputs.forbidden_identity_terms,
       plan,
     };
@@ -153,7 +169,7 @@ async function runContentSectionRegenerationTask({ agentService, aiService, work
 
   // 普通小节沿用已开启的配图方式；专项小节使用指南指定的配图方式与附加规则。
   const imageKinds = specializedContext
-    ? (specializedContext.plan.allowed_image_kinds?.length ? specializedContext.plan.allowed_image_kinds : ['html', 'svg'])
+    ? (Array.isArray(specializedContext.plan.allowed_image_kinds) ? specializedContext.plan.allowed_image_kinds : ['html', 'svg'])
     : resolveImageKinds(stored.contentGenerationOptions);
   const imagePromptAppendix = specializedContext?.plan.image_prompt_appendix || '';
   const aiImagePromptAppendix = specializedContext?.plan.ai_image_prompt_appendix || '';
@@ -231,6 +247,9 @@ async function runContentSectionRegenerationTask({ agentService, aiService, work
       const response = orchestratorService.submitExecutionResult({
         schedule_state: specializedContext.scheduleState,
         content_mode: section.content_mode,
+        global_facts_mode: specializedContext.globalFactsMode,
+        uploaded_priced_boq: specializedContext.uploadedPricedBoq,
+        tender_unpriced_boq_markdown: specializedContext.tenderUnpricedBoqMarkdown || '',
         dark_bid_monochrome: Boolean(specializedContext.plan.dark_bid_monochrome),
         bid_requirements_text: specializedContext.bidRequirementsText,
         project_overview: specializedContext.projectOverview,
@@ -239,6 +258,9 @@ async function runContentSectionRegenerationTask({ agentService, aiService, work
         current_year: new Date().getFullYear(),
         sections: submittedSections,
       });
+      if (response.extracted_facts?.bid_total_amount) {
+        runtime.locked_bid_total = response.extracted_facts;
+      }
       lastSpecializedRetryPrompt = response.retry_prompt || '';
       const issues = (response.issues || []).map(item => ({
         severity: item.severity,
@@ -329,6 +351,35 @@ async function runContentSectionRegenerationTask({ agentService, aiService, work
         },
       });
       readSection();
+      if (
+        section.content_mode === 'priced-boq'
+        && runtime.locked_bid_total?.bid_total_amount
+        && runtime.locked_bid_total.bid_total_amount !== previousRuntime.locked_bid_total?.bid_total_amount
+      ) {
+        const factsFilePath = path.join(workspaceDir, '全局事实设定.md');
+        if (fs.existsSync(factsFilePath)) {
+          const currentFacts = fs.readFileSync(factsFilePath, 'utf8');
+          fs.writeFileSync(factsFilePath, upsertLockedPriceInFactsContent(currentFacts, runtime.locked_bid_total), 'utf8');
+        }
+        const synced = await syncLockedBidTotalToBusinessTemplate({
+          workspaceStore,
+          credentialLibraryService,
+          openXmlHelperService,
+          agentService,
+          previousLockedTotal: previousRuntime.locked_bid_total,
+          nextLockedTotal: runtime.locked_bid_total,
+          businessFillState: runtime.business_fill,
+          signal,
+        });
+        if (synced.synced) {
+          runtime.business_fill = synced.businessFill;
+          logs.push(
+            synced.mode === 'updated'
+              ? `已将新锁定投标总报价 ${runtime.locked_bid_total.bid_total_amount} 元（${runtime.locked_bid_total.bid_total_uppercase}）同步更新至商务模版。`
+              : `新锁定投标总报价已更新为 ${runtime.locked_bid_total.bid_total_amount} 元，已重置商务模版回填状态以待按新报价重新填写。`,
+          );
+        }
+      }
       runtime.phase = 'sections-completed';
       logs.push('小节 HTML 修改完成，准备转换 Word。');
       publish('running');

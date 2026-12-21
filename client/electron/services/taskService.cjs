@@ -2097,6 +2097,14 @@ function createTaskService({ app, technicalPlanExport, templateStore, aiService,
       assertDocumentMutationIdle();
       return technicalPlanStore.removeOriginalPlanDocument();
     },
+    importPricedBoqDocument(filePaths) {
+      assertDocumentMutationIdle();
+      return technicalPlanStore.importPricedBoqDocument(filePaths);
+    },
+    removePricedBoqDocument() {
+      assertDocumentMutationIdle();
+      return technicalPlanStore.removePricedBoqDocument();
+    },
     async resetRejectionCheck() {
       await cancelRejectionCheckTasks('废标项检查已重置，后台任务已取消');
       return rejectionCheckStore.clearRejectionCheck();

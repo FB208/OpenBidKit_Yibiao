@@ -63,6 +63,10 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
       const template = exportFormat ? null : templateStore.getTemplate(state.exportTemplateId);
       if (!exportFormat && !template) throw new Error('请先到“长嘛样”选择有效的导出模板');
       const task = agentService.loadPersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY);
+      const boqSource = technicalPlanStore.getPricedBoqSourceInfo?.();
+      const externalBoqDocxInput = boqSource?.sourceKind === 'docx' && fs.existsSync(boqSource.absoluteSourcePath)
+        ? boqSource.relativeSourcePath
+        : null;
       return {
         project_name: state.outlineData.project_name,
         outline: state.outlineData.outline,
@@ -70,6 +74,7 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
         export_template_scope: state.exportTemplateScope,
         unify_heading_numbering: state.unifyHeadingNumbering,
         workspaceDir: task?.paths.workspaceDir,
+        externalBoqDocxInput,
       };
     },
 
@@ -78,6 +83,7 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
       const issues = [];
       for (const { item } of collectOutlineExportEntries(snapshot.outline, snapshot.export_template_scope === 'ai-only')) {
         if (item.children?.length || !isHtmlBodyMode(item.content_mode)) continue;
+        if (item.content_mode === 'priced-boq' && snapshot.externalBoqDocxInput) continue;
         const file = aiSectionFile(item);
         const section = readAiSection(snapshot.workspaceDir, file);
         if (section.body === undefined) continue;
@@ -127,6 +133,9 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
         const businessIds = new Set(entries
           .filter(({ item }) => !item.children?.length && !isHtmlBodyMode(item.content_mode) && item.content_mode !== 'directory-generate' && templateChapters.has(item.id) && !templateChapters.get(item.id).generated)
           .map(({ item }) => item.id));
+        const externalDocxIds = new Set(snapshot.externalBoqDocxInput
+          ? entries.filter(({ item }) => !item.children?.length && item.content_mode === 'priced-boq').map(({ item }) => item.id)
+          : []);
         // 商务生成模板按所挂目录叶子归组：body 是只有标题的提取章节的正文，紧接该章；attach 带标题，放在该叶子内容之后。
         const generatedByNode = new Map();
         for (const chapter of templateChapters.values()) {
@@ -152,13 +161,15 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
           return [Number(first) - frontCount, ...rest].join('.');
         });
         const numberAttribute = number => (number ? ` data-yb-outline-number="${number}"` : '');
-        // 页面归属：模版章节单独成组并使用模版页面；父目录跟随首个子目录，避免孤立标题页。
+        // 页面归属：模版章节和外部 Word 章节单独成组并使用各自原文档页面；父目录跟随首个子目录，避免孤立标题页。
         const pageKinds = new Array(entries.length);
         for (let index = entries.length - 1; index >= 0; index -= 1) {
           const { item, level, sectionTemplate } = entries[index];
           pageKinds[index] = item.children?.length && entries[index + 1]?.level > level
             ? pageKinds[index + 1]
-            : businessIds.has(item.id) ? 'business' : String(sectionTemplate);
+            : businessIds.has(item.id) ? 'business'
+              : externalDocxIds.has(item.id) ? `external:${item.id}`
+                : String(sectionTemplate);
         }
         // 页码引用：被引用小节的起点为自身条目，终点为子树最后一个条目；HTML 范围写锚点标记，商务章节带锚点属性，由转换器换成书签。
         const rulePageTables = technicalPlanStore.hasBidTemplate() ? technicalPlanStore.readRulePageTables() : null;
@@ -221,7 +232,7 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
         // 合并相邻同样式范围，完整章节只排版一次；混合父标题跟随首个子节点的页面。
         const append = (html, useTemplate, pageKind) => {
           const previous = ranges.at(-1);
-          if (previous && !previous.business && previous.useTemplate === useTemplate && previous.pageKind === pageKind) previous.html += `\n${html}`;
+          if (previous && !previous.business && !previous.external && previous.useTemplate === useTemplate && previous.pageKind === pageKind) previous.html += `\n${html}`;
           else ranges.push({ html, useTemplate, pageKind });
         };
         const reportEntry = (index, label) => onProgress?.({ phase: 'running', progress: 10 + Math.round((index + 1) / entries.length * 40), message: `正在读取正文 ${index + 1}/${entries.length}：${label}`, warnings: [], ...stats });
@@ -229,6 +240,14 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
           const { item, level, useTemplate } = entry;
           if (level > 6) throw new Error('当前转换器最多支持六级章节标题');
           const label = `${item.number} ${item.title}`;
+          if (externalDocxIds.has(item.id)) {
+            const generated = (generatedByNode.get(item.id) || []).filter(chapter => chapter.generated.mode === 'attach');
+            const number = snapshot.unify_heading_numbering === false ? '' : exportNumbers[index];
+            ranges.push({ external: { id: item.id, input: snapshot.externalBoqDocxInput, title: item.title, level, number, anchorStart: anchorStarts.get(index) || [], anchorEnd: generated.length ? [] : anchorEnds.get(index) || [], front: index <= tocTopIndex }, useTemplate, pageKind: `external:${item.id}` });
+            pushGenerated(generated, { index, level, useTemplate, pageKind: `external:${item.id}` });
+            reportEntry(index, label);
+            continue;
+          }
           if (businessIds.has(item.id)) {
             // 模版章节使用自带的标题段，不另写程序标题；关闭按模板统一标题序号时，已提取商务模版章节不加导出编号，其余章节编号仍按目录顺延。
             const generated = generatedByNode.get(item.id) || [];
@@ -287,12 +306,15 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
         }
         const html = ranges.map(range => (range.business
           ? `<section data-yb-business-chapter="${escapeHtml(range.business.id)}" data-yb-business-level="${range.business.level}" data-yb-business-title="${escapeHtml(range.business.title)}"${numberAttribute(range.business.number)} data-yb-anchor-start="${range.business.anchorStart.join(' ')}" data-yb-anchor-end="${range.business.anchorEnd.join(' ')}"${range.business.generated ? ` data-yb-generated="${range.business.generated}"` : ''}${range.business.front ? ' data-yb-front-page="true"' : ''} data-yb-export-template="${range.useTemplate}" data-yb-export-page-template="${range.pageKind}"></section>`
-          : `<section data-yb-export-template="${range.useTemplate}" data-yb-export-page-template="${range.pageKind}">${range.html}</section>`)).join('\n');
-        developerLogger?.write('export.technical_plan.html.assembled', { section_count: entries.length, skipped_section_count: warnings.length, business_chapter_count: businessIds.size, html_chars: html.length, image_count: cheerio.load(html)('img').length });
+          : range.external
+            ? `<section data-yb-external-chapter="${escapeHtml(range.external.id)}" data-yb-business-level="${range.external.level}" data-yb-business-title="${escapeHtml(range.external.title)}"${numberAttribute(range.external.number)} data-yb-anchor-start="${range.external.anchorStart.join(' ')}" data-yb-anchor-end="${range.external.anchorEnd.join(' ')}"${range.external.front ? ' data-yb-front-page="true"' : ''} data-yb-export-template="${range.useTemplate}" data-yb-export-page-template="${range.pageKind}"></section>`
+            : `<section data-yb-export-template="${range.useTemplate}" data-yb-export-page-template="${range.pageKind}">${range.html}</section>`)).join('\n');
+        const externalChapters = [...externalDocxIds].map(id => ({ id, input: snapshot.externalBoqDocxInput }));
+        developerLogger?.write('export.technical_plan.html.assembled', { section_count: entries.length, skipped_section_count: warnings.length, business_chapter_count: businessIds.size, external_chapter_count: externalChapters.length, html_chars: html.length, image_count: cheerio.load(html)('img').length });
         failureDetails = { phase: 'business', html,
           sections: entries.map(({ item }) => ({ id: item.id, number: item.number, title: item.title,
             file: isHtmlBodyMode(item.content_mode) ? aiSectionFile(item) : undefined })),
-          ranges: ranges.map(range => range.business || { pageKind: range.pageKind, useTemplate: range.useTemplate }) };
+          ranges: ranges.map(range => range.business || range.external || { pageKind: range.pageKind, useTemplate: range.useTemplate }) };
         let business = null;
         if (businessIds.size || usedGenerated.length) {
           onProgress?.({ phase: 'running', progress: 52, message: '正在按已确认的字段值生成商务模版。', warnings: [], ...stats });
@@ -309,6 +331,7 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
               ...details, businessInput: business ? path.resolve(technicalPlanStore.getContentWordOutputDir(), '..', business.input) : undefined,
             }),
             ...(business ? { businessTemplate: { input: business.input, chapters: [...[...businessIds].map(id => templateChapters.get(id)), ...usedGenerated] } } : {}),
+            ...(externalChapters.length ? { externalChapters } : {}),
           });
         } finally {
           business?.cleanup();

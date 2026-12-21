@@ -4,8 +4,12 @@ const os = require('node:os');
 const path = require('node:path');
 const AdmZip = require('adm-zip');
 const orchestrator = require('../electron/services/orchestratorService.cjs');
-const { filterOutlineByMode, extractAppendixSpecs } = require('../electron/services/outlineFormatExtraction.cjs');
-const { buildSubmittedSectionArtifacts } = require('../electron/services/contentGenerationSpecialized.cjs');
+const { filterOutlineByMode, collectTemplateItems, extractAppendixSpecs } = require('../electron/services/outlineFormatExtraction.cjs');
+const { validateOutlineOutput } = require('../electron/services/outlineGenerationTaskV2.cjs');
+const { buildSubmittedSectionArtifacts, parseSubmittedHtmlTables } = require('../electron/services/contentGenerationSpecialized.cjs');
+const { detectHasOwnCostEngineer, extractTenderUnpricedBoqMarkdown } = require('../electron/services/pricedBoqMaterialService.cjs');
+const { syncLockedBidTotalToBusinessTemplate } = require('../electron/services/businessTemplateFillTask.cjs');
+const { load: loadCheerio } = require('cheerio');
 
 /** 构造含合并表头与合计行的最小 .docx 测试缓冲区，校验二维原表切片精度。 */
 function createSampleAppendixDocxBuffer() {
@@ -348,8 +352,9 @@ function testSubmitExecutionResult(initialSchedule) {
 /** 验证开源侧目录自动裁剪、.docx 二维原表切片及 HTML 提交产物解析。 */
 function testOpenSourceHelpers() {
   const rawOutline = [
-    { id: '1', title: '投标函', content_mode: 'template-fill' },
+    { id: '1', title: '投标函', content_mode: 'template-fill', source: { start: 0, end: 1 } },
     { id: '2', title: '履约担保', content_mode: 'template-fill', post_award: true },
+    { id: '4', title: '已标价的工程量清单', content_mode: 'priced-boq', source: { start: 0, end: 4 } },
     {
       id: '3',
       title: '施工组织设计',
@@ -360,24 +365,28 @@ function testOpenSourceHelpers() {
     },
   ];
   const filteredTech = filterOutlineByMode(rawOutline, 'standalone-technical');
-  assert.equal(filteredTech.length, 1);
+  assert.equal(filteredTech.length, 1, '独立技术标不应包含 priced-boq 商务造价清单');
   assert.equal(filteredTech[0].children.length, 2, '独立技术标应同时保留 ai-generate 与 engineering-appendix');
 
   const filteredBiz = filterOutlineByMode(rawOutline, 'standalone-business');
-  assert.equal(filteredBiz.length, 1);
-  assert.equal(filteredBiz[0].id, '1', '独立商务标应自动剔除 post_award 条目及技术/工程附表');
+  assert.equal(filteredBiz.length, 2, '独立商务标应保留 template-fill 与 priced-boq，剔除 post_award 与技术章节');
+  assert.deepEqual(filteredBiz.map(item => item.id), ['1', '4']);
+
+  const tplItems = collectTemplateItems(rawOutline.filter(item => !item.post_award));
+  assert.deepEqual(tplItems.map(item => item.id), ['1'], 'priced-boq 不得抽入通用 bid-template.docx');
 
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'yibiao-orchestrator-check-'));
   try {
     const docxPath = path.join(tempDir, 'sample.docx');
     fs.writeFileSync(docxPath, createSampleAppendixDocxBuffer());
     const specs = extractAppendixSpecs(
-      filteredTech,
+      rawOutline,
       { units: new Map([['sample.docx', { count: 4 }]]) },
       { resolveWorkspaceFilePath: file => path.join(tempDir, file) },
     );
     const appSpec = specs['3-app'];
     assert.ok(appSpec, '应从 .docx 切出 engineering-appendix 二维规格');
+    assert.ok(specs['4'], '应从 .docx 切出 priced-boq 原章节规格');
     assert.equal(appSpec.tables_2d.length, 1);
     assert.equal(appSpec.tables_2d[0].logical_col_count, 4);
     assert.equal(appSpec.tables_2d[0].has_total_row, true);
@@ -425,13 +434,282 @@ function testMissingWasmThrows() {
   }
 }
 
-function main() {
+/** 验证 priced-boq 三分支方案、算术钩稽硬校验、超最高限价拦截及解锁 template-fill 回传总报价。 */
+function testPricedBoqOrchestration() {
+  const outline = [
+    { id: 'n_resp', number: '1', title: '响应函', content_mode: 'template-fill' },
+    { id: 'n_boq', number: '4', title: '已标价的工程量清单', content_mode: 'priced-boq' },
+    { id: 'n_ai', number: '5', title: '施工组织设计', content_mode: 'ai-generate' },
+  ];
+  const sched = orchestrator.startSchedule({ outline });
+  const batch0Modes = new Map(sched.batch.tasks.map(t => [t.content_mode, t]));
+  assert.equal(batch0Modes.get('priced-boq')?.handled_by, 'closed-guide', 'priced-boq 应在 Batch 0 由闭源指南驱动');
+  assert.equal(batch0Modes.has('template-fill'), false, '存在 priced-boq 时 template-fill 必须延迟等待总报价锁定');
+
+  // 1. 已上传清单分支
+  const uploadedPlanRes = orchestrator.getExecutionPlan({
+    requests: [{ content_mode: 'priced-boq', nodes: [{ id: 'n_boq', number: '4', title: '已标价的工程量清单', file: '正文/n_boq.html' }] }],
+    global_facts_mode: 'fabricate',
+    uploaded_priced_boq: { file_name: '造价导出清单.pdf', source_kind: 'pdf', extracted_markdown: '投标总价（小写）：2218560.00元' },
+  });
+  assert.equal(uploadedPlanRes.plans['priced-boq'].executor, 'uploaded-boq');
+
+  // 已上传清单超限价拦截
+  const overLimitUploaded = orchestrator.submitExecutionResult({
+    schedule_state: sched.schedule_state,
+    content_mode: 'priced-boq',
+    project_overview: '最高限价：2315000元',
+    uploaded_priced_boq: { file_name: '超限清单.pdf', source_kind: 'pdf', extracted_markdown: '', extracted_total_amount: 2400000 },
+    sections: [{ id: 'n_boq', number: '4', title: '已标价的工程量清单', file: '正文/n_boq.html', exists: true, html: '<!-- yibiao:block -->\n<p>ok</p>', structure_errors: [], tables: [], figures: [], image_sources: [] }],
+  });
+  assert.equal(overLimitUploaded.status, 'blocked');
+  assert.ok(overLimitUploaded.issues.some(i => i.code === 'BID_TOTAL_EXCEEDS_MAX_LIMIT'));
+
+  // 已上传清单未能识别出总报价时严禁静默放行
+  const missingTotalUploaded = orchestrator.submitExecutionResult({
+    schedule_state: sched.schedule_state,
+    content_mode: 'priced-boq',
+    uploaded_priced_boq: { file_name: '无总价清单.pdf', source_kind: 'pdf', extracted_markdown: '仅封面无金额' },
+    sections: [{ id: 'n_boq', number: '4', title: '已标价的工程量清单', file: '正文/n_boq.html', exists: true, html: '<!-- yibiao:block -->\n<p>ok</p>', structure_errors: [], tables: [], figures: [], image_sources: [] }],
+  });
+  assert.equal(missingTotalUploaded.status, 'blocked');
+  assert.ok(missingTotalUploaded.issues.some(i => i.code === 'MISSING_UPLOADED_BOQ_TOTAL'));
+
+  // 全目录最多只能有 1 个 priced-boq 叶子节点
+  const duplicateBoqReport = validateOutlineOutput(JSON.stringify({
+    outline: [
+      { id: null, title: '投标总价', description: '报价扉页', content_mode: 'priced-boq' },
+      { id: null, title: '工程量清单计价表', description: '计价表', content_mode: 'priced-boq' },
+    ],
+  }));
+  assert.ok(duplicateBoqReport.issues.some(issue => issue.severity === 'blocking' && /最多只能有 1 个/.test(issue.message)));
+
+  // 2. 胡咧咧模式方案与算术钩稽校验
+  const boqSpec = {
+    node_id: 'n_boq',
+    original_title: '四、已标价的工程量清单',
+    raw_text: '附件一：投标总价\n附件二：投标总价\n填表须知\n5. 需附《综合单价分析表》',
+    tables_2d: [],
+  };
+  const fabPlanRes = orchestrator.getExecutionPlan({
+    requests: [{
+      content_mode: 'priced-boq',
+      nodes: [{ id: 'n_boq', number: '4', title: '已标价的工程量清单', file: '正文/n_boq.html' }],
+      appendix_specs: { n_boq: boqSpec },
+    }],
+    project_overview: '最高投标限价：2315000元',
+    global_facts_mode: 'fabricate',
+    tender_unpriced_boq_markdown: '| 序号 | 项目编码 | 项目名称 | 计量单位 | 工程量 |\n| --- | --- | --- | --- | --- |\n| 1 | 040201001001 | 挖一般土方 | m3 | 1000 |',
+  });
+  const fabPlan = fabPlanRes.plans['priced-boq'];
+  assert.equal(fabPlan.executor, 'html-agent');
+  assert.deepEqual(fabPlan.allowed_image_kinds, []);
+
+  // 错误提交：算术不闭合 + 篡改工程量 + 双扉页
+  const badFab = orchestrator.submitExecutionResult({
+    schedule_state: sched.schedule_state,
+    content_mode: 'priced-boq',
+    global_facts_mode: 'fabricate',
+    project_overview: '最高限价：2315000元',
+    tender_unpriced_boq_markdown: '| 序号 | 项目编码 | 项目名称 | 计量单位 | 工程量 |\n| --- | --- | --- | --- | --- |\n| 1 | 040201001001 | 挖一般土方 | m3 | 1000 |',
+    sections: [{
+      id: 'n_boq',
+      number: '4',
+      title: '已标价的工程量清单',
+      file: '正文/n_boq.html',
+      exists: true,
+      html: '<!-- yibiao:block -->\n<p>附件一：投标总价 附件二：投标总价 填表须知</p>',
+      structure_errors: [],
+      appendix_spec: boqSpec,
+      tables: [
+        {
+          logical_col_count: 2,
+          header_rows: [['项目', '内容']],
+          body_rows: [['投标总价（小写）', '19999.00元']],
+          empty_header_cell_count: 0,
+        },
+        {
+          logical_col_count: 8,
+          header_rows: [['序号', '项目编码', '项目名称', '项目特征', '计量单位', '工程量', '综合单价', '合价']],
+          body_rows: [['1', '040201001001', '挖一般土方', '普通土', 'm3', '900', '20.00', '19999.00'], ['合计', '', '', '', '', '', '', '19999.00']],
+          empty_header_cell_count: 0,
+        },
+      ],
+      figures: [],
+      image_sources: [],
+    }],
+  });
+  assert.equal(badFab.status, 'blocked');
+  const badCodes = new Set(badFab.issues.map(i => i.code));
+  assert.ok(badCodes.has('DUPLICATE_MUTEX_COVER'));
+  assert.ok(badCodes.has('INSTRUCTION_RESIDUE'));
+  assert.ok(badCodes.has('LINE_AMOUNT_MISMATCH'));
+  assert.ok(badCodes.has('BOQ_QUANTITY_MODIFIED'));
+
+  // 正确闭合提交：1000 * 2000.00 = 2,000,000.00，措施费 50,000.00，9% 增值税 184,500.00，总价 2,234,500.00（贰佰贰拾叁万肆仟伍佰元整）
+  const goodHtml = [
+    '<!-- yibiao:block -->',
+    '<table id="t_cover"><caption>投标总价</caption><thead><tr><th>项目</th><th>内容</th></tr></thead><tbody>',
+    '<tr><th>投标总价（小写）</th><td>2234500.00元</td></tr>',
+    '<tr><th>投标总价（大写）</th><td>贰佰贰拾叁万肆仟伍佰元整</td></tr>',
+    '</tbody></table>',
+    '<!-- yibiao:block -->',
+    '<table id="t_sum"><caption>单位工程投标报价汇总表</caption><thead><tr><th>序号</th><th>汇总内容</th><th>金额（元）</th></tr></thead><tbody>',
+    '<tr><td>1</td><td>分部分项工程</td><td>2000000.00</td></tr>',
+    '<tr><td>2</td><td>措施项目</td><td>50000.00</td></tr>',
+    '<tr><td>3</td><td>其他项目</td><td>0.00</td></tr>',
+    '<tr><td>4</td><td>规费</td><td>0.00</td></tr>',
+    '<tr><td>5</td><td>增值税（9%）</td><td>184500.00</td></tr>',
+    '<tr><td>合计</td><td>投标总价</td><td>2234500.00</td></tr>',
+    '</tbody></table>',
+    '<!-- yibiao:block -->',
+    '<table id="t_items"><caption>分部分项工程和单价措施项目清单与计价表</caption></table>',
+    '<!-- yibiao:block -->',
+    '<table id="t_ana"><caption>综合单价分析表</caption></table>',
+  ].join('\n');
+  const goodFab = orchestrator.submitExecutionResult({
+    schedule_state: sched.schedule_state,
+    content_mode: 'priced-boq',
+    global_facts_mode: 'fabricate',
+    project_overview: '最高限价：2315000元',
+    sections: [{
+      id: 'n_boq',
+      number: '4',
+      title: '已标价的工程量清单',
+      file: '正文/n_boq.html',
+      exists: true,
+      html: goodHtml,
+      structure_errors: [],
+      appendix_spec: boqSpec,
+      tables: [
+        {
+          logical_col_count: 2,
+          header_rows: [['项目', '内容']],
+          body_rows: [['投标总价（小写）', '2234500.00元'], ['投标总价（大写）', '贰佰贰拾叁万肆仟伍佰元整']],
+          empty_header_cell_count: 0,
+        },
+        {
+          logical_col_count: 3,
+          header_rows: [['序号', '汇总内容', '金额（元）']],
+          body_rows: [
+            ['1', '分部分项工程', '2000000.00'],
+            ['2', '措施项目', '50000.00'],
+            ['3', '其他项目', '0.00'],
+            ['4', '规费', '0.00'],
+            ['5', '增值税', '184500.00'],
+            ['合计', '投标总价', '2234500.00'],
+          ],
+          empty_header_cell_count: 0,
+        },
+        {
+          logical_col_count: 8,
+          header_rows: [['序号', '项目编码', '项目名称', '项目特征', '计量单位', '工程量', '综合单价（元）', '合价（元）']],
+          body_rows: [
+            ['1', '040201001001', '挖一般土方', '普通土', 'm3', '1000', '2000.00', '2000000.00'],
+            ['合计', '', '', '', '', '', '', '2000000.00'],
+          ],
+          empty_header_cell_count: 0,
+        },
+        {
+          logical_col_count: 9,
+          header_rows: [['序号', '项目编码', '项目名称', '计量单位', '人工费（元）', '材料费（元）', '机械费（元）', '管理费和利润（元）', '综合单价（元）']],
+          body_rows: [
+            ['1', '040201001001', '挖一般土方', 'm3', '300.00', '1100.00', '400.00', '200.00', '2000.00'],
+          ],
+          empty_header_cell_count: 0,
+        },
+      ],
+      figures: [],
+      image_sources: [],
+    }],
+  });
+  assert.equal(goodFab.status, 'passed', `应通过闭合校验，实际 issues: ${JSON.stringify(goodFab.issues)}`);
+  assert.equal(goodFab.extracted_facts?.bid_total_amount, '2234500.00');
+  assert.equal(goodFab.extracted_facts?.bid_total_uppercase, '贰佰贰拾叁万肆仟伍佰元整');
+  assert.ok(goodFab.next_batch?.tasks?.some(t => t.content_mode === 'template-fill'), 'priced-boq 通过后必须解锁 template-fill');
+
+  // 无 caption 时自动从表前标题段落读取 caption
+  const parsedTables = parseSubmittedHtmlTables(
+    loadCheerio('<!-- yibiao:block -->\n<p id="p_t"><strong>单价措施项目清单与计价表</strong></p>\n<!-- yibiao:block -->\n<table id="t_m"><thead><tr><th>序号</th><th>金额</th></tr></thead><tbody><tr><td>1</td><td>100</td></tr></tbody></table>', null, false),
+  );
+  assert.equal(parsedTables[0]?.caption, '单价措施项目清单与计价表');
+
+  // 验证资信库员工真实字段 position / introduction 识别自有造价工程师
+  assert.equal(detectHasOwnCostEngineer({ load: () => ({ employees: [{ name: '王工', position: '注册造价工程师' }] }) }), true);
+  assert.equal(detectHasOwnCostEngineer({ load: () => ({ employees: [{ name: '李工', introduction: '持有一级造价工程师执业资格' }] }) }), true);
+  assert.equal(detectHasOwnCostEngineer({ load: () => ({ employees: [{ name: '赵工', position: '施工员' }] }) }), false);
+
+  // 验证多标段选定标段后仅从当前标段工作副本提取未标价清单，不混入其他标段原始文件
+  const multiSectionBoq = extractTenderUnpricedBoqMarkdown(
+    {
+      readTenderMarkdown: () => '| 序号 | 项目编码 | 项目名称 | 计量单位 | 工程量 |\n| 1 | 040201001002 | 二标段挖土 | m3 | 600 |',
+      readTenderSourceMarkdown: () => '| 序号 | 项目编码 | 项目名称 | 计量单位 | 工程量 |\n| 1 | 040201001001 | 一标段挖土 | m3 | 9999 |',
+    },
+    {
+      bidSectionMode: 'multiple',
+      tenderFile: { selectedSectionId: 'sec-2', selectedSectionTitle: '二标段' },
+      tenderFiles: [{ id: 'f1', fileName: '全标段工程量清单.pdf' }],
+    },
+  );
+  assert.ok(multiSectionBoq.includes('040201001002'), '应包含选定二标段的清单编码');
+  assert.equal(multiSectionBoq.includes('040201001001'), false, '不得混入其他标段的清单编码');
+}
+
+/** 验证单节重新生成清单导致总报价变化时，自动同步商务模版大小写及联动字段。 */
+async function testSyncLockedBidTotalToBusinessTemplate() {
+  let savedEntries = null;
+  let renderedFields = null;
+  const mockStore = {
+    hasBidTemplate: () => true,
+    readBidTemplateFields: () => ({
+      fields: [
+        { id: 'f_resp_num', name: '投标总价（小写）', kind: 'text', fill_by: 'ai', value: '2,250,493.98' },
+        { id: 'f_resp_up', name: '投标总价（大写）', kind: 'text', fill_by: 'ai', value: '贰佰贰拾伍万零肆佰玖拾叁元玖角捌分', link: { source: 'f_resp_num', form: 'uppercase' } },
+        { id: 'f_open_num', name: '开标一览表报价', kind: 'text', fill_by: 'ai', value: '2,250,493.98', link: { source: 'f_resp_num', form: 'same' } },
+        { id: 'f_mgr', name: '项目经理', kind: 'text', fill_by: 'ai', value: '张工' },
+      ],
+    }),
+    saveBidTemplateFieldValues(entries) {
+      savedEntries = entries;
+    },
+    getBidTemplateRelativePath: () => 'technical-plan/bid-template.docx',
+    getBidTemplateBaseRelativePath: () => 'technical-plan/bid-template.blank.docx',
+    readRulePageTables: () => null,
+    loadTechnicalPlan: () => ({ outlineData: { outline: [] } }),
+  };
+  const syncRes = await syncLockedBidTotalToBusinessTemplate({
+    workspaceStore: mockStore,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+    openXmlHelperService: {
+      async runJob(job) {
+        renderedFields = job.request.values;
+      },
+    },
+    previousLockedTotal: { bid_total_amount: '2250493.98', bid_total_uppercase: '贰佰贰拾伍万零肆佰玖拾叁元玖角捌分' },
+    nextLockedTotal: { bid_total_amount: '2180000.00', bid_total_uppercase: '贰佰壹拾捌万元整' },
+    businessFillState: { phase: 'completed', status: 'success' },
+  });
+  assert.equal(syncRes.synced, true);
+  assert.equal(syncRes.mode, 'updated');
+  assert.equal(savedEntries.f_resp_num.value, '2,180,000.00');
+  assert.equal(savedEntries.f_open_num.value, '2,180,000.00');
+  assert.equal(savedEntries.f_resp_up.value, '贰佰壹拾捌万元整');
+  assert.equal(savedEntries.f_mgr.value, '张工');
+  assert.ok(Array.isArray(renderedFields) && renderedFields.some(v => v.id === 'f_resp_up' && v.value === '贰佰壹拾捌万元整'));
+}
+
+async function main() {
   const initial = testStartSchedule();
   testGetExecutionPlan();
   testSubmitExecutionResult(initial);
+  testPricedBoqOrchestration();
+  await testSyncLockedBidTotalToBusinessTemplate();
   testOpenSourceHelpers();
   testMissingWasmThrows();
-  console.log('[check-orchestrator] 全部闭源调度协议、分级校验、二维切片与缺失报错自检通过。');
+  console.log('[check-orchestrator] 全部闭源调度协议、分级校验、已标价清单钩稽、二维切片与缺失报错自检通过。');
 }
 
-main();
+main().catch(error => {
+  console.error(error);
+  process.exit(1);
+});

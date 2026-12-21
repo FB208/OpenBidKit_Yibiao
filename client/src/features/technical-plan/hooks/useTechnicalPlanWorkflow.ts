@@ -9,6 +9,7 @@ const initialState: TechnicalPlanState = {
   tenderFiles: [],
   bidTemplateExists: false,
   originalPlanFile: null,
+  pricedBoqFile: null,
   projectOverview: '',
   techRequirements: '',
   bidAnalysisMode: 'key',

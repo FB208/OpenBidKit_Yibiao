@@ -5,6 +5,7 @@ const { findHtmlStructureIssues } = require('../utils/htmlStructure.cjs');
 const { IMAGE_SOURCE_MAP_FILE, validateContentImageReferences } = require('./contentGenerationImageTools.cjs');
 const { collectOutlineLeaves, numberOutline } = require('./technicalPlanOutline.cjs');
 const { countHtmlWords } = require('./contentGenerationWordTools.cjs');
+const { detectHasOwnCostEngineer } = require('./pricedBoqMaterialService.cjs');
 
 const IMAGE_TABLE_PRESETS = new Set(['imageText', 'threeImages', 'fourImages']);
 const EQUIPMENT_KEYWORDS = ['设备', '机械', '仪器', '仪表', '机具', '车辆', '挖', '吊', '泵', '焊', '压路', '摊铺', '搅拌', '检测', '测量', '全站仪', '水准仪', '经纬仪', '试验'];
@@ -36,6 +37,7 @@ function extractCredentialSpecializedInputs(credentialLibraryService) {
   return {
     credential_equipment_items: equipmentItems,
     forbidden_identity_terms: [...forbidden],
+    has_own_cost_engineer: detectHasOwnCostEngineer(credentialLibraryService),
   };
 }
 
@@ -184,7 +186,15 @@ function parseSubmittedHtmlTables($) {
         return out;
       };
 
+      const ownCaption = $table.children('caption').text().replace(/\s+/g, ' ').trim();
+      let prevHeading = '';
+      if (!ownCaption) {
+        const prevText = $table.prev('p, h1, h2, h3, h4, h5, h6').text().replace(/\s+/g, ' ').trim();
+        if (prevText.length > 0 && prevText.length <= 60) prevHeading = prevText;
+      }
+
       return {
+        caption: ownCaption || prevHeading,
         logical_col_count: maxCols,
         header_rows: normalizeRows(0, headerRowLimit),
         body_rows: normalizeRows(headerRowLimit, allTrs.length),

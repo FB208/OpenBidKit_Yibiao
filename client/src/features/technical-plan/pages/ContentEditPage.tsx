@@ -17,6 +17,7 @@ import { getDefaultImageLayoutShares, type ImageLayoutKey } from '../../../../el
 interface ContentEditPageProps {
   stepNumber: string;
   hasOriginalPlan: boolean;
+  hasPricedBoq?: boolean;
   originalPlanContentHash?: string;
   outlineWordControlSnapshot?: OutlineWordControlOptions;
   outlineData: OutlineData | null;
@@ -72,7 +73,7 @@ const statusLabels: Record<TreeStatus, string> = {
   pending: '待处理',
 };
 
-const pendingModeDescriptions: Record<Exclude<OutlineContentMode, 'ai-generate' | 'engineering-appendix'>, string> = {
+const pendingModeDescriptions: Record<Exclude<OutlineContentMode, 'ai-generate' | 'engineering-appendix' | 'priced-boq'>, string> = {
   'template-fill': '商务模版中没有该小节的章节（如招标文件为 PDF），导出时保留“待填写”提示，请导出后按招标文件格式补充。',
   'rule-page': '商务模版中没有该小节的章节（如招标文件为 PDF），导出时保留“待填写”提示，请导出后按招标文件要求逐项编制并填写页码。',
   'directory-generate': '导出时根据实际页码自动生成目录。',
@@ -233,6 +234,7 @@ function buildOutlineMeta(
 function ContentEditPage({
   stepNumber,
   hasOriginalPlan,
+  hasPricedBoq = false,
   originalPlanContentHash,
   outlineWordControlSnapshot,
   outlineData,
@@ -385,7 +387,7 @@ function ContentEditPage({
   const modeCounts = allLeaves.reduce<Record<OutlineContentMode, number>>((counts, item) => {
     if (item.content_mode && !(!isHtmlBodyContentMode(item.content_mode) && businessChapterIds.has(item.id))) counts[item.content_mode] += 1;
     return counts;
-  }, { 'ai-generate': 0, 'template-fill': 0, 'engineering-appendix': 0, 'rule-page': 0, 'directory-generate': 0, 'manual-fill': 0 });
+  }, { 'ai-generate': 0, 'template-fill': 0, 'priced-boq': 0, 'engineering-appendix': 0, 'rule-page': 0, 'directory-generate': 0, 'manual-fill': 0 });
   const pendingCount = modeCounts['template-fill'] + modeCounts['rule-page'] + modeCounts['manual-fill'];
   const progress = leaves.length ? Math.round((completedCount / leaves.length) * 100) : 0;
   const planningTotal = contentStats?.planning_total || aiLeafCount;
@@ -882,7 +884,7 @@ function ContentEditPage({
       const config = await window.yibiao?.config.load();
       const nextImageModelStatus = config?.image_model?.status || 'untested';
       const nextImageModelAvailable = nextImageModelStatus === 'available';
-      const savedGenerationOptions = requirementItem.content_mode === 'engineering-appendix'
+      const savedGenerationOptions = requirementItem.content_mode === 'engineering-appendix' || requirementItem.content_mode === 'priced-boq'
         ? normalizeContentGenerationOptions(contentGenerationOptions, nextImageModelAvailable)
         : await resolveAiImageOptions(
             normalizeContentGenerationOptions(contentGenerationOptions, nextImageModelAvailable),
@@ -979,7 +981,7 @@ function ContentEditPage({
                 : businessChapterIds.has(item.id) ? `${modeLabel} · ${businessPhaseLabel} · Word 预览`
                   : item.content_mode === 'directory-generate' ? `${modeLabel} · 导出时生成` : `${modeLabel || '未标记'} · ${statusLabels[status]}` : `${leafCount} 个小节`}</small>
             </span>
-            {isHtmlBodyLeaf && (status === 'success' || status === 'error') ? (
+            {isHtmlBodyLeaf && !(item.content_mode === 'priced-boq' && hasPricedBoq) && (status === 'success' || status === 'error') ? (
               <Popover.Root
                 open={!taskBlocksGeneration && confirmRegenerateItem?.id === item.id}
                 onOpenChange={(open) => setConfirmRegenerateItem(open && !taskBlocksGeneration ? item : null)}
@@ -1372,7 +1374,9 @@ function ContentEditPage({
               onChange={(event) => setRegenerateRequirement(event.target.value)}
               placeholder={requirementItem?.content_mode === 'engineering-appendix'
                 ? '例如：补充主要施工机械与检测仪器型号，核对各施工阶段劳动力安排。'
-                : '例如：强化实施步骤，减少背景描述，突出设备配置与运维响应。'}
+                : requirementItem?.content_mode === 'priced-boq'
+                  ? '例如：调整分部分项综合单价区间，将投标总报价控制在最高限价的95%左右。'
+                  : '例如：强化实施步骤，减少背景描述，突出设备配置与运维响应。'}
             />
             <div className="content-regenerate-actions">
               <Dialog.Close className="secondary-action" type="button">取消</Dialog.Close>

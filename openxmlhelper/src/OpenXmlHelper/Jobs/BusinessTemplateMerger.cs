@@ -10,6 +10,9 @@ namespace Yibiao.OpenXmlHelper.Jobs;
 /// <summary>整本导出并入的已填商务模版：模版路径与字段清单中各章节的顶层块范围。</summary>
 sealed record BusinessTemplateSource(string Path, IReadOnlyList<TemplateChapterRange> Chapters);
 
+/// <summary>整本导出原样并入的外部单文件 Word 章节：目录节点 ID 与文件路径。</summary>
+sealed record ExternalChapterSource(string Id, string Path);
+
 /// <summary>
 /// 把已填写商务模版的章节按原样并入整本导出文档。
 /// 模版样式以新 ID 复制进来，不映射到导出文档的同名样式，表单的字体、行距和表格保持模版原样；
@@ -38,17 +41,30 @@ sealed class BusinessTemplateMerger : IDisposable
     readonly A.FontScheme? _fontScheme;
     readonly string _eastAsiaScript;
     readonly CrossDocumentImportContext _context;
+    readonly string _styleNamePrefix;
+    readonly int _bookmarkIdOffset;
+    readonly bool _preserveInternalSections;
     readonly string? _defaultParagraphStyle;
     readonly string? _defaultTableStyle;
     readonly List<string> _fieldIds = [];
     readonly HashSet<string> _fieldIdSet = new(StringComparer.Ordinal);
     readonly List<string> _warnings = [];
 
-    BusinessTemplateMerger(WordprocessingDocument source, BusinessTemplateSource template, MainDocumentPart destPart)
+    BusinessTemplateMerger(
+        WordprocessingDocument source,
+        BusinessTemplateSource template,
+        MainDocumentPart destPart,
+        string styleIdPrefix = StyleIdPrefix,
+        string styleNamePrefix = StyleNamePrefix,
+        int bookmarkIdOffset = BookmarkIdOffset,
+        bool preserveInternalSections = false)
     {
         _source = source;
         _sourcePart = source.MainDocumentPart ?? throw new InvalidOperationException("商务模版缺少正文部件");
         _destPart = destPart;
+        _styleNamePrefix = styleNamePrefix;
+        _bookmarkIdOffset = bookmarkIdOffset;
+        _preserveInternalSections = preserveInternalSections;
         var body = _sourcePart.Document?.Body ?? throw new InvalidOperationException("商务模版正文为空");
         _blocks = body.ChildElements.Where(item => item is not Wp.SectionProperties).ToList();
         _section = body.Elements<Wp.SectionProperties>().LastOrDefault();
@@ -64,7 +80,7 @@ sealed class BusinessTemplateMerger : IDisposable
         foreach (var style in sourceStyles)
         {
             var id = style.StyleId?.Value;
-            if (!string.IsNullOrWhiteSpace(id)) styleIds[id] = StyleIdPrefix + id;
+            if (!string.IsNullOrWhiteSpace(id)) styleIds[id] = styleIdPrefix + id;
         }
         _context = new CrossDocumentImportContext(styleIds);
         _defaultParagraphStyle = DefaultStyleId(sourceStyles, Wp.StyleValues.Paragraph);
@@ -79,6 +95,36 @@ sealed class BusinessTemplateMerger : IDisposable
         try
         {
             return new BusinessTemplateMerger(source, template, destPart);
+        }
+        catch
+        {
+            source.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>只读打开外部单文件 Word 文档（如用户上传的已标价工程量清单 docx）并以隔离样式前缀导入导出文档。</summary>
+    public static BusinessTemplateMerger OpenExternal(ExternalChapterSource external, int index, MainDocumentPart destPart)
+    {
+        var source = WordprocessingDocument.Open(external.Path, false);
+        try
+        {
+            var body = source.MainDocumentPart?.Document?.Body ?? throw new InvalidOperationException("外部 Word 文档缺少正文部件");
+            var blockCount = body.ChildElements.Count(item => item is not Wp.SectionProperties);
+            var range = new TemplateChapterRange
+            {
+                Id = external.Id,
+                StartBlock = 0,
+                EndBlock = blockCount,
+            };
+            return new BusinessTemplateMerger(
+                source,
+                new BusinessTemplateSource(external.Path, [range]),
+                destPart,
+                styleIdPrefix: $"YbExt{index + 1}_",
+                styleNamePrefix: $"外部章节{index + 1} ",
+                bookmarkIdOffset: 2_000_000 + index * 100_000,
+                preserveInternalSections: true);
         }
         catch
         {
@@ -113,13 +159,15 @@ sealed class BusinessTemplateMerger : IDisposable
         Action<Wp.Paragraph>? styleTitle = null,
         bool withTitle = true,
         bool trimTrailingBlank = false,
-        bool removeHeadingNumbers = false)
+        bool removeHeadingNumbers = false,
+        bool autoInsertTitleIfUnmatched = false,
+        Func<Wp.SectionProperties, Wp.SectionProperties>? buildInternalSection = null)
     {
         if (!_chapters.TryGetValue(chapterId, out var chapter))
         {
             throw new InvalidOperationException($"商务模版中没有“{title}”对应的章节，请重新生成目录");
         }
-        if (chapter.StartBlock < 0 || chapter.EndBlock > _blocks.Count || chapter.StartBlock >= chapter.EndBlock)
+        if (chapter.StartBlock < 0 || chapter.EndBlock > _blocks.Count || (!autoInsertTitleIfUnmatched && chapter.StartBlock >= chapter.EndBlock) || chapter.StartBlock > chapter.EndBlock)
         {
             throw new InvalidOperationException("商务模版与字段清单不一致，请重新生成目录");
         }
@@ -130,14 +178,34 @@ sealed class BusinessTemplateMerger : IDisposable
             .Select(block => block.CloneNode(true)));
         RemoveFormatText(container, removeHeadingNumbers);
         TemplateRepeats.RemoveIdle(container);
-        var heading = TakeHeading(container, chapter.Heading, title);
+        bool? effectiveHeading = chapter.Heading;
+        if (autoInsertTitleIfUnmatched)
+        {
+            var hasMatchedTitle = container.Elements<Wp.Paragraph>()
+                .Where(paragraph => WordWorkspace.Normalize(paragraph.InnerText ?? "").Length > 0)
+                .Take(TitleCheckParagraphCount)
+                .Select((paragraph, index) => ExtractChaptersAction.ScoreTitle(title, WordWorkspace.CreateBlock(paragraph, "", "", index)))
+                .Any(score => score >= TitleMatchScore);
+            effectiveHeading = hasMatchedTitle ? null : false;
+        }
+        var heading = TakeHeading(container, effectiveHeading, title);
         UnwrapFieldControls(container);
-        RemoveUnsupported(container, title);
+        RemoveUnsupported(container, title, keepTopParagraphSections: _preserveInternalSections && buildInternalSection is not null);
         ResolveThemeFonts(container);
         ApplyDefaultStyles(container);
         CrossDocumentImport.NormalizeStyleReferences(container, _context.StyleIds);
         CrossDocumentImport.RemapNumbering(container, _sourcePart, _destPart, _context);
         CrossDocumentImport.RemapRelationships(container, _sourcePart, _destPart, _context.RelationshipIds);
+        if (_preserveInternalSections && buildInternalSection is not null)
+        {
+            foreach (var paragraph in container.Elements<Wp.Paragraph>())
+            {
+                if (paragraph.ParagraphProperties?.SectionProperties is { } origSect)
+                {
+                    paragraph.ParagraphProperties.SectionProperties = buildInternalSection(origSect);
+                }
+            }
+        }
         OffsetBookmarks(container);
         if (stripLeadingPageBreak || startOnNewPage) StripLeadingPageBreak(container);
         if (startOnNewPage) StartOnNewPage(container);
@@ -164,16 +232,29 @@ sealed class BusinessTemplateMerger : IDisposable
     /// 模版部分使用模版自己的纸张、方向、页边距和字符网格，不分栏。
     /// 有页眉页脚装饰时，上下边距取两者较大值、页眉页脚距离沿用装饰布局，避免与装饰重叠。
     /// </summary>
-    public void ApplyPageSettings(Wp.SectionProperties section, bool keepChromeMargins)
+    public void ApplyPageSettings(Wp.SectionProperties section, bool keepChromeMargins) =>
+        ApplySectionPageSettings(section, _section, keepChromeMargins, copySectionType: false);
+
+    /// <summary>将源分节的纸张尺寸、方向、页边距、文档网格（及可选分节类型）迁移到干净宿主分节属性上。</summary>
+    public static void ApplySectionPageSettings(
+        Wp.SectionProperties section,
+        Wp.SectionProperties? sourceSection,
+        bool keepChromeMargins,
+        bool copySectionType = false)
     {
         WordStructure.RemoveChildren<Wp.Columns>(section);
-        if (_section is null) return;
-        if (_section.GetFirstChild<Wp.PageSize>() is { } size)
+        if (sourceSection is null) return;
+        if (copySectionType)
+        {
+            var mark = sourceSection.GetFirstChild<Wp.SectionType>()?.Val?.Value ?? Wp.SectionMarkValues.NextPage;
+            WordStructure.SetSingleChild(section, new Wp.SectionType { Val = mark });
+        }
+        if (sourceSection.GetFirstChild<Wp.PageSize>() is { } size)
         {
             WordStructure.RemoveChildren<Wp.PageSize>(section);
             section.AddChild(size.CloneNode(true), true);
         }
-        if (_section.GetFirstChild<Wp.PageMargin>() is { } margin)
+        if (sourceSection.GetFirstChild<Wp.PageMargin>() is { } margin)
         {
             var copy = (Wp.PageMargin)margin.CloneNode(true);
             if (keepChromeMargins && section.GetFirstChild<Wp.PageMargin>() is { } current)
@@ -187,7 +268,7 @@ sealed class BusinessTemplateMerger : IDisposable
             section.AddChild(copy, true);
         }
         WordStructure.RemoveChildren<Wp.DocGrid>(section);
-        if (_section.GetFirstChild<Wp.DocGrid>() is { } grid) section.AddChild(grid.CloneNode(true), true);
+        if (sourceSection.GetFirstChild<Wp.DocGrid>() is { } grid) section.AddChild(grid.CloneNode(true), true);
     }
 
     public void Dispose() => _source.Dispose();
@@ -207,7 +288,7 @@ sealed class BusinessTemplateMerger : IDisposable
             var copy = (Wp.Style)style.CloneNode(true);
             copy.StyleId = _context.StyleIds[id];
             copy.Default = null;
-            copy.StyleName = new Wp.StyleName { Val = StyleNamePrefix + (style.StyleName?.Val?.Value ?? id) };
+            copy.StyleName = new Wp.StyleName { Val = _styleNamePrefix + (style.StyleName?.Val?.Value ?? id) };
             // 复制来的样式不进快速样式库，避免导出文档的样式列表被模版样式挤满。
             copy.PrimaryStyle = null;
             RemapStyleLink(copy.BasedOn, value => copy.BasedOn!.Val = value, () => copy.BasedOn = null);
@@ -277,14 +358,31 @@ sealed class BusinessTemplateMerger : IDisposable
         }
     }
 
-    /// <summary>批注不随模版导出；脚注尾注暂不迁移，去掉引用并提示。分节由导出统一安排。</summary>
-    void RemoveUnsupported(Wp.Body container, string title)
+    /// <summary>批注不随模版导出；脚注尾注暂不迁移，去掉引用并提示。商务模版分节由导出统一安排；外部独立 Word 文档保留顶层段落分节供关系重映射后替换为宿主分节底座。</summary>
+    void RemoveUnsupported(Wp.Body container, string title, bool keepTopParagraphSections)
     {
         WordStructure.RemoveAllComments(container);
         var notes = container.Descendants().Where(item => item is Wp.FootnoteReference or Wp.EndnoteReference).ToList();
         WordStructure.RemoveRange(notes);
         if (notes.Count > 0) _warnings.Add($"商务模版“{title}”中的 {notes.Count} 处脚注或尾注未导出，请在 Word 中补充");
-        WordStructure.RemoveRange(container.Descendants<Wp.SectionProperties>().ToList());
+        if (!keepTopParagraphSections)
+        {
+            WordStructure.RemoveRange(container.Descendants<Wp.SectionProperties>().ToList());
+            return;
+        }
+        var keptOriginals = new HashSet<Wp.SectionProperties>();
+        foreach (var paragraph in container.Elements<Wp.Paragraph>())
+        {
+            if (paragraph.ParagraphProperties?.SectionProperties is { } origSect)
+            {
+                WordStructure.RemoveChildren<Wp.HeaderReference>(origSect);
+                WordStructure.RemoveChildren<Wp.FooterReference>(origSect);
+                WordStructure.RemoveChildren<Wp.PrinterSettingsReference>(origSect);
+                keptOriginals.Add(origSect);
+            }
+        }
+        var straySections = container.Descendants<Wp.SectionProperties>().Where(s => !keptOriginals.Contains(s)).ToList();
+        WordStructure.RemoveRange(straySections);
     }
 
     /// <summary>主题字体换成模版主题中的具体字体，导出文档没有模版的主题部件。</summary>
@@ -370,15 +468,15 @@ sealed class BusinessTemplateMerger : IDisposable
         return styles.FirstOrDefault(style => style.Type?.Value == type && style.Default?.Value == true)?.StyleId?.Value;
     }
 
-    static void OffsetBookmarks(Wp.Body container)
+    void OffsetBookmarks(Wp.Body container)
     {
         foreach (var start in container.Descendants<Wp.BookmarkStart>())
         {
-            if (int.TryParse(start.Id?.Value, out var id)) start.Id = (id + BookmarkIdOffset).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (int.TryParse(start.Id?.Value, out var id)) start.Id = (id + _bookmarkIdOffset).ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
         foreach (var end in container.Descendants<Wp.BookmarkEnd>())
         {
-            if (int.TryParse(end.Id?.Value, out var id)) end.Id = (id + BookmarkIdOffset).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (int.TryParse(end.Id?.Value, out var id)) end.Id = (id + _bookmarkIdOffset).ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
     }
 

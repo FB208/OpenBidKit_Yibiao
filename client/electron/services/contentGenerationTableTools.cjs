@@ -98,7 +98,7 @@ async function removeDataTables({ aiService, workspaceDir, signal, onActivity, s
     state.save(current);
   };
   const decisions = JSON.parse(fs.readFileSync(path.join(workspaceDir, '正文编排决策.json'), 'utf8'));
-  const targets = decisions.targets.filter(section => section.content_mode !== 'engineering-appendix');
+  const targets = decisions.targets.filter(section => !section.content_mode || section.content_mode === 'ai-generate');
   const read = section => fs.readFileSync(path.join(workspaceDir, section.file), 'utf8');
   // 结果不可用的表格不再重试；服务端请求失败的表格在继续时重试。
   const failures = { ...current.failures };
@@ -172,7 +172,7 @@ function summarizeTableCleanup(workspaceDir, state, fallbackReason = '转换未�
   const decisions = JSON.parse(fs.readFileSync(path.join(workspaceDir, '正文编排决策.json'), 'utf8'));
   const remaining = [];
   const completed = [];
-  for (const section of decisions.targets.filter(item => item.content_mode !== 'engineering-appendix')) {
+  for (const section of decisions.targets.filter(item => !item.content_mode || item.content_mode === 'ai-generate')) {
     const { tables, skipped } = scanTables(fs.readFileSync(path.join(workspaceDir, section.file), 'utf8'));
     if (!tables.length && !skipped.length) {
       if (state.section_ids.includes(section.id)) completed.push(section.id);

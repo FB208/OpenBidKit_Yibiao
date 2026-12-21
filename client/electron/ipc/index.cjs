@@ -157,6 +157,8 @@ const workspaceDatabaseChannels = [
   'technical-plan:remove-tender-document',
   'technical-plan:import-original-plan-document',
   'technical-plan:remove-original-plan-document',
+  'technical-plan:import-priced-boq-document',
+  'technical-plan:remove-priced-boq-document',
   'technical-plan:select-bid-section',
   'technical-plan:read-tender-markdown',
   'technical-plan:read-content-word',

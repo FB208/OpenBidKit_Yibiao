@@ -644,6 +644,8 @@ function createOpenXmlHelperService({ app } = {}) {
           },
           // 整本导出并入的已填商务模版（工作区相对路径）及各章节块号。
           ...(options.businessTemplate ? { business_template: options.businessTemplate } : {}),
+          // 整本导出原样并入的外部单文件 Word 章节（如用户上传的已标价工程量清单 docx）。
+          ...(options.externalChapters?.length ? { external_chapters: options.externalChapters } : {}),
           // 有目录时另存只含目录页的小文档，供复测目录页数。
           ...(options.tocMeasure ? { toc_measure: true } : {}),
         },

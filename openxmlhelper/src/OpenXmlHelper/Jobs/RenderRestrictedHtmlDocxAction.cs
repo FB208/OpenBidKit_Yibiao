@@ -33,6 +33,10 @@ sealed class RenderRestrictedHtmlDocxRequest
     [JsonPropertyName("business_template")]
     public BusinessTemplateRequest? BusinessTemplate { get; set; }
 
+    /// <summary>整本导出原样并入的外部单文件 Word 章节（如用户上传的已标价工程量清单 docx）；仅 whole_document 时使用。</summary>
+    [JsonPropertyName("external_chapters")]
+    public List<ExternalChapterRequest>? ExternalChapters { get; set; }
+
     /// <summary>整本导出有目录时另存只含目录页的小文档，供 Main 复测目录页数。</summary>
     [JsonPropertyName("toc_measure")]
     public bool TocMeasure { get; set; }
@@ -43,6 +47,13 @@ sealed class BusinessTemplateRequest
 {
     public string Input { get; set; } = "";
     public List<TemplateChapterRange> Chapters { get; set; } = [];
+}
+
+/// <summary>整本导出原样并入的外部独立 Word 文档章节。</summary>
+sealed class ExternalChapterRequest
+{
+    public string Id { get; set; } = "";
+    public string Input { get; set; } = "";
 }
 
 /// <summary>把受限 HTML 按导出模板配置生成一份新的 Word 文档。</summary>
@@ -96,6 +107,22 @@ static class RenderRestrictedHtmlDocxAction
                 return JobResult.Fail($"商务模版不存在：{request.BusinessTemplate!.Input}");
             }
 
+            List<ExternalChapterSource>? externalChapters = null;
+            if (request.WholeDocument && request.ExternalChapters is { Count: > 0 })
+            {
+                externalChapters = [];
+                foreach (var item in request.ExternalChapters)
+                {
+                    if (string.IsNullOrWhiteSpace(item.Id) || string.IsNullOrWhiteSpace(item.Input)) continue;
+                    var extPath = WordWorkspace.ResolveWorkspacePath(workspace, item.Input);
+                    if (!File.Exists(extPath))
+                    {
+                        return JobResult.Fail($"外部 Word 章节文件不存在：{item.Input}");
+                    }
+                    externalChapters.Add(new ExternalChapterSource(item.Id.Trim(), extPath));
+                }
+            }
+
             var rendered = RestrictedHtmlDocumentRenderer.Render(
                 assetRoot,
                 outputPath,
@@ -104,7 +131,8 @@ static class RenderRestrictedHtmlDocxAction
                 chrome,
                 request.WholeDocument,
                 request.AssetTypes,
-                businessTemplatePath is null ? null : new BusinessTemplateSource(businessTemplatePath, request.BusinessTemplate!.Chapters));
+                businessTemplatePath is null ? null : new BusinessTemplateSource(businessTemplatePath, request.BusinessTemplate!.Chapters),
+                externalChapters);
             var result = JobResult.Success(Name, outputName, rendered.BlockCount);
             result.ParagraphRoles = rendered.ParagraphRoles;
             result.ImageWarnings = rendered.ImageWarnings;

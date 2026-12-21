@@ -14,7 +14,7 @@ PRAGMA busy_timeout = 5000;
 
 -- 目标完整结构版本。
 -- 运行时代码应通过 PRAGMA user_version 判断是否需要自动升级。
-PRAGMA user_version = 46;
+PRAGMA user_version = 49;
 
 -- ============================================================================
 -- 技术方案 technical_plan_*（v1 已落地）
@@ -47,6 +47,15 @@ CREATE TABLE IF NOT EXISTS technical_plan_meta (
   original_plan_markdown_chars INTEGER NOT NULL DEFAULT 0,
   original_plan_parser_label TEXT,
   original_plan_imported_at TEXT,
+  -- v49 用户上传的已标价工程量清单状态
+  priced_boq_file_name TEXT,
+  priced_boq_markdown_path TEXT,
+  priced_boq_markdown_hash TEXT,
+  priced_boq_markdown_chars INTEGER NOT NULL DEFAULT 0,
+  priced_boq_parser_label TEXT,
+  priced_boq_source_path TEXT,
+  priced_boq_source_kind TEXT,
+  priced_boq_imported_at TEXT,
   -- v8 旧版 Step01 多标段待选择恢复状态（新流程仅用于兼容清理）
   pending_tender_markdown_path TEXT,
   pending_tender_file_name TEXT,

@@ -499,6 +499,18 @@ export interface TechnicalPlanOriginalPlanFile {
   updatedAt: string;
 }
 
+export interface TechnicalPlanPricedBoqFile {
+  fileName: string;
+  markdownPath: string;
+  markdownChars: number;
+  contentHash: string;
+  parserLabel?: string;
+  sourcePath?: string;
+  sourceKind?: 'pdf' | 'docx';
+  importedAt?: string;
+  updatedAt: string;
+}
+
 export interface BidSectionLineRange {
   startLine: number;
   endLine: number;
@@ -521,6 +533,7 @@ export interface TechnicalPlanState {
   tenderFile: TechnicalPlanTenderFile | null;
   tenderFiles: TechnicalPlanTenderSourceFile[];
   originalPlanFile: TechnicalPlanOriginalPlanFile | null;
+  pricedBoqFile: TechnicalPlanPricedBoqFile | null;
   projectOverview: string;
   techRequirements: string;
   bidAnalysisMode: BidAnalysisMode;

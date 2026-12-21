@@ -4564,6 +4564,12 @@
   border-color: rgba(13, 148, 136, 0.22);
 }
 
+.outline-content-mode-badge.is-priced-boq {
+  color: #6d28d9;
+  background: rgba(124, 58, 237, 0.1);
+  border-color: rgba(124, 58, 237, 0.22);
+}
+
 .outline-content-mode-badge.is-template-fill,
 .outline-content-mode-badge.is-rule-page,
 .outline-content-mode-badge.is-directory-generate,

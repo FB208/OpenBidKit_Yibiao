@@ -292,6 +292,47 @@ function textOf(value) {
   return String(value ?? '').trim();
 }
 
+const AMOUNT_DIGITS = '零壹贰叁肆伍陆柒捌玖';
+const AMOUNT_PLACES = ['仟', '佰', '拾', ''];
+const AMOUNT_SECTIONS = ['', '万', '亿', '万亿'];
+
+// 金额数字转标准中文大写（口径与前端 amountUppercase.ts 完全一致），支持自动确认时直接落盘联动大写值。
+function toChineseAmount(text) {
+  const match = /^(\d+)(?:\.(\d{1,2}))?$/.exec(String(text || '').replace(/[,，\s￥¥]/g, '').replace(/元$/, ''));
+  if (!match) return null;
+  const integer = match[1].replace(/^0+(?=\d)/, '');
+  if (integer.length > 16) return null;
+  const [jiao, fen] = (match[2] || '').padEnd(2, '0').split('').map(Number);
+  let yuan = '';
+  if (integer !== '0') {
+    const groups = [];
+    for (let end = integer.length; end > 0; end -= 4) groups.unshift(integer.slice(Math.max(0, end - 4), end).padStart(4, '0'));
+    let zero = false;
+    groups.forEach((group, index) => {
+      if (/^0+$/.test(group)) {
+        zero = yuan.length > 0;
+        return;
+      }
+      for (let place = 0; place < 4; place += 1) {
+        const digit = Number(group[place]);
+        if (digit === 0) {
+          if (yuan) zero = true;
+          continue;
+        }
+        if (zero) yuan += '零';
+        zero = false;
+        yuan += AMOUNT_DIGITS[digit] + AMOUNT_PLACES[place];
+      }
+      yuan += AMOUNT_SECTIONS[groups.length - 1 - index];
+    });
+  }
+  if (!yuan && !jiao && !fen) return '零元整';
+  let result = yuan ? `${yuan}元` : '';
+  if (jiao) result += `${AMOUNT_DIGITS[jiao]}角`;
+  else if (yuan && fen) result += '零';
+  return fen ? `${result}${AMOUNT_DIGITS[fen]}分` : `${result}整`;
+}
+
 function pickFilled(entries) {
   return Object.fromEntries(entries.map(([key, value]) => [key, textOf(value)]).filter(([, value]) => value));
 }
@@ -410,7 +451,15 @@ function formatFieldsInputJson(input) {
   return `{\n${sections.join(',\n')}\n}\n`;
 }
 
-function buildBusinessTemplateFillFiles({ units, chapters, credentialLibrary, tenderMarkdown, bidKeyInfoText, businessRequirementsText, globalFactsText, outline }) {
+function buildBusinessTemplateFillFiles({ units, chapters, credentialLibrary, tenderMarkdown, bidKeyInfoText, businessRequirementsText, globalFactsText, lockedBidTotal, outline }) {
+  const lockedPriceBlock = lockedBidTotal?.bid_total_amount
+    ? [
+      '## 权威锁定投标总报价（已标价工程量清单核验闭合值）',
+      `- 投标总报价（小写）：${lockedBidTotal.bid_total_amount} 元（纯数字：${lockedBidTotal.bid_total_amount}；若模版原句在填写处前后已有“元”或“￥”，取值只写 ${lockedBidTotal.bid_total_amount}，不重复写单位）。`,
+      `- 投标总报价（大写）：${lockedBidTotal.bid_total_uppercase}（若模版原句在填写处前已有“人民币”，取值只写 ${lockedBidTotal.bid_total_uppercase}，不重复写“人民币”）。`,
+    ].join('\n')
+    : '';
+  const mergedGlobalFacts = [textOf(globalFactsText), lockedPriceBlock].filter(Boolean).join('\n\n');
   return [
     { path: FIELDS_INPUT_FILE, content: formatFieldsInputJson(buildFieldsInput(units, chapters)) },
     { path: CREDENTIAL_INPUT_FILE, content: `${JSON.stringify(buildCredentialLibraryInput(credentialLibrary), null, 2)}\n` },
@@ -418,8 +467,8 @@ function buildBusinessTemplateFillFiles({ units, chapters, credentialLibrary, te
     { path: TENDER_INPUT_FILE, content: `${textOf(tenderMarkdown) || '未提供'}\n` },
     { path: BID_INFO_INPUT_FILE, content: `${textOf(bidKeyInfoText) || '未提供'}\n` },
     ...(textOf(businessRequirementsText) ? [{ path: BUSINESS_REQUIREMENTS_INPUT_FILE, content: `${textOf(businessRequirementsText)}\n` }] : []),
-    // 目录没有 AI 小节时不设全局事实，只按招标文件和招标关键信息填写。
-    ...(textOf(globalFactsText) ? [{ path: GLOBAL_FACTS_INPUT_FILE, content: `${textOf(globalFactsText)}\n` }] : []),
+    // 目录没有 AI 小节且无锁定总报价时不设全局事实，只按招标文件和招标关键信息填写。
+    ...(mergedGlobalFacts ? [{ path: GLOBAL_FACTS_INPUT_FILE, content: `${mergedGlobalFacts}\n` }] : []),
   ];
 }
 
@@ -481,7 +530,7 @@ function createBusinessFillValidationTool({ Type, workspaceDir, validate }) {
   };
 }
 
-function createBusinessTemplateFillPrompt({ resume = false, hasGlobalFacts = false, hasBusinessRequirements = false } = {}) {
+function createBusinessTemplateFillPrompt({ resume = false, hasGlobalFacts = false, hasLockedBidTotal = false, hasBusinessRequirements = false } = {}) {
   return `请只在当前工作目录内工作。已有材料足以判断时自主执行，不要调用 ask-user。${resume ? '这是之前中断任务的继续：先检查已有的结果文件，保留有效内容，只补齐或修正未完成部分。' : ''}
 
 任务：为投标文件商务模版的待填字段取值，并为招标文件要求、但模版中没有格式的内容写出商务生成模板，结果写入 ${FILL_OUTPUT_FILE}。程序会校验结果并写入 Word，你不读写任何 Word 文件，也不修改输入文件。
@@ -502,7 +551,9 @@ function createBusinessTemplateFillPrompt({ resume = false, hasGlobalFacts = fal
 4. 项目信息（项目名称、项目编号、招标人、工期或服务期、质量标准、投标有效期等）${hasGlobalFacts ? '以全局事实为准，全局事实未提及时取招标文件原文。' : `取招标文件原文和${BID_INFO_INPUT_FILE}。`}
 5. 勾选项只能从 options 中原样选择，可以多选；择一只能从 options 中原样选一项；没有依据时列入 unresolved。
 6. 附件用 image_id 从资信库图片中选择一张：按栏目和所属记录匹配材料，人员、证书、业绩相关附件必须属于已选用的同一人员、证书或业绩记录；同一张图片可用于多处；没有匹配的图片时列入 unresolved。
-7. 报价、金额、日期以及任何找不到明确依据的内容一律列入 unresolved 并写明原因，不编造、不估算。需要投标人补充的内容只能这样交给程序：列入 unresolved 的位置，程序会在 Word 中统一标成【待填写：…】，投标人靠全文搜索这个标记逐项补齐。取值和商务生成模板的文字中，不写“暂缺”“待补充”“后附”“另行提供”一类说明，也不要自己写“【待填写】”。
+7. ${hasLockedBidTotal
+  ? `${GLOBAL_FACTS_INPUT_FILE} 已给出经《已标价工程量清单》精确核验锁定的权威投标总报价（含小写金额与人民币大写）：投标函/响应函、开标一览表/报价一览表等所有对应投标总价（投标总报价、响应总报价、磋商总报价）的字段必须采用该权威总价填写（选一处小写总价字段写入 values 或 rows，其余小写总价位置用 links 声明为 same，对应大写总价位置用 links 声明为 uppercase；遵守第 8 条不重复原句已有的“人民币”“元”“￥”等文字），严禁把已锁定的投标总报价列入 unresolved！除该权威投标总报价外，其他没有明确依据的分项金额、日期及未知内容一律列入 unresolved 并写明原因，不编造、不估算。`
+  : `${hasGlobalFacts ? `若 ${GLOBAL_FACTS_INPUT_FILE} 已明确给出经已标价清单确定的真实投标总报价，则投标总报价字段按该金额填写并用 links 声明大小写联动；除此之外，` : ''}报价、金额、日期以及任何找不到明确依据的内容一律列入 unresolved 并写明原因，不编造、不估算。`}需要投标人补充的内容只能这样交给程序：列入 unresolved 的位置，程序会在 Word 中统一标成【待填写：…】，投标人靠全文搜索这个标记逐项补齐。取值和商务生成模板的文字中，不写“暂缺”“待补充”“后附”“另行提供”一类说明，也不要自己写“【待填写】”。
 8. 每个值为一段纯文本，需要多行时用换行符；有 instruction 时按其格式要求填写。有 context 时，取值要能直接放进原句的填写处：原句在填写处前后已有的文字（如“项目”“公司”、单位）不要在取值中重复。
 9. 同一项内容（如投标总价）在多处出现但字段不同时，选其中一处正常填写或列入 unresolved，其余位置用 links 声明为 same（同值）；某处是另一处金额的大写时声明为 uppercase。确认时投标人只需填写来源一处，程序同步其他位置并换算大写。声明了 links 的位置（target）不再写入 values、rows 的值或 unresolved。same 只用于整项内容相同的位置；只填其中一部分的位置（如模版把年、月、日分开填写）不声明 links，按第 7 条各自列入 unresolved。各份文件落款处的签署日期（含封面的投标日期）通常是同一天，同样选其中一处按第 7 条列入 unresolved，其余声明为 same；招标文件或资料明确要求不同日期的除外。
 10. generated 写商务生成模板：招标文件要求、但商务模版中没有对应格式或位置的内容，由你按招标文件写成模板，程序把它写进商务模版并照常填写。只在以下情况写，招标文件没有要求的不写：
@@ -869,7 +920,12 @@ function validateBusinessTemplateFillResult(payload, units, imageIds = new Set()
     }
     const link = { source: source.field_ids[0], form: item.form };
     const sourceValue = decided.get(source.key)?.value;
-    const copied = item.form === 'same' && sourceValue ? { value: sourceValue } : null;
+    const uppercaseValue = item.form === 'uppercase' && sourceValue ? toChineseAmount(sourceValue) : null;
+    const copied = item.form === 'same' && sourceValue
+      ? { value: sourceValue }
+      : uppercaseValue
+        ? { value: uppercaseValue }
+        : null;
     const reason = item.form === 'same' ? `随“${unitLabel(source)}”填写` : `按“${unitLabel(source)}”换算大写`;
     decided.set(target.key, copied || { reason });
     if (copied) filledCount += 1;
@@ -1228,7 +1284,8 @@ async function runBusinessTemplateFill({
           summary_enabled: false,
           prompt: prompted ? CONTINUE_PROMPT : createBusinessTemplateFillPrompt({
             resume: resumeSession,
-            hasGlobalFacts: Boolean(textOf(inputs.globalFactsText)),
+            hasGlobalFacts: Boolean(textOf(inputs.globalFactsText) || inputs.lockedBidTotal?.bid_total_amount),
+            hasLockedBidTotal: Boolean(inputs.lockedBidTotal?.bid_total_amount),
             hasBusinessRequirements: Boolean(businessRequirementsText),
           }),
           output_file: FILL_OUTPUT_FILE,
@@ -1242,6 +1299,7 @@ async function runBusinessTemplateFill({
             bidKeyInfoText: inputs.bidKeyInfoText,
             businessRequirementsText,
             globalFactsText: inputs.globalFactsText,
+            lockedBidTotal: inputs.lockedBidTotal,
             outline,
           }),
           signal,
@@ -1381,6 +1439,143 @@ function excludeMissingImages(stats, missingImages) {
   };
 }
 
+// 将两位小数金额字符串格式化为千分位表示（如 "2250493.98" -> "2,250,493.98"）。
+function formatAmountWithCommas(amountStr) {
+  const [intPart, decPart] = String(amountStr || '').split('.');
+  if (!intPart) return '';
+  const withCommas = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return decPart !== undefined ? `${withCommas}.${decPart}` : withCommas;
+}
+
+// 单节重新生成《已标价工程量清单》导致锁定总报价变化时，精准同步替换商务模版报价字段并重刷 Word；无匹配字段时重置商务回填状态。
+async function syncLockedBidTotalToBusinessTemplate({
+  workspaceStore,
+  credentialLibraryService,
+  openXmlHelperService,
+  agentService,
+  previousLockedTotal,
+  nextLockedTotal,
+  businessFillState,
+  signal,
+}) {
+  if (!workspaceStore.hasBidTemplate() || !nextLockedTotal?.bid_total_amount || !businessFillState) {
+    return { synced: false, businessFill: businessFillState };
+  }
+
+  const fields = workspaceStore.readBidTemplateFields().fields || [];
+  const fieldsById = new Map(fields.map(field => [field.id, field]));
+  const units = groupFieldUnits(fields);
+  const updatedUnitValues = new Map();
+  const updatedByFieldId = new Map();
+
+  const oldPlain = String(previousLockedTotal?.bid_total_amount || '').trim();
+  const oldUpper = String(previousLockedTotal?.bid_total_uppercase || '').trim();
+  const newPlain = String(nextLockedTotal.bid_total_amount).trim();
+  const newUpper = String(nextLockedTotal.bid_total_uppercase).trim();
+
+  if (oldPlain) {
+    const oldComma = formatAmountWithCommas(oldPlain);
+    const newComma = formatAmountWithCommas(newPlain);
+    const oldUpperAlt = oldUpper.endsWith('整') ? `${oldUpper.slice(0, -1)}正` : '';
+    const oldIntOnly = oldPlain.endsWith('.00') ? oldPlain.slice(0, -3) : '';
+    const oldIntComma = oldIntOnly ? formatAmountWithCommas(oldIntOnly) : '';
+
+    for (const unit of units) {
+      const state = readUnitState(unit, fieldsById);
+      if (state.link || typeof state.value !== 'string' || !state.value.trim()) continue;
+      let val = state.value;
+      let replaced = false;
+      if (oldUpper && val.includes(oldUpper)) {
+        val = val.split(oldUpper).join(newUpper);
+        replaced = true;
+      } else if (oldUpperAlt && val.includes(oldUpperAlt)) {
+        val = val.split(oldUpperAlt).join(newUpper);
+        replaced = true;
+      }
+      if (oldComma && val.includes(oldComma)) {
+        val = val.split(oldComma).join(newComma);
+        replaced = true;
+      } else if (val.includes(oldPlain)) {
+        val = val.split(oldPlain).join(newPlain);
+        replaced = true;
+      } else if (oldIntComma && new RegExp(`(^|[^\\d.])${oldIntComma.replace(/,/g, ',')}(?=$|[^\\d.])`).test(val)) {
+        val = val.replace(oldIntComma, newComma);
+        replaced = true;
+      } else if (oldIntOnly && new RegExp(`(^|[^\\d.,])${oldIntOnly}(?=$|[^\\d.,])`).test(val)) {
+        val = val.replace(oldIntOnly, newPlain);
+        replaced = true;
+      }
+      if (replaced) {
+        updatedUnitValues.set(unit.key, val);
+        for (const fid of unit.field_ids) updatedByFieldId.set(fid, val);
+      }
+    }
+
+    for (const unit of units) {
+      const state = readUnitState(unit, fieldsById);
+      if (!state.link || !updatedByFieldId.has(state.link.source)) continue;
+      if (state.link.form === 'same') {
+        updatedUnitValues.set(unit.key, updatedByFieldId.get(state.link.source));
+      } else if (state.link.form === 'uppercase') {
+        const hasRmbPrefix = typeof state.value === 'string' && state.value.trim().startsWith('人民币');
+        updatedUnitValues.set(unit.key, hasRmbPrefix ? `人民币${newUpper}` : newUpper);
+      }
+    }
+  }
+
+  if (updatedUnitValues.size > 0 && ['reviewing', 'completed'].includes(businessFillState.phase)) {
+    const entries = {};
+    for (const unit of units) {
+      const state = readUnitState(unit, fieldsById);
+      const nextState = updatedUnitValues.has(unit.key)
+        ? { ...state, value: updatedUnitValues.get(unit.key) }
+        : state;
+      if (!Object.keys(nextState).length) continue;
+      for (const id of unit.field_ids) entries[id] = nextState;
+    }
+    const nextFields = fields.map(field => ({
+      ...Object.fromEntries(Object.entries(field).filter(([key]) => !UNIT_STATE_KEYS.includes(key))),
+      ...(entries[field.id] || {}),
+    }));
+    if (businessFillState.phase === 'completed') {
+      await renderBusinessTemplate({
+        workspaceStore,
+        credentialLibraryService,
+        openXmlHelperService,
+        fields: nextFields,
+        signal,
+      });
+    }
+    workspaceStore.saveBidTemplateFieldValues(entries);
+    return {
+      synced: true,
+      mode: 'updated',
+      updatedCount: updatedUnitValues.size,
+      businessFill: { ...businessFillState, updated_at: new Date().toISOString() },
+    };
+  }
+
+  if (['reviewing', 'rendering', 'completed'].includes(businessFillState.phase)) {
+    workspaceStore.resetBusinessTemplateFill();
+    agentService?.deletePersistentTask?.(BUSINESS_TEMPLATE_FILL_AGENT_TASK_KEY);
+    return {
+      synced: true,
+      mode: 'reset',
+      businessFill: {
+        phase: 'filling',
+        status: 'idle',
+        field_count: 0,
+        filled_count: 0,
+        manual_count: 0,
+        unresolved: [],
+        blank_row_count: 0,
+      },
+    };
+  }
+
+  return { synced: false, businessFill: businessFillState };
+}
+
 // 填写完成后编辑字段值：先按新值回填 Word，成功后再保存清单，Word 被占用等失败时清单保持原值。
 async function editBusinessFillValues({ workspaceStore, credentialLibraryService, openXmlHelperService, state, values }) {
   const scopeFieldIds = new Set((await loadBusinessFillScope({ workspaceStore, openXmlHelperService })).fields.map(field => field.id));
@@ -1448,6 +1643,7 @@ module.exports = {
   loadBusinessFillReview,
   previewBusinessChapter,
   renderBusinessTemplate,
+  syncLockedBidTotalToBusinessTemplate,
   editBusinessFillValues,
   renderBusinessTemplateForExport,
   countPendingUnits,

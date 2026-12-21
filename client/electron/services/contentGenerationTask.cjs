@@ -22,6 +22,7 @@ const { runBusinessTemplateFill } = require('./businessTemplateFillTask.cjs');
 const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
 const orchestratorService = require('./orchestratorService.cjs');
 const { extractCredentialSpecializedInputs, buildBidRequirementsText } = require('./contentGenerationSpecialized.cjs');
+const { buildUploadedPricedBoqSpec, extractTenderUnpricedBoqMarkdown } = require('./pricedBoqMaterialService.cjs');
 
 const DEFAULT_TEXT_CONCURRENCY_LIMIT = 10;
 const INTERRUPTED_SECTION_ERROR = '上次生成被中断，请继续生成。';
@@ -1071,6 +1072,7 @@ function normalizeContentGenerationRuntime(value) {
     touched_item_ids: normalizeStringArray(source.touched_item_ids),
     completed_stages: normalizeStringArray(source.completed_stages),
     html_output: source.html_output,
+    locked_bid_total: source.locked_bid_total && typeof source.locked_bid_total === 'object' ? { ...source.locked_bid_total } : undefined,
     business_fill: source.business_fill && typeof source.business_fill === 'object' ? { ...source.business_fill } : undefined,
     rule_page: source.rule_page && typeof source.rule_page === 'object' ? { ...source.rule_page } : undefined,
     updated_at: source.updated_at || now(),
@@ -1116,6 +1118,7 @@ function prepareContentGenerationStart(state, payload = {}) {
       pending_item_ids: previous.pending_item_ids,
       section_words: previous.section_words,
       html_output: previous.html_output,
+      locked_bid_total: previous.locked_bid_total,
       business_fill: previous.business_fill,
       rule_page: previous.rule_page,
     }),
@@ -1388,7 +1391,7 @@ function withSection(sections, item, partial) {
 }
 
 // 执行正文任务；启用投标文件 AI 调整后正文会话不再续接，只能全文重新生成。
-async function runContentGenerationTask({ aiService, agentService, workspaceStore, knowledgeBaseService, templateStore, openXmlHelperService, credentialLibraryService, updateTask: updateManagedTask, checkpointTask: checkpointManagedTask, payload, taskControl, previousState, layoutDocument = readWordLayout, diagnose }) {
+async function runContentGenerationTask({ app, aiService, agentService, workspaceStore, knowledgeBaseService, templateStore, openXmlHelperService, credentialLibraryService, updateTask: updateManagedTask, checkpointTask: checkpointManagedTask, payload, taskControl, previousState, layoutDocument = readWordLayout, diagnose }) {
   const resume = Boolean(payload.resume);
   const loadedPlan = resume ? (previousState || {}) : (workspaceStore.loadTechnicalPlan() || {});
   const continuing = resume || ['retryContentCorrection', 'retry_content_correction', 'retryFailedSections', 'retry_failed_sections'].some(field => payload[field]);
@@ -1983,7 +1986,11 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
     agentService.deletePersistentTask(BUSINESS_TEMPLATE_FILL_AGENT_TASK_KEY);
     workspaceStore.ensureBidTemplateBlank();
     setBusinessFill({ phase: 'filling', status: 'running', field_count: 0, filled_count: 0, manual_count: 0, unresolved: [], error: null, updated_at: now() });
-    if (!businessOnly) logs = [...logs, '商务模版填写与正文生成并行启动。'];
+    if (!businessOnly) {
+      logs = [...logs, businessWaitingOnBoq
+        ? '商务模版填写将在《已标价工程量清单》核验锁定总报价后自动启动。'
+        : '商务模版填写与正文生成并行启动。'];
+    }
   }
 
   // 仅商务模式或正文转完 Word 等待商务副流程期间推送实时活动；主流程进行时只缓存最近动作。
@@ -2012,7 +2019,8 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
     if (!progressTimer) progressTimer = setTimeout(() => publishTaskUpdate({ status: 'running', logs: [...logs, `规则和页码：${event.message}`], stats: statsSnapshot() }), 250);
   }
 
-  function startBusinessFill() {
+  function startBusinessFill(explicitLockedTotal = undefined) {
+    if (businessFlow) return;
     const state = contentRuntime.business_fill;
     if (!state || state.phase === 'completed') return;
     const controller = new AbortController();
@@ -2045,7 +2053,11 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
     });
     businessFlow = runBusinessTemplateFill({
       agentService, workspaceStore, credentialLibraryService, openXmlHelperService,
-      inputs: { bidKeyInfoText: formatBidKeyInfoForPrompt(projectOverview, bidAnalysisFactsText), globalFactsText },
+      inputs: {
+        bidKeyInfoText: formatBidKeyInfoForPrompt(projectOverview, bidAnalysisFactsText),
+        globalFactsText,
+        lockedBidTotal: explicitLockedTotal || contentRuntime.locked_bid_total,
+      },
       state,
       primarySession: businessOnly,
       signal: AbortSignal.any([taskControl.signal, controller.signal]),
@@ -2213,6 +2225,27 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
     }
     await businessFlow;
   }
+
+  // 正文生成启动时统一调用闭源调度器获取首轮批次计划（同时校验闭源模块完好性），并确定商务模版填写是否等待已标价工程量清单批次。
+  const completedHtmlNodeIds = leaves
+    .filter(({ item }) => sections[item.id]?.status === 'success' && !tasksToRun.some(target => target.item.id === item.id))
+    .map(({ item }) => item.id);
+  const nonHtmlRunnableNodeIds = allOutlineLeaves
+    .filter(({ item }) => !isHtmlBodyMode(item?.content_mode) && !['directory-generate', 'manual-fill'].includes(item?.content_mode))
+    .map(({ item }) => item.id);
+  const initialSchedule = !continuingConversion && !continuingStageRun
+    ? orchestratorService.startSchedule({
+      outline: outlineData.outline,
+      target_node_ids: [...tasksToRun.map(({ item }) => item.id), ...(hasBidTemplate ? nonHtmlRunnableNodeIds : [])],
+      completed_node_ids: completedHtmlNodeIds,
+    })
+    : null;
+  const savedWaitingTasks = continuingGeneration && agentService.hasPersistentTaskSession(CONTENT_GENERATION_AGENT_TASK_KEY)
+    ? agentService.loadPersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY)?.state?.specialized?.schedule_state?.waiting_tasks
+    : null;
+  const businessWaitingOnBoq = hasBidTemplate && (Array.isArray(savedWaitingTasks)
+    ? savedWaitingTasks.some(item => item.task?.content_mode === 'template-fill')
+    : Boolean(initialSchedule?.schedule_state?.waiting_tasks?.some(item => item.task?.content_mode === 'template-fill')));
 
   prepareBusinessFill();
   prepareRulePage();
@@ -2641,22 +2674,13 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
     checkpointTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() });
   }
 
-  // 正文生成启动时统一调用闭源调度器获取首轮批次计划（同时校验闭源模块完好性）。
-  const completedHtmlNodeIds = leaves
-    .filter(({ item }) => sections[item.id]?.status === 'success' && !tasksToRun.some(target => target.item.id === item.id))
-    .map(({ item }) => item.id);
-  const nonHtmlRunnableNodeIds = allOutlineLeaves
-    .filter(({ item }) => !isHtmlBodyMode(item?.content_mode) && !['directory-generate', 'manual-fill'].includes(item?.content_mode))
-    .map(({ item }) => item.id);
-  const initialSchedule = !continuingConversion && !continuingStageRun
-    ? orchestratorService.startSchedule({
-      outline: outlineData.outline,
-      target_node_ids: [...tasksToRun.map(({ item }) => item.id), ...(hasBidTemplate ? nonHtmlRunnableNodeIds : [])],
-      completed_node_ids: completedHtmlNodeIds,
-    })
-    : null;
   const credentialInputs = extractCredentialSpecializedInputs(credentialLibraryService);
   const bidRequirementsText = buildBidRequirementsText(storedPlan);
+  const uploadedPricedBoq = buildUploadedPricedBoqSpec(workspaceStore);
+  const hasPricedBoqTargets = tasksToRun.some(({ item }) => item.content_mode === 'priced-boq');
+  const tenderUnpricedBoqMarkdown = hasPricedBoqTargets && !uploadedPricedBoq
+    ? extractTenderUnpricedBoqMarkdown(workspaceStore, storedPlan)
+    : '';
 
   // 每十秒统计已保存正文，Agent 完成后由程序逐节转换，不再请求 AI。
   async function runContentGeneration(targets) {
@@ -2682,9 +2706,9 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
         let layoutSnapshot;
         // 格式自检及修复为 Step02 可选项；关闭时不传检测入口，审计或去表格后直接转换 Word。
         const layoutExporter = storedPlan.contentGenerationOptions?.layoutCheck === true
-          ? createTechnicalPlanExport({ technicalPlanStore: workspaceStore, templateStore, agentService, openXmlHelperService, credentialLibraryService }) : null;
+          ? createTechnicalPlanExport({ app, technicalPlanStore: workspaceStore, templateStore, agentService, openXmlHelperService, credentialLibraryService }) : null;
         const aiTargetCount = targets.filter(({ item }) => item.content_mode === 'ai-generate').length;
-        const hasSpecializedTargets = targets.some(({ item }) => item.content_mode === 'engineering-appendix');
+        const hasSpecializedTargets = targets.some(({ item }) => item.content_mode === 'engineering-appendix' || item.content_mode === 'priced-boq');
         result = await runContentGenerationAgent({
           agentService, aiService, resume: continuingBody || continuingLayout, planning,
           generationOptions: storedPlan.contentGenerationOptions,
@@ -2692,15 +2716,37 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
           hasOriginalPlan, resolveOriginalImagePath: workspaceStore.resolveOriginalImagePath,
           signal,
           orchestratorContext: {
+            app,
+            workspaceStore,
+            wordOutputDir: workspaceStore.getContentWordOutputDir(),
             initialSchedule,
             hasSpecializedTargets,
             outline: outlineData.outline,
             projectOverview,
             bidRequirementsText,
             globalFactsMarkdown: globalFactsText,
+            globalFactsMode,
+            uploadedPricedBoq,
+            hasOwnCostEngineer: credentialInputs.has_own_cost_engineer,
+            tenderUnpricedBoqMarkdown,
             appendixSpecs: workspaceStore.readAppendixSpecs?.() || {},
             credentialEquipmentItems: credentialInputs.credential_equipment_items,
             forbiddenIdentityTerms: credentialInputs.forbidden_identity_terms,
+            getLockedBidTotal: () => contentRuntime.locked_bid_total,
+            onBatchUnlocked(response) {
+              if (response?.extracted_facts?.bid_total_amount) {
+                contentRuntime = normalizeContentGenerationRuntime({
+                  ...contentRuntime,
+                  locked_bid_total: response.extracted_facts,
+                });
+                logs = [...logs, `已锁定投标总报价：${response.extracted_facts.bid_total_amount} 元（${response.extracted_facts.bid_total_uppercase}）。`];
+                checkpointTask({ status: 'running', logs, stats: statsSnapshot() }, { contentGenerationRuntime: syncRuntime() });
+              }
+              if (hasBidTemplate && response?.next_batch?.tasks?.some(item => item.content_mode === 'template-fill')) {
+                logs = [...logs, '《已标价工程量清单》校验通过，已解锁并启动商务模版填写。'];
+                startBusinessFill(contentRuntime.locked_bid_total);
+              }
+            },
           },
           onSpecializedProgress(state) {
             if (state.status === 'quality_accepted') {
@@ -2894,7 +2940,7 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
       // 按失败小节粒度隔离诊断，仅允许修复当前失败小节的 HTML 文件，避免跨节回滚与 Word 检查点不一致。
       const wordSections = await convertContentSections({
         result, outputDir: contentRuntime.html_output.word_output_dir,
-        openXmlHelperService, signal, completed: contentRuntime.html_output.word_sections, onActivity: handleContentActivity,
+        openXmlHelperService, workspaceStore, signal, completed: contentRuntime.html_output.word_sections, onActivity: handleContentActivity,
         // 修复记录随紧接着的 Word 保存检查点一起写入任务日志。
         onStructureRepaired(message) {
           logs = [...logs, message];
@@ -2981,7 +3027,7 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
   }
 
   try {
-    startBusinessFill();
+    if (!businessWaitingOnBoq) startBusinessFill();
     startRulePage();
     if (continuingConsistency || continuingTableCleanup || continuingLayout) {
       await runContentGeneration([]);
@@ -3054,6 +3100,7 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
         generation_started: true,
         direct_generation_item_ids: contentRuntime.direct_generation_item_ids,
         pending_item_ids: contentRuntime.pending_item_ids.filter(id => sections[id]?.status !== 'success'),
+        locked_bid_total: contentRuntime.locked_bid_total,
         business_fill: contentRuntime.business_fill,
         rule_page: contentRuntime.rule_page,
       },

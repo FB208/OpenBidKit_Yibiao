@@ -824,6 +824,12 @@ export interface YibiaoBridge {
       markdown?: string;
     }>;
     removeOriginalPlanDocument: () => Promise<{ success: boolean; message?: string }>;
+    importPricedBoqDocument: (filePaths?: string[]) => Promise<{
+      success: boolean;
+      message?: string;
+      markdown?: string;
+    }>;
+    removePricedBoqDocument: () => Promise<{ success: boolean; message?: string }>;
     selectBidSection: (selectedSection: DetectedBidSection) => Promise<{ success: boolean; message?: string; markdown: string }>;
     readTenderMarkdown: () => Promise<string>;
     readContentWord: (sectionId: string) => Promise<Uint8Array | null>;

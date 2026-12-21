@@ -1,6 +1,7 @@
 export type OutlineContentMode =
   | 'ai-generate'
   | 'template-fill'
+  | 'priced-boq'
   | 'engineering-appendix'
   | 'rule-page'
   | 'directory-generate'
@@ -9,6 +10,7 @@ export type OutlineContentMode =
 export const OUTLINE_CONTENT_MODE_LABELS: Record<OutlineContentMode, string> = {
   'ai-generate': '通用AI生成',
   'template-fill': '通用模板填写',
+  'priced-boq': '已标价工程量清单',
   'engineering-appendix': '工程附表',
   'rule-page': '规则和页码',
   'directory-generate': '目录生成',
@@ -18,10 +20,11 @@ export const OUTLINE_CONTENT_MODE_LABELS: Record<OutlineContentMode, string> = {
 export const HTML_BODY_CONTENT_MODES: ReadonlySet<OutlineContentMode> = new Set([
   'ai-generate',
   'engineering-appendix',
+  'priced-boq',
 ]);
 
 // 判断目录叶子分类是否由 HTML 正文流程生成并转换为小节 Word。
-export function isHtmlBodyContentMode(mode?: OutlineContentMode | null): mode is 'ai-generate' | 'engineering-appendix' {
+export function isHtmlBodyContentMode(mode?: OutlineContentMode | null): mode is 'ai-generate' | 'engineering-appendix' | 'priced-boq' {
   return Boolean(mode && HTML_BODY_CONTENT_MODES.has(mode));
 }
 

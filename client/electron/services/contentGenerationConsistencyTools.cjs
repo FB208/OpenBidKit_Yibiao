@@ -44,19 +44,26 @@ function mergeRepairResults(previous, batch) {
   return { summary: { repaired, failed: results.length - repaired }, results };
 }
 
-// 审计范围：本轮目标需核对和修复；新增小节时，已完成的其他小节只作只读参考，按当前目录顺序排列。
+// 审计范围：本轮目标需核对和修复；已上传外部原件与已完成的其他小节只作只读参考，按当前目录顺序排列。
 function auditScope(workspaceDir) {
   const decisions = readDecisions(workspaceDir);
-  const references = (decisions.completed_sections || [])
-    .filter(section => fs.existsSync(path.join(workspaceDir, section.file)))
+  const editableTargets = decisions.targets.filter(section => !section.uploaded_external);
+  const uploadedReferences = decisions.targets
+    .filter(section => section.uploaded_external && fs.existsSync(path.join(workspaceDir, section.file)))
     .map(section => ({ ...section, reference: true }));
+  const references = [
+    ...uploadedReferences,
+    ...(decisions.completed_sections || [])
+      .filter(section => fs.existsSync(path.join(workspaceDir, section.file)))
+      .map(section => ({ ...section, reference: true })),
+  ];
   const outlineFile = path.join(workspaceDir, '正文完整目录.json');
   const order = new Map();
   const visit = items => items.forEach(item => { order.set(item.id, order.size); if (item.children) visit(item.children); });
   if (fs.existsSync(outlineFile)) visit(JSON.parse(fs.readFileSync(outlineFile, 'utf8')).outline || []);
-  const sections = [...decisions.targets, ...references]
+  const sections = [...editableTargets, ...references]
     .sort((left, right) => (order.get(left.id) ?? Infinity) - (order.get(right.id) ?? Infinity));
-  return { decisions, targets: decisions.targets, references, sections };
+  return { decisions, targets: editableTargets, references, sections };
 }
 
 // 审计只看正文事实：按顶层元素拆块，去掉标签、注释和图片提示词，保留段落 ID、图注及表格数据。

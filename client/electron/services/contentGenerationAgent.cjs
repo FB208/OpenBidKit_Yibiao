@@ -19,8 +19,11 @@ const { AI_UPSTREAM_UNAVAILABLE, createAiBatchGuard, isBatchCancelled } = requir
 const { CONSISTENCY_TOOLS, LEDGER_FILE, LEDGER_JSON, extractConsistencyLedger, buildConsistencyPrompt, collectConsistencySubmissionIssues, assertConsistencyCompletion, buildConsistencyReminder, finalizeConsistencyAudit, createContentGenerationConsistencyTools } = require('./contentGenerationConsistencyTools.cjs');
 const { TABLE_CLEANUP_TOOL, TABLE_CLEANUP_TOOLS, hasDataTables, buildTableCleanupPrompt, createContentGenerationTableTools, summarizeTableCleanup } = require('./contentGenerationTableTools.cjs');
 const { LAYOUT_TOOL, LAYOUT_TOOLS, buildLayoutPrompt, createContentGenerationLayoutTools, summarizeLayoutSupplement } = require('./contentGenerationLayoutTools.cjs');
+const os = require('node:os');
 const orchestratorService = require('./orchestratorService.cjs');
 const { collectCompletedBodyDigest, buildSubmittedSectionArtifacts } = require('./contentGenerationSpecialized.cjs');
+const { prepareUploadedPricedBoqSections } = require('./pricedBoqMaterialService.cjs');
+const { createPersistentAgentTask } = require('./pi/piPersistentTaskStore.cjs');
 
 const CONTENT_GENERATION_AGENT_TASK_KEY = 'technical-plan-content-generation';
 // 阶段要求已在原会话发出后，续跑和同阶段续接只发送这一句，由 Agent 依据会话历史和工作区继续。
@@ -168,7 +171,7 @@ async function buildContentGenerationFiles({ outline, targets, plans, sectionSta
             completedSections.push({ id: item.id, number: item.number, title: item.title, content_mode: item.content_mode, file: sectionFile(item.id) });
           }
         }
-      } else if (item.content_mode === 'engineering-appendix') {
+      } else if (item.content_mode === 'engineering-appendix' || item.content_mode === 'priced-boq') {
         if (targetIds.has(item.id)) {
           const section = { ...node, chapter_path: [...parents, item.title].join(' > '), file: sectionFile(item.id) };
           attachRestoredContent(section, item.id);
@@ -307,11 +310,11 @@ function inspectSectionArtifact(workspaceDir, section, { recordedImages = null, 
   return { section: { ...base, words }, issues, facts: { has_data_tables: hasDataTables(html) } };
 }
 
-// 按当前阶段规则报告残留表格（工程附表豁免去表格），已接受的小节仅豁免这一项质量要求。
+// 按当前阶段规则报告残留表格（工程附表与已标价工程量清单豁免去表格），已接受的小节仅豁免这一项质量要求。
 function collectTableSubmissionIssues(inspections, acceptedSectionIds = []) {
   const accepted = new Set(acceptedSectionIds);
   return inspections
-    .filter(item => item.section.content_mode !== 'engineering-appendix' && item.facts.has_data_tables && !accepted.has(item.section.section_id))
+    .filter(item => (!item.section.content_mode || item.section.content_mode === 'ai-generate') && item.facts.has_data_tables && !accepted.has(item.section.section_id))
     .map(item => ({
       ...item.section, type: 'table', severity: 'quality', message: '仍有数据表格，需要转换为段落或列表并保留全部信息', fixable: true,
     }));
@@ -688,7 +691,7 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
   function buildSpecializedStagePlan(closedTask, scheduleState, remainingClosedTasks, decisions, workspaceDir) {
     const nodeIds = new Set(closedTask.node_ids || []);
     const targetNodes = (decisions.specialized_targets || []).filter(item => nodeIds.has(item.id));
-    const completedDigest = workspaceDir && orchestratorContext?.outline
+    const completedDigest = workspaceDir && fs.existsSync(workspaceDir) && orchestratorContext?.outline
       ? collectCompletedBodyDigest(workspaceDir, orchestratorContext.outline)
       : [];
     const response = orchestratorService.getExecutionPlan({
@@ -701,6 +704,10 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
       project_overview: orchestratorContext?.projectOverview || '',
       bid_requirements_text: orchestratorContext?.bidRequirementsText || '',
       global_facts_markdown: orchestratorContext?.globalFactsMarkdown || '',
+      global_facts_mode: orchestratorContext?.globalFactsMode || 'fabricate',
+      uploaded_priced_boq: closedTask.content_mode === 'priced-boq' ? (orchestratorContext?.uploadedPricedBoq || null) : null,
+      has_own_cost_engineer: Boolean(orchestratorContext?.hasOwnCostEngineer),
+      tender_unpriced_boq_markdown: closedTask.content_mode === 'priced-boq' ? (orchestratorContext?.tenderUnpricedBoqMarkdown || '') : '',
       credential_equipment_items: orchestratorContext?.credentialEquipmentItems || [],
       forbidden_identity_terms: orchestratorContext?.forbiddenIdentityTerms || [],
       current_year: new Date().getFullYear(),
@@ -708,7 +715,7 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
     });
     const plan = response.plans?.[closedTask.content_mode];
     if (!plan) throw new Error(`闭源专项指南未返回 ${closedTask.content_mode} 的执行方案`);
-    const allowedKinds = Array.isArray(plan.allowed_image_kinds) && plan.allowed_image_kinds.length ? plan.allowed_image_kinds : ['html', 'svg'];
+    const allowedKinds = Array.isArray(plan.allowed_image_kinds) ? plan.allowed_image_kinds : ['html', 'svg'];
     const stageFiles = [...buildImageRuleFiles(allowedKinds), ...(plan.workspace_files || [])];
     const nextState = {
       status: 'running',
@@ -726,11 +733,109 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
     };
     return { plan, stageFiles, nextState, targetNodes };
   }
-  // 激活闭源专项阶段的写入基线和工具门禁：已完成通用正文加保护锁，仅解锁当前专项小节。
+
+  let stagedUploadedDir = null;
+
+  // 连续推进无需大模型写作的直通专项任务（如已上传外部清单 uploaded-boq），直到遇到需 Agent 执笔的专项或回退至通用正文/收尾。
+  async function advanceClosedTasks({ scheduleState, closedTasks, pendingOpenAi, completedNodeIds = [], decisions, workspaceDir }) {
+    let curState = scheduleState;
+    let queue = [...(closedTasks || [])];
+    let curCompleted = [...completedNodeIds];
+    let curDecisions = decisions;
+    try {
+      while (queue.length > 0) {
+        const currentTask = queue[0];
+        const restClosed = queue.slice(1);
+        const built = buildSpecializedStagePlan(currentTask, curState, restClosed, curDecisions, workspaceDir);
+        if (built.plan.executor !== 'uploaded-boq') {
+          return {
+            mode: 'specialized-agent',
+            decisions: curDecisions,
+            built: {
+              ...built,
+              nextState: {
+                ...built.nextState,
+                pending_open_ai: Boolean(pendingOpenAi),
+                completed_node_ids: curCompleted,
+              },
+            },
+          };
+        }
+        onSpecializedProgress({
+          status: 'running',
+          phase_label: built.plan.phase_label,
+          target_node_ids: built.targetNodes.map(n => n.id),
+          dark_bid_monochrome: false,
+        });
+        const renderDir = workspaceDir && fs.existsSync(workspaceDir)
+          ? workspaceDir
+          : (stagedUploadedDir ||= fs.mkdtempSync(path.join(os.tmpdir(), 'yibiao-staged-boq-')));
+        const { uploadedSpec } = await prepareUploadedPricedBoqSections({
+          app: orchestratorContext?.app,
+          workspaceStore: orchestratorContext?.workspaceStore,
+          aiService,
+          workspaceDir: renderDir,
+          wordOutputDir: orchestratorContext?.wordOutputDir,
+          targetNodes: built.targetNodes,
+          signal,
+          onActivity,
+        });
+        const submittedSections = buildSubmittedSectionArtifacts(renderDir, built.targetNodes, orchestratorContext?.appendixSpecs || {});
+        const response = orchestratorService.submitExecutionResult({
+          schedule_state: curState,
+          content_mode: currentTask.content_mode,
+          global_facts_mode: orchestratorContext?.globalFactsMode || 'fabricate',
+          uploaded_priced_boq: uploadedSpec,
+          bid_requirements_text: orchestratorContext?.bidRequirementsText || '',
+          project_overview: orchestratorContext?.projectOverview || '',
+          global_facts_markdown: orchestratorContext?.globalFactsMarkdown || '',
+          forbidden_identity_terms: orchestratorContext?.forbiddenIdentityTerms || [],
+          current_year: new Date().getFullYear(),
+          sections: submittedSections,
+        });
+        const blockingIssues = (response.issues || []).filter(item => item.severity === 'blocking');
+        if (blockingIssues.length) {
+          throw new Error(blockingIssues.map(item => item.message).join('；'));
+        }
+        orchestratorContext?.onBatchUnlocked?.(response);
+        if (response.extracted_facts?.bid_total_amount && workspaceDir && fs.existsSync(path.join(workspaceDir, INPUT_FILES.facts))) {
+          const currentFacts = fs.readFileSync(path.join(workspaceDir, INPUT_FILES.facts), 'utf8');
+          fs.writeFileSync(path.join(workspaceDir, INPUT_FILES.facts), upsertLockedPriceInFactsContent(currentFacts, response.extracted_facts), 'utf8');
+        }
+        const doneSet = new Set(built.targetNodes.map(n => n.id));
+        curCompleted = [...new Set([...curCompleted, ...doneSet])];
+        curDecisions = {
+          ...curDecisions,
+          specialized_targets: (curDecisions.specialized_targets || []).map(item => (doneSet.has(item.id) ? { ...item, uploaded_external: true } : item)),
+        };
+        for (const node of built.targetNodes) {
+          const htmlPath = path.join(renderDir, node.file);
+          const words = fs.existsSync(htmlPath) ? Math.max(1, countHtmlWords(fs.readFileSync(htmlPath, 'utf8'))) : 1;
+          onProgress?.({ section_id: node.id, file: node.file, words, completed: curCompleted.length, total: (curDecisions.targets?.length || 0) + (curDecisions.specialized_targets?.length || 0) });
+        }
+        curState = response.schedule_state || curState;
+        const newlyUnlockedClosed = (response.next_batch?.tasks || []).filter(t => t.handled_by === 'closed-guide');
+        queue = [...restClosed, ...newlyUnlockedClosed];
+      }
+    } catch (error) {
+      if (stagedUploadedDir && fs.existsSync(stagedUploadedDir)) {
+        fs.rmSync(stagedUploadedDir, { recursive: true, force: true });
+        stagedUploadedDir = null;
+      }
+      throw error;
+    }
+    return {
+      mode: pendingOpenAi ? 'open-ai' : 'finished-all-generation',
+      scheduleState: curState,
+      completedNodeIds: curCompleted,
+      decisions: curDecisions,
+    };
+  }
+
+  // 激活闭源专项阶段的写入基线和工具门禁：已完成通用正文与其他已完成小节加保护锁，仅解锁当前专项小节。
   function activateSpecializedWorkspace(workspaceDir, baseline, decisions, targetNodes, allowedKinds) {
-    const aiFiles = (decisions.targets || []).map(section => section.file)
-      .filter(file => fs.existsSync(path.join(workspaceDir, file)));
-    if (aiFiles.length) baseline?.protect(BASELINE_GROUPS.sections, aiFiles);
+    const existingSectionFiles = listSectionFiles(workspaceDir);
+    if (existingSectionFiles.length) baseline?.setGroup(BASELINE_GROUPS.sections, existingSectionFiles);
     const targetFiles = targetNodes.map(item => item.file);
     baseline?.release(BASELINE_GROUPS.sections, targetFiles);
     imageProtection = createContentImageProtection({
@@ -742,6 +847,12 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
   // 只有正文输入已落盘后才建立目标与图片保护；图片记录覆盖本轮全部目标小节。
   function initializeContent() {
     const { workspaceDir, baseline } = toolContext;
+    if (stagedUploadedDir && fs.existsSync(stagedUploadedDir)) {
+      fs.cpSync(stagedUploadedDir, workspaceDir, { recursive: true, force: true });
+      fs.rmSync(stagedUploadedDir, { recursive: true, force: true });
+      stagedUploadedDir = null;
+      baseline?.setGroup(BASELINE_GROUPS.sections, listSectionFiles(workspaceDir));
+    }
     const decisions = JSON.parse(fs.readFileSync(path.join(workspaceDir, INPUT_FILES.decisions), 'utf8'));
     if (!resuming && hasOriginalPlan) {
       const copied = copyRestoredImages(workspaceDir, resolveOriginalImagePath);
@@ -764,8 +875,11 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
       onEnter: () => agentService.updatePersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY, { word_adjustment_started: true }),
     });
     if (isLayout) return;
-    // 新一轮进入生成时，本轮目标交给 Agent 生成和修改，其他已有小节保持登记。
-    if (!resuming) baseline?.release(BASELINE_GROUPS.sections, decisions.targets.map(section => section.file));
+    // 新一轮或从前置专项切入通用正文生成时，先锁定工作区已有小节（如第一批已生成的已标价清单），再仅解锁本轮通用 AI 目标。
+    if (!resuming) {
+      baseline?.setGroup(BASELINE_GROUPS.sections, listSectionFiles(workspaceDir));
+      baseline?.release(BASELINE_GROUPS.sections, decisions.targets.map(section => section.file));
+    }
     if (!protectionActive && !consistencyState && !tableCleanupState && !wordAdjustState) toolContext.setActiveTools?.(generationToolNames());
     onWorkspaceReady(workspaceDir);
     if (tableCleanupState) onTableCleanupProgress(tableCleanupState);
@@ -854,20 +968,60 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
   if (!planning && !resuming) {
     prepareRunSummary(files);
     if (orchestratorContext?.initialSchedule) {
-      const decisions = JSON.parse(files.find(file => file.path === INPUT_FILES.decisions).content);
+      const decisionsEntry = files.find(file => file.path === INPUT_FILES.decisions);
+      const decisions = JSON.parse(decisionsEntry.content);
       const { schedule_state: initialScheduleState, batch: initialBatch } = orchestratorContext.initialSchedule;
-      const hasAiInBatch = Boolean(initialBatch?.tasks?.some(task => task.content_mode === 'ai-generate'));
-      if (!hasAiInBatch && !decisions.targets.length) {
-        const { closedTask, remainingClosedTasks } = pickNextClosedTask(initialScheduleState, initialBatch);
-        if (closedTask) {
-          const built = buildSpecializedStagePlan(closedTask, initialScheduleState, remainingClosedTasks, decisions, localContext.workspace_dir);
-          specializedState = built.nextState;
-          stage = 'specialized-generating';
-          const overrides = new Map(built.stageFiles.map(file => [file.path, file]));
-          files = [...files.filter(file => !overrides.has(file.path)), ...built.stageFiles];
+      const pendingOpenAi = Boolean(decisions.targets?.length);
+      const initialClosedTasks = (initialBatch?.tasks || []).filter(task => task.handled_by === 'closed-guide');
+      const resolved = await advanceClosedTasks({
+        scheduleState: initialScheduleState,
+        closedTasks: initialClosedTasks,
+        pendingOpenAi,
+        completedNodeIds: [],
+        decisions,
+        workspaceDir: reuseSession ? localContext.workspace_dir : null,
+      });
+      decisionsEntry.content = JSON.stringify(resolved.decisions, null, 2);
+      const latestLockedTotal = orchestratorContext?.getLockedBidTotal?.();
+      if (latestLockedTotal?.bid_total_amount) {
+        const factsEntry = files.find(file => file.path === INPUT_FILES.facts);
+        if (factsEntry) factsEntry.content = upsertLockedPriceInFactsContent(factsEntry.content, latestLockedTotal);
+      }
+      if (resolved.mode === 'specialized-agent') {
+        specializedState = resolved.built.nextState;
+        stage = 'specialized-generating';
+        const overrides = new Map(resolved.built.stageFiles.map(file => [file.path, file]));
+        files = [...files.filter(file => !overrides.has(file.path)), ...resolved.built.stageFiles];
+      } else if (resolved.mode === 'finished-all-generation') {
+        const targetWorkspaceDir = reuseSession && localContext.workspace_dir
+          ? localContext.workspace_dir
+          : createPersistentAgentTask(orchestratorContext.app, CONTENT_GENERATION_AGENT_TASK_KEY, {
+              status: 'success', phase: 'completed', agent_connection: 'idle', error: null,
+            }).paths.workspaceDir;
+        for (const file of files) {
+          const dest = path.join(targetWorkspaceDir, file.path);
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.writeFileSync(dest, file.content, 'utf8');
         }
+        if (stagedUploadedDir && fs.existsSync(stagedUploadedDir)) {
+          fs.cpSync(stagedUploadedDir, targetWorkspaceDir, { recursive: true, force: true });
+          fs.rmSync(stagedUploadedDir, { recursive: true, force: true });
+          stagedUploadedDir = null;
+        }
+        await mergeCompletedSpecializedTargets({
+          workspace_dir: targetWorkspaceDir,
+          writeFiles: async list => {
+            for (const item of list) fs.writeFileSync(path.join(targetWorkspaceDir, item.path), item.content, 'utf8');
+          },
+        }, resolved.completedNodeIds);
+        onWorkspaceReady(targetWorkspaceDir);
+        return readContentGenerationResult(targetWorkspaceDir);
       } else {
-        specializedState = { status: 'waiting', schedule_state: initialScheduleState, initial_batch: initialBatch };
+        specializedState = {
+          status: 'waiting',
+          schedule_state: resolved.scheduleState,
+          completed_node_ids: resolved.completedNodeIds,
+        };
       }
     }
   }
@@ -880,34 +1034,51 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
       return restoredResult;
     }
   }
-  // 在通用正文（及字数校正）完成后向闭源调度器报备并检查是否进入专项指南批次，无后置专项时进入一致性审计。
+  // 在通用正文（及字数校正）完成后向闭源调度器报备并检查是否进入专项指南批次，无后置专项时并入已完成专项后进入一致性审计。
   function advanceAfterOpenSourceAi(context, startAudit) {
     const baseSchedule = specializedState?.schedule_state || orchestratorContext?.initialSchedule?.schedule_state;
     if (!baseSchedule) return startAudit();
-    const submitted = orchestratorService.submitExecutionResult({
-      schedule_state: baseSchedule,
-      content_mode: 'ai-generate',
-    });
-    const { scheduleState, closedTask, remainingClosedTasks } = pickNextClosedTask(submitted.schedule_state, submitted.next_batch);
-    if (!closedTask) {
-      specialized.save({ status: 'completed', schedule_state: scheduleState });
+    return (async () => {
+      const submitted = orchestratorService.submitExecutionResult({
+        schedule_state: baseSchedule,
+        content_mode: 'ai-generate',
+      });
+      orchestratorContext?.onBatchUnlocked?.(submitted);
+      const decisions = JSON.parse(fs.readFileSync(path.join(context.workspace_dir, INPUT_FILES.decisions), 'utf8'));
+      const priorCompletedIds = specializedState?.completed_node_ids || [];
+      const unlockedClosedTasks = (submitted.next_batch?.tasks || []).filter(task => task.handled_by === 'closed-guide');
+      const resolved = await advanceClosedTasks({
+        scheduleState: submitted.schedule_state,
+        closedTasks: unlockedClosedTasks,
+        pendingOpenAi: false,
+        completedNodeIds: priorCompletedIds,
+        decisions,
+        workspaceDir: context.workspace_dir,
+      });
+      if (resolved.decisions !== decisions) {
+        await context.writeFiles([{ path: INPUT_FILES.decisions, content: JSON.stringify(resolved.decisions, null, 2) }]);
+      }
+      if (resolved.mode === 'specialized-agent') {
+        specialized.save(resolved.built.nextState);
+        stage = 'specialized-generating';
+        activateSpecializedWorkspace(context.workspace_dir, context.baseline, resolved.decisions, resolved.built.targetNodes, resolved.built.nextState.allowed_image_kinds);
+        return {
+          ...next('specialized-generating', resolved.built.plan.agent_prompt, compactionInstructions(resolved.built.nextState.phase_label)),
+          files: resolved.built.stageFiles,
+        };
+      }
+      if (resolved.completedNodeIds.length) {
+        await mergeCompletedSpecializedTargets(context, resolved.completedNodeIds);
+      }
+      specialized.save({ status: 'completed', schedule_state: resolved.scheduleState, completed_node_ids: resolved.completedNodeIds });
       return startAudit();
-    }
-    const decisions = JSON.parse(fs.readFileSync(path.join(context.workspace_dir, INPUT_FILES.decisions), 'utf8'));
-    const built = buildSpecializedStagePlan(closedTask, scheduleState, remainingClosedTasks, decisions, context.workspace_dir);
-    specialized.save(built.nextState);
-    stage = 'specialized-generating';
-    activateSpecializedWorkspace(context.workspace_dir, context.baseline, decisions, built.targetNodes, built.nextState.allowed_image_kinds);
-    return {
-      ...next('specialized-generating', built.plan.agent_prompt, compactionInstructions(built.nextState.phase_label)),
-      files: built.stageFiles,
-    };
+    })();
   }
   // 将通过验收的闭源专项小节并入正文编排决策 targets 与正文生成结果.json，供后续全文一致性审计、格式自检与转 Word 统一处理。
-  async function mergeCompletedSpecializedTargets(context) {
+  async function mergeCompletedSpecializedTargets(context, explicitCompletedIds = null) {
     const decisionsPath = path.join(context.workspace_dir, INPUT_FILES.decisions);
     const decisions = JSON.parse(fs.readFileSync(decisionsPath, 'utf8'));
-    const completedIds = new Set(specializedState?.target_node_ids || []);
+    const completedIds = new Set(explicitCompletedIds || [...(specializedState?.completed_node_ids || []), ...(specializedState?.target_node_ids || [])]);
     const mergedNodes = (decisions.specialized_targets || []).filter(item => completedIds.has(item.id));
     const remainingSpecialized = (decisions.specialized_targets || []).filter(item => !completedIds.has(item.id));
     const outlineOrder = new Map();
@@ -934,25 +1105,42 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
   function continueStage(_result, context) {
     if (stage === 'content-planning') return (async () => {
       await planning.complete(context.validation_result, context);
-      const nextFiles = await prepareFiles(context);
+      let nextFiles = await prepareFiles(context);
       await context.writeFiles(nextFiles);
       prepareRunSummary(nextFiles);
       if (orchestratorContext?.initialSchedule) {
         const decisions = JSON.parse(nextFiles.find(file => file.path === INPUT_FILES.decisions).content);
         const { schedule_state: initialScheduleState, batch: initialBatch } = orchestratorContext.initialSchedule;
-        const hasAiInBatch = Boolean(initialBatch?.tasks?.some(task => task.content_mode === 'ai-generate'));
-        if (!hasAiInBatch && !decisions.targets.length) {
-          const { closedTask, remainingClosedTasks } = pickNextClosedTask(initialScheduleState, initialBatch);
-          if (closedTask) {
-            const built = buildSpecializedStagePlan(closedTask, initialScheduleState, remainingClosedTasks, decisions, context.workspace_dir);
-            specialized.save(built.nextState);
-            stage = 'specialized-generating';
-            initializeContent();
-            return { ...next(stage, built.plan.agent_prompt), files: built.stageFiles };
-          }
-        } else {
-          specialized.save({ status: 'waiting', schedule_state: initialScheduleState, initial_batch: initialBatch });
+        const pendingOpenAi = Boolean(decisions.targets?.length);
+        const initialClosedTasks = (initialBatch?.tasks || []).filter(task => task.handled_by === 'closed-guide');
+        const resolved = await advanceClosedTasks({
+          scheduleState: initialScheduleState,
+          closedTasks: initialClosedTasks,
+          pendingOpenAi,
+          completedNodeIds: [],
+          decisions,
+          workspaceDir: context.workspace_dir,
+        });
+        if (resolved.decisions !== decisions) {
+          await context.writeFiles([{ path: INPUT_FILES.decisions, content: JSON.stringify(resolved.decisions, null, 2) }]);
         }
+        if (resolved.mode === 'specialized-agent') {
+          specialized.save(resolved.built.nextState);
+          stage = 'specialized-generating';
+          initializeContent();
+          return { ...next(stage, resolved.built.plan.agent_prompt), files: resolved.built.stageFiles };
+        }
+        if (resolved.mode === 'finished-all-generation') {
+          await mergeCompletedSpecializedTargets(context, resolved.completedNodeIds);
+          specialized.save({ status: 'completed', schedule_state: resolved.scheduleState, completed_node_ids: resolved.completedNodeIds });
+          finishedResult = readContentGenerationResult(context.workspace_dir);
+          return finishLayout(context, finishedResult);
+        }
+        specialized.save({
+          status: 'waiting',
+          schedule_state: resolved.scheduleState,
+          completed_node_ids: resolved.completedNodeIds,
+        });
       }
       stage = 'generating';
       initializeContent();
@@ -986,10 +1174,13 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
     // 字数校正与专项生成全部结束后进入一致性审计；进入审计前压缩上下文，核对小节事实与压缩并行。
     const startAudit = () => {
       const decisions = JSON.parse(fs.readFileSync(path.join(context.workspace_dir, INPUT_FILES.decisions), 'utf8'));
-      const allTargetFiles = decisions.targets.map(section => section.file);
-      context.baseline?.release(BASELINE_GROUPS.sections, allTargetFiles);
+      const editableTargetFiles = decisions.targets.filter(section => !section.uploaded_external).map(section => section.file);
+      const editableSet = new Set(editableTargetFiles);
+      const protectedSectionFiles = listSectionFiles(context.workspace_dir).filter(file => !editableSet.has(file));
+      context.baseline?.setGroup(BASELINE_GROUPS.sections, protectedSectionFiles);
+      context.baseline?.release(BASELINE_GROUPS.sections, editableTargetFiles);
       imageProtection = createContentImageProtection({
-        workspaceDir: context.workspace_dir, files: allTargetFiles, baseline: context.baseline, active: false,
+        workspaceDir: context.workspace_dir, files: decisions.targets.map(section => section.file), baseline: context.baseline, active: false,
         setActiveTools: names => toolContext?.setActiveTools?.(names),
         onEnter: () => agentService.updatePersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY, { word_adjustment_started: true }),
       });
@@ -1005,27 +1196,60 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
           accepted_issues: accepted.map(item => item.message),
         });
       }
-      const updatedDecisions = await mergeCompletedSpecializedTargets(context);
-      const nextScheduleState = checked?.schedule_state || specializedState?.schedule_state;
-      const pendingInBatch = specializedState?.remaining_closed_tasks || [];
-      let nextClosedTask = pendingInBatch[0] || null;
-      let nextRemaining = pendingInBatch.slice(1);
-      if (!nextClosedTask && checked?.next_batch) {
-        const picked = pickNextClosedTask(nextScheduleState, checked.next_batch);
-        nextClosedTask = picked.closedTask;
-        nextRemaining = picked.remainingClosedTasks;
+      orchestratorContext?.onBatchUnlocked?.(checked);
+      if (checked?.extracted_facts?.bid_total_amount) {
+        const factsPath = path.join(context.workspace_dir, INPUT_FILES.facts);
+        if (fs.existsSync(factsPath)) {
+          const updatedFacts = upsertLockedPriceInFactsContent(fs.readFileSync(factsPath, 'utf8'), checked.extracted_facts);
+          await context.writeFiles([{ path: INPUT_FILES.facts, content: updatedFacts }]);
+        }
       }
-      if (nextClosedTask) {
-        const built = buildSpecializedStagePlan(nextClosedTask, nextScheduleState, nextRemaining, updatedDecisions, context.workspace_dir);
-        specialized.save(built.nextState);
+      const nextScheduleState = checked?.schedule_state || specializedState?.schedule_state;
+      const completedIds = [...new Set([...(specializedState?.completed_node_ids || []), ...(specializedState?.target_node_ids || [])])];
+      const pendingClosed = [
+        ...(specializedState?.remaining_closed_tasks || []),
+        ...((checked?.next_batch?.tasks || []).filter(t => t.handled_by === 'closed-guide')),
+      ];
+      const currentDecisions = JSON.parse(fs.readFileSync(path.join(context.workspace_dir, INPUT_FILES.decisions), 'utf8'));
+      const resolved = await advanceClosedTasks({
+        scheduleState: nextScheduleState,
+        closedTasks: pendingClosed,
+        pendingOpenAi: Boolean(specializedState?.pending_open_ai),
+        completedNodeIds: completedIds,
+        decisions: currentDecisions,
+        workspaceDir: context.workspace_dir,
+      });
+      if (resolved.decisions !== currentDecisions) {
+        await context.writeFiles([{ path: INPUT_FILES.decisions, content: JSON.stringify(resolved.decisions, null, 2) }]);
+      }
+      if (resolved.mode === 'specialized-agent') {
+        specialized.save(resolved.built.nextState);
         stage = 'specialized-generating';
-        activateSpecializedWorkspace(context.workspace_dir, context.baseline, updatedDecisions, built.targetNodes, built.nextState.allowed_image_kinds);
+        activateSpecializedWorkspace(context.workspace_dir, context.baseline, resolved.decisions, resolved.built.targetNodes, resolved.built.nextState.allowed_image_kinds);
         return {
-          ...next('specialized-generating', built.plan.agent_prompt, compactionInstructions(built.nextState.phase_label)),
-          files: built.stageFiles,
+          ...next('specialized-generating', resolved.built.plan.agent_prompt, compactionInstructions(resolved.built.nextState.phase_label)),
+          files: resolved.built.stageFiles,
         };
       }
-      specialized.save({ ...specializedState, status: 'completed', schedule_state: nextScheduleState, remaining_closed_tasks: [] });
+      if (resolved.mode === 'open-ai') {
+        specialized.save({
+          status: 'waiting',
+          schedule_state: resolved.scheduleState,
+          completed_node_ids: resolved.completedNodeIds,
+        });
+        stage = 'generating';
+        initializeContent();
+        return {
+          ...next('generating', generationPrompt(), compactionInstructions('通用技术正文生成')),
+          files: buildImageRuleFiles(imageKinds),
+        };
+      }
+      const updatedDecisions = await mergeCompletedSpecializedTargets(context, resolved.completedNodeIds);
+      specialized.save({ ...specializedState, status: 'completed', schedule_state: resolved.scheduleState, remaining_closed_tasks: [], completed_node_ids: resolved.completedNodeIds });
+      if (updatedDecisions.targets.every(section => section.content_mode === 'priced-boq')) {
+        finishedResult = readContentGenerationResult(context.workspace_dir);
+        return finishLayout(context, finishedResult);
+      }
       return startAudit();
     })();
     if (stage === 'word-adjusting') {
@@ -1190,6 +1414,8 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
         const response = orchestratorService.submitExecutionResult({
           schedule_state: specializedState.schedule_state,
           content_mode: specializedState.active_mode,
+          global_facts_mode: orchestratorContext?.globalFactsMode || 'fabricate',
+          tender_unpriced_boq_markdown: specializedState.active_mode === 'priced-boq' ? (orchestratorContext?.tenderUnpricedBoqMarkdown || '') : '',
           dark_bid_monochrome: specializedState.dark_bid_monochrome,
           bid_requirements_text: orchestratorContext?.bidRequirementsText || '',
           project_overview: orchestratorContext?.projectOverview || '',
@@ -1228,4 +1454,15 @@ async function runContentGenerationAgent({ agentService, aiService, generationOp
   return finishedResult || result.validation_result;
 }
 
-module.exports = { CONTENT_GENERATION_AGENT_TASK_KEY, CONTINUE_PROMPT, wasStagePrompted, BASELINE_GROUPS, listSectionFiles, buildContentGenerationFiles, createContentGenerationTools, runContentGenerationAgent, readContentGenerationResult, inspectSectionArtifact, inspectContentArtifacts, checkSectionHtml };
+// 将最新核验闭合的权威大小写投标总报价幂等写入或替换进全局事实文本末尾。
+function upsertLockedPriceInFactsContent(factsContent, extractedFacts) {
+  if (!extractedFacts?.bid_total_amount) return factsContent;
+  const marker = '## 权威锁定投标总报价';
+  const raw = String(factsContent || '');
+  const idx = raw.indexOf(marker);
+  const base = (idx >= 0 ? raw.slice(0, idx) : raw).trim();
+  const block = `${marker}\n- 投标总报价（小写）：${extractedFacts.bid_total_amount} 元。\n- 投标总报价（大写）：${extractedFacts.bid_total_uppercase}。`;
+  return `${base}\n\n${block}\n`;
+}
+
+module.exports = { CONTENT_GENERATION_AGENT_TASK_KEY, CONTINUE_PROMPT, wasStagePrompted, BASELINE_GROUPS, listSectionFiles, buildContentGenerationFiles, createContentGenerationTools, runContentGenerationAgent, readContentGenerationResult, inspectSectionArtifact, inspectContentArtifacts, checkSectionHtml, upsertLockedPriceInFactsContent };

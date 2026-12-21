@@ -4,7 +4,7 @@ import { AppDialog, AppSwitch, isLibreOfficeRequiredMessage, UploadEmpty, Upload
 import type { ImageModelStatus, OutlineExpansionMode, OutlineMode, OutlineWordControlOptions } from '../../../shared/types';
 import type { ExportTemplateRecord, ExportTemplateScope } from '../../../shared/types/exportFormat';
 import type { KnowledgeBaseIndex, KnowledgeDocument } from '../../knowledge-base/types';
-import type { ContentGenerationOptions, ContentImageQuantity, ContentIllustrationKind, ContentTableRequirement, GlobalFactsMode, TechnicalPlanOriginalPlanFile, TechnicalPlanState } from '../types';
+import type { ContentGenerationOptions, ContentImageQuantity, ContentIllustrationKind, ContentTableRequirement, GlobalFactsMode, TechnicalPlanOriginalPlanFile, TechnicalPlanPricedBoqFile, TechnicalPlanState } from '../types';
 import { normalizeContentGenerationOptions } from '../contentGenerationOptions';
 import { generationSettingsTabs as tabs, type GenerationSettingsTab } from '../generationSettingsTabs';
 import { IMAGE_LAYOUTS, getDefaultImageLayoutShares, resolveImageLayoutShares, type ImageLayoutKey } from '../../../../electron/shared/imageLayout/index.mjs';
@@ -20,6 +20,7 @@ interface GenerationSettingsPageProps {
   activeTab: GenerationSettingsTab;
   onActiveTabChange: (tab: GenerationSettingsTab) => void;
   originalPlanFile: TechnicalPlanOriginalPlanFile | null;
+  pricedBoqFile: TechnicalPlanPricedBoqFile | null;
   outlineMode: OutlineMode;
   businessBlockedByPdf: boolean;
   outlineModeRequiresRegeneration: boolean;
@@ -240,6 +241,7 @@ function GenerationSettingsPage({
   activeTab,
   onActiveTabChange,
   originalPlanFile,
+  pricedBoqFile,
   outlineMode,
   businessBlockedByPdf,
   outlineModeRequiresRegeneration,
@@ -272,6 +274,7 @@ function GenerationSettingsPage({
   onContentGenerationOptionsChange,
 }: GenerationSettingsPageProps) {
   const [originalPlanBusy, setOriginalPlanBusy] = useState(false);
+  const [pricedBoqBusy, setPricedBoqBusy] = useState(false);
   const [outlineModeBusy, setOutlineModeBusy] = useState(false);
   const [outlineExpansionModeBusy, setOutlineExpansionModeBusy] = useState(false);
   const [draftMinimumWords, setDraftMinimumWords] = useState(formatWordCountDraft(outlineWordControlOptions.minimumWords));
@@ -299,6 +302,7 @@ function GenerationSettingsPage({
   const [contentOptionsBusy, setContentOptionsBusy] = useState(false);
   const [previewImage, setPreviewImage] = useState<{ src: string; alt: string } | null>(null);
   const [removeDialogOpen, setRemoveDialogOpen] = useState(false);
+  const [removePricedBoqDialogOpen, setRemovePricedBoqDialogOpen] = useState(false);
   const { showToast } = useToast();
   const { showDocumentParseNotice } = useDocumentParseNotice();
   const activeTabLabel = tabs.find((tab) => tab.id === activeTab)?.label || '';
@@ -329,7 +333,11 @@ function GenerationSettingsPage({
   // 页签第二行“功能词·当前值”只读取已保存配置，输入中的草稿不提前展示。
   const tabSummaries: Record<GenerationSettingsTab, string> = {
     content: `范围·${outlineModeSummaryLabels[outlineMode]}`,
-    'existing-plan': `原方案·${originalPlanFile ? '已上传' : '未上传'}`,
+    'existing-plan': originalPlanFile && pricedBoqFile
+      ? '已上传·2份'
+      : pricedBoqFile
+        ? '清单·已上传'
+        : `原方案·${originalPlanFile ? '已上传' : '未上传'}`,
     knowledge: `参考·${referenceKnowledgeDocumentIds.length ? `${referenceKnowledgeDocumentIds.length}个` : '未选'}`,
     length: `字数·${formatWordRangeSummary(outlineWordControlOptions)}`,
     illustration: `配图·${currentContentGenerationOptions.imageQuantity > 0 ? `${currentContentGenerationOptions.imageQuantity}%` : '无'}`,
@@ -452,6 +460,59 @@ function GenerationSettingsPage({
       showToast(error instanceof Error ? error.message : '移除已有方案失败', 'error');
     } finally {
       setOriginalPlanBusy(false);
+    }
+  };
+
+  // 导入或替换投标人已标价工程量清单（PDF / DOCX / DOC）。
+  const importPricedBoq = async (filePaths?: string[]) => {
+    if (generationConfigLocked) return;
+    try {
+      setPricedBoqBusy(true);
+      const result = await window.yibiao?.technicalPlan.importPricedBoqDocument(filePaths);
+      if (!result?.success) {
+        const message = result?.message || '未导入文件';
+        if (isLibreOfficeRequiredMessage(message)) {
+          showDocumentParseNotice(message);
+          return;
+        }
+        showToast(message, message === '已取消选择' ? 'info' : 'error');
+        return;
+      }
+      if (!result.markdown) {
+        showToast('已标价工程量清单解析结果为空', 'error');
+        return;
+      }
+      onOriginalPlanChanged(await window.yibiao!.technicalPlan.loadState());
+      showToast(result.message || '已标价工程量清单已导入', 'success');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '已标价工程量清单解析失败';
+      if (isLibreOfficeRequiredMessage(message)) {
+        showDocumentParseNotice(message);
+        return;
+      }
+      showToast(message, 'error');
+    } finally {
+      setPricedBoqBusy(false);
+    }
+  };
+
+  // 移除已上传的已标价工程量清单。
+  const removePricedBoq = async () => {
+    if (generationConfigLocked) return;
+    try {
+      setPricedBoqBusy(true);
+      const result = await window.yibiao!.technicalPlan.removePricedBoqDocument();
+      if (!result.success) {
+        showToast(result.message || '移除已标价工程量清单失败', 'error');
+        return;
+      }
+      onOriginalPlanChanged(await window.yibiao!.technicalPlan.loadState());
+      setRemovePricedBoqDialogOpen(false);
+      showToast(result.message || '已移除已标价工程量清单', 'success');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '移除已标价工程量清单失败', 'error');
+    } finally {
+      setPricedBoqBusy(false);
     }
   };
 
@@ -950,6 +1011,35 @@ function GenerationSettingsPage({
                   </div>
                 </section>
               )}
+              <UploadRow
+                title="已标价工程量清单"
+                className="generation-settings-existing-upload"
+                actions={(
+                  <button type="button" className="primary-action" onClick={() => void importPricedBoq()} disabled={generationConfigLocked || pricedBoqBusy}>
+                    {pricedBoqBusy ? '处理中...' : pricedBoqFile ? '替换' : '上传'}
+                  </button>
+                )}
+                onDropFiles={(files) => {
+                  const paths = resolveDroppedFilePaths(files);
+                  if (paths.length) void importPricedBoq(paths);
+                }}
+                dropDisabled={generationConfigLocked || pricedBoqBusy}
+              >
+                {pricedBoqFile ? (
+                  <UploadFilePill
+                    badge={pricedBoqFile.sourceKind === 'pdf' ? 'PDF' : 'DOCX'}
+                    name={pricedBoqFile.fileName}
+                    meta={[pricedBoqFile.parserLabel, `${pricedBoqFile.markdownChars} 字`].filter(Boolean).join(' · ')}
+                    onRemove={() => setRemovePricedBoqDialogOpen(true)}
+                    removeLabel="移除"
+                    removeDisabled={pricedBoqBusy}
+                  />
+                ) : (
+                  <UploadEmpty>
+                    <button type="button" className="text-button" onClick={() => void importPricedBoq()} disabled={generationConfigLocked || pricedBoqBusy}>选择已标价工程量清单</button>
+                  </UploadEmpty>
+                )}
+              </UploadRow>
             </div>
           ) : activeTab === 'knowledge' ? (
             renderKnowledgePicker()
@@ -1325,6 +1415,22 @@ function GenerationSettingsPage({
             <button type="button" className="secondary-action" onClick={() => setRemoveDialogOpen(false)} disabled={generationConfigLocked || originalPlanBusy}>取消</button>
             <button type="button" className="danger-action" onClick={() => void removeOriginalPlan()} disabled={generationConfigLocked || originalPlanBusy}>
               {originalPlanBusy ? '正在移除...' : '确认移除'}
+            </button>
+          </>
+        )}
+      />
+
+      <AppDialog
+        open={removePricedBoqDialogOpen}
+        onOpenChange={(open) => !pricedBoqBusy && setRemovePricedBoqDialogOpen(open)}
+        kicker="移除已标价工程量清单"
+        title="确认移除已标价工程量清单"
+        description="移除后后续重新生成时将按当前补全模式处理已标价工程量清单章节。"
+        actions={(
+          <>
+            <button type="button" className="secondary-action" onClick={() => setRemovePricedBoqDialogOpen(false)} disabled={generationConfigLocked || pricedBoqBusy}>取消</button>
+            <button type="button" className="danger-action" onClick={() => void removePricedBoq()} disabled={generationConfigLocked || pricedBoqBusy}>
+              {pricedBoqBusy ? '正在移除...' : '确认移除'}
             </button>
           </>
         )}

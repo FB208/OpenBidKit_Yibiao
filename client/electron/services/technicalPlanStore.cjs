@@ -47,6 +47,9 @@ const bidTemplateBaseRelativePath = path.join('technical-plan', 'bid-template-ba
 // 字段清单中由商务模版填写写入的键，前五者互斥（blank 表示逐行清单表未使用的单元格留空），link 为填写 Agent 声明的联动；失效时一并清除。
 const BID_TEMPLATE_FILL_KEYS = ['value', 'selected', 'image_id', 'unresolved_reason', 'blank', 'link'];
 const originalPlanMarkdownRelativePath = path.join('technical-plan', 'original-plan.md').replace(/\\/g, '/');
+const pricedBoqMarkdownRelativePath = path.join('technical-plan', 'priced-boq.md').replace(/\\/g, '/');
+const pricedBoqPdfRelativePath = path.join('technical-plan', 'priced-boq-source.pdf').replace(/\\/g, '/');
+const pricedBoqDocxRelativePath = path.join('technical-plan', 'priced-boq-source.docx').replace(/\\/g, '/');
 const originalOutlineRuntimeFileName = 'original-outline-runtime.json';
 const appendixSpecsFileName = 'appendix-specs.json';
 const defaultOutlineWordControlOptions = Object.freeze({
@@ -74,6 +77,7 @@ const initialState = {
   tenderFile: null,
   tenderFiles: [],
   originalPlanFile: null,
+  pricedBoqFile: null,
   projectOverview: '',
   techRequirements: '',
   bidAnalysisMode: 'key',
@@ -554,6 +558,9 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
   const rulePageTablesPath = path.join(path.dirname(bidTemplatePath), 'rule-page-tables.json');
   const bidTemplateBasePath = path.join(path.dirname(bidTemplatePath), 'bid-template-base.docx');
   const originalPlanMarkdownPath = getTechnicalPlanOriginalPlanMarkdownPath(app);
+  const pricedBoqMarkdownPath = path.join(path.dirname(originalPlanMarkdownPath), 'priced-boq.md');
+  const pricedBoqPdfPath = path.join(path.dirname(originalPlanMarkdownPath), 'priced-boq-source.pdf');
+  const pricedBoqDocxPath = path.join(path.dirname(originalPlanMarkdownPath), 'priced-boq-source.docx');
   const originalOutlineRuntimePath = path.join(path.dirname(originalPlanMarkdownPath), originalOutlineRuntimeFileName);
   const appendixSpecsPath = path.join(path.dirname(tenderMarkdownPath), appendixSpecsFileName);
   const workspaceDir = path.dirname(path.dirname(tenderMarkdownPath));
@@ -2146,6 +2153,19 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       importedAt: meta.original_plan_imported_at || undefined,
       updatedAt: meta.updated_at,
     } : null;
+    const pricedBoqFile = meta.priced_boq_markdown_path ? {
+      fileName: meta.priced_boq_file_name || '已标价工程量清单',
+      markdownPath: meta.priced_boq_markdown_path,
+      markdownChars: Number(meta.priced_boq_markdown_chars || 0),
+      contentHash: meta.priced_boq_markdown_hash || '',
+      parserLabel: meta.priced_boq_parser_label || undefined,
+      sourcePath: meta.priced_boq_source_path || undefined,
+      sourceKind: meta.priced_boq_source_kind === 'pdf' || meta.priced_boq_source_kind === 'docx'
+        ? meta.priced_boq_source_kind
+        : undefined,
+      importedAt: meta.priced_boq_imported_at || undefined,
+      updatedAt: meta.updated_at,
+    } : null;
     const bidTemplateExists = fs.existsSync(bidTemplatePath) && fs.existsSync(bidTemplateFieldsPath);
 
     return {
@@ -2155,6 +2175,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       tenderFile,
       tenderFiles,
       originalPlanFile,
+      pricedBoqFile,
       projectOverview: bidAnalysisTasks.projectOverview?.status === 'success' ? bidAnalysisTasks.projectOverview.content : '',
       techRequirements: bidAnalysisTasks.techRequirements?.status === 'success' ? bidAnalysisTasks.techRequirements.content : '',
       bidAnalysisMode,
@@ -2749,6 +2770,164 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     return { success: true, message: '已移除原方案' };
   }
 
+  /** 读取已上传的已标价工程量清单解析 Markdown 正文。 */
+  function readPricedBoqMarkdown() {
+    const meta = ensureMetaRow();
+    if (!meta.priced_boq_markdown_path) return '';
+    const fullPath = resolveMarkdownPath(meta.priced_boq_markdown_path);
+    return fs.existsSync(fullPath) ? fs.readFileSync(fullPath, 'utf8') : '';
+  }
+
+  /** 获取已上传的已标价工程量清单原件副本信息（供 PDF 转高清图与 Word 原样合并使用）。 */
+  function getPricedBoqSourceInfo() {
+    const meta = ensureMetaRow();
+    if (!meta.priced_boq_markdown_path || !meta.priced_boq_source_path) return null;
+    const absoluteSourcePath = resolveMarkdownPath(meta.priced_boq_source_path);
+    if (!fs.existsSync(absoluteSourcePath)) return null;
+    return {
+      fileName: meta.priced_boq_file_name || '已标价工程量清单',
+      sourceKind: meta.priced_boq_source_kind === 'pdf' ? 'pdf' : 'docx',
+      relativeSourcePath: meta.priced_boq_source_path,
+      absoluteSourcePath,
+      markdown: readPricedBoqMarkdown(),
+    };
+  }
+
+  /** 变更已上传《已标价工程量清单》时，仅使 priced-boq 小节与商务模版报价回填失效，保留其余已完成正文小节。 */
+  function invalidatePricedBoqAndBusinessFill(wordChanges) {
+    const boqIds = db.prepare("SELECT node_id FROM technical_plan_outline_nodes WHERE content_mode = 'priced-boq'").all()
+      .map(row => row.node_id)
+      .filter(Boolean);
+    if (boqIds.length) {
+      const ts = now();
+      const clearNode = db.prepare("UPDATE technical_plan_outline_nodes SET content = '', updated_at = ? WHERE node_id = ?");
+      const deleteSec = db.prepare('DELETE FROM technical_plan_content_sections WHERE node_id = ?');
+      const deletePlan = db.prepare('DELETE FROM technical_plan_content_plans WHERE node_id = ?');
+      for (const id of boqIds) {
+        clearNode.run(ts, id);
+        deleteSec.run(id);
+        deletePlan.run(id);
+      }
+      stageContentWordRemoval(wordChanges, boqIds);
+      const workspaceDir = agentService.loadPersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY)?.paths.workspaceDir;
+      if (workspaceDir) {
+        for (const id of boqIds) {
+          stageContentFileRemoval(wordChanges, path.join(workspaceDir, '正文', `${encodeURIComponent(id)}.html`));
+        }
+      }
+    }
+    stageBusinessTemplateReset(wordChanges);
+    const runtime = safeJsonParse(readMetaRow().content_generation_runtime_json, null);
+    if (runtime && typeof runtime === 'object') {
+      const { locked_bid_total: _locked, business_fill: _bf, ...rest } = runtime;
+      updateMeta({ content_generation_runtime_json: Object.keys(rest).length ? JSON.stringify(rest) : null });
+    }
+  }
+
+  /** 导入或替换投标人已标价工程量清单（仅支持 .pdf / .docx / .doc）。 */
+  async function importPricedBoqDocument(filePaths) {
+    if (!fileService?.importTechnicalPlanDocument) {
+      throw new Error('文件导入服务尚未初始化');
+    }
+    const result = await fileService.importTechnicalPlanDocument('已标价工程量清单', {
+      filePaths,
+      allowedExtensions: ['.pdf', '.docx', '.doc'],
+      assetScopePrefix: 'technical-plan-priced-boq',
+    });
+    if (!result?.success || !result.file_content) {
+      return {
+        success: false,
+        message: result?.message || '未导入文件',
+        markdown: '',
+      };
+    }
+
+    const doc = result.documents?.[0] || {};
+    const sourcePath = doc.source_path;
+    const ext = path.extname(sourcePath || result.file_name || '').toLowerCase();
+    const markdown = String(result.file_content || '').trim();
+    const fileName = result.file_name || '已标价工程量清单';
+    const parserLabel = result.parser_label || null;
+    const targetDir = path.dirname(pricedBoqMarkdownPath);
+    const tempMdPath = path.join(targetDir, `priced-boq-${Date.now()}.tmp.md`);
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.writeFileSync(tempMdPath, `${markdown}\n`, 'utf-8');
+
+    let sourceKind = 'docx';
+    let targetSourceRelPath = pricedBoqDocxRelativePath;
+    try {
+      if (ext === '.pdf') {
+        sourceKind = 'pdf';
+        targetSourceRelPath = pricedBoqPdfRelativePath;
+        copyFileToWorkspaceSync(sourcePath, pricedBoqPdfPath);
+        if (fs.existsSync(pricedBoqDocxPath)) removeWorkspacePathSync(pricedBoqDocxPath);
+      } else if (ext === '.doc') {
+        const { withLegacyWordDocxFile } = await import('./doc2markdown/convert.mjs');
+        await withLegacyWordDocxFile(sourcePath, async (convertedDocxPath) => {
+          copyFileToWorkspaceSync(convertedDocxPath, pricedBoqDocxPath);
+        });
+        if (fs.existsSync(pricedBoqPdfPath)) removeWorkspacePathSync(pricedBoqPdfPath);
+      } else {
+        copyFileToWorkspaceSync(sourcePath, pricedBoqDocxPath);
+        if (fs.existsSync(pricedBoqPdfPath)) removeWorkspacePathSync(pricedBoqPdfPath);
+      }
+
+      fs.renameSync(tempMdPath, pricedBoqMarkdownPath);
+      const timestamp = now();
+      const transaction = createContentWordTransaction((wordChanges) => {
+        invalidatePricedBoqAndBusinessFill(wordChanges);
+        updateMeta({
+          priced_boq_file_name: fileName,
+          priced_boq_markdown_path: pricedBoqMarkdownRelativePath,
+          priced_boq_markdown_hash: stableHash(markdown),
+          priced_boq_markdown_chars: markdown.length,
+          priced_boq_parser_label: parserLabel || null,
+          priced_boq_source_path: targetSourceRelPath,
+          priced_boq_source_kind: sourceKind,
+          priced_boq_imported_at: timestamp,
+        });
+      });
+      transaction();
+      agentService.deletePersistentTask(BUSINESS_TEMPLATE_FILL_AGENT_TASK_KEY);
+      return {
+        success: true,
+        message: result.message || '已标价工程量清单已导入',
+        markdown,
+      };
+    } catch (error) {
+      if (fs.existsSync(tempMdPath)) fs.rmSync(tempMdPath, { force: true });
+      throw error;
+    }
+  }
+
+  /** 移除已上传的已标价工程量清单文件。 */
+  async function removePricedBoqDocument() {
+    const meta = ensureMetaRow();
+    if (!meta.priced_boq_markdown_path) {
+      return { success: true, message: '当前没有已上传的已标价工程量清单' };
+    }
+    const mdFullPath = resolveMarkdownPath(meta.priced_boq_markdown_path);
+    const transaction = createContentWordTransaction((wordChanges) => {
+      invalidatePricedBoqAndBusinessFill(wordChanges);
+      updateMeta({
+        priced_boq_file_name: null,
+        priced_boq_markdown_path: null,
+        priced_boq_markdown_hash: null,
+        priced_boq_markdown_chars: 0,
+        priced_boq_parser_label: null,
+        priced_boq_source_path: null,
+        priced_boq_source_kind: null,
+        priced_boq_imported_at: null,
+      });
+    });
+    transaction();
+    for (const p of [mdFullPath, pricedBoqPdfPath, pricedBoqDocxPath]) {
+      if (fs.existsSync(p)) removeWorkspacePathSync(p);
+    }
+    agentService.deletePersistentTask(BUSINESS_TEMPLATE_FILL_AGENT_TASK_KEY);
+    return { success: true, message: '已移除已标价工程量清单' };
+  }
+
   function saveTenderMarkdownAndState(markdown, { fileName, parserLabel, message, selectedSection, fallbackToLocal, resetOriginal, sourceFiles }) {
     const nextMarkdown = String(markdown || '').trim();
     if (Array.isArray(sourceFiles)) {
@@ -2873,6 +3052,10 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     removeTenderDocument,
     importOriginalPlanDocument,
     removeOriginalPlanDocument,
+    importPricedBoqDocument,
+    removePricedBoqDocument,
+    readPricedBoqMarkdown,
+    getPricedBoqSourceInfo,
     prepareBidSectionExtraction,
     selectBidSection,
     readTenderMarkdown,
