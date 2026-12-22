@@ -30,7 +30,11 @@ function unknownSectionMessage(id, targets) {
   return `未执行：小节 ID 不属于本轮目标：${id}。${candidates.length ? `ID 开头相同的目标小节：${candidates.join('；')}。` : ''}请从台账“小节目录”原样复制小节 ID 后重新派发。`;
 }
 
-const readDecisions = workspaceDir => JSON.parse(fs.readFileSync(path.join(workspaceDir, '正文编排决策.json'), 'utf8'));
+const readDecisions = workspaceDir => {
+  const auditScopeFile = path.join(workspaceDir, '审计范围.json');
+  if (fs.existsSync(auditScopeFile)) return JSON.parse(fs.readFileSync(auditScopeFile, 'utf8'));
+  return JSON.parse(fs.readFileSync(path.join(workspaceDir, '正文编排决策.json'), 'utf8'));
+};
 
 // 本轮修复结果按小节累积：状态取最近一次派发，改动对比依次追加；新一轮开始时程序清单整体清空。
 function mergeRepairResults(previous, batch) {
@@ -45,19 +49,21 @@ function mergeRepairResults(previous, batch) {
 }
 
 // 审计范围：本轮目标需核对和修复；已上传外部原件与已完成的其他小节只作只读参考，按当前目录顺序排列。
-function auditScope(workspaceDir) {
+function auditScope(workspaceDir, contentBodyDir = workspaceDir) {
   const decisions = readDecisions(workspaceDir);
-  const editableTargets = decisions.targets.filter(section => !section.uploaded_external);
-  const uploadedReferences = decisions.targets
-    .filter(section => section.uploaded_external && fs.existsSync(path.join(workspaceDir, section.file)))
+  const editableTargets = (decisions.targets || []).filter(section => !section.uploaded_external && fs.existsSync(path.join(contentBodyDir, section.file)));
+  const uploadedReferences = (decisions.targets || [])
+    .filter(section => section.uploaded_external && fs.existsSync(path.join(contentBodyDir, section.file)))
     .map(section => ({ ...section, reference: true }));
   const references = [
     ...uploadedReferences,
     ...(decisions.completed_sections || [])
-      .filter(section => fs.existsSync(path.join(workspaceDir, section.file)))
+      .filter(section => fs.existsSync(path.join(contentBodyDir, section.file)))
       .map(section => ({ ...section, reference: true })),
   ];
-  const outlineFile = path.join(workspaceDir, '正文完整目录.json');
+  const outlineFile = fs.existsSync(path.join(workspaceDir, '材料/投标文件目录.json'))
+    ? path.join(workspaceDir, '材料/投标文件目录.json')
+    : path.join(workspaceDir, '正文完整目录.json');
   const order = new Map();
   const visit = items => items.forEach(item => { order.set(item.id, order.size); if (item.children) visit(item.children); });
   if (fs.existsSync(outlineFile)) visit(JSON.parse(fs.readFileSync(outlineFile, 'utf8')).outline || []);
@@ -188,19 +194,24 @@ const reportExtraction = (onActivity, total, items, extra = {}) => onActivity?.(
 
 // 并发核对指定小节并逐节写入台账：成功写入 sections，失败原因记入 failures 交给主 Agent 处理。
 // 暂停时按暂停抛出；服务端连续失败时停止派发剩余小节并抛出，已完成的核对保留。
-async function checkLedgerSections({ aiService, workspaceDir, ledger, pending, total, signal, onActivity, onChecked = () => {} }) {
-  const read = file => fs.readFileSync(path.join(workspaceDir, file), 'utf8');
+async function checkLedgerSections({ aiService, workspaceDir, contentBodyDir = workspaceDir, ledger, pending, total, signal, onActivity, onChecked = () => {} }) {
+  const readBody = file => fs.readFileSync(path.join(contentBodyDir, file), 'utf8');
+  const factsPath = [
+    path.join(workspaceDir, '材料/全局事实设定.md'),
+    path.join(contentBodyDir, '全局事实设定.md'),
+    path.join(workspaceDir, '全局事实设定.md'),
+  ].find(p => fs.existsSync(p));
   const report = (items, extra) => reportExtraction(onActivity, total, items, extra);
   const guard = createAiBatchGuard({ signal });
   const system = buildExtractionSystem();
-  const sharedInput = `全局事实设定（完整内容）：\n${read('全局事实设定.md')}`;
+  const sharedInput = `全局事实设定（完整内容）：\n${factsPath ? fs.readFileSync(factsPath, 'utf8') : '未设定全局事实。'}`;
   ledger.failures ||= {};
   if (pending.length > 1) await warmPromptPrefix({ aiService, messages: sharedPrefixMessages(system, sharedInput), signal: guard.signal, onActivity, logTitle: '一致性核对-公共前缀预热', label: '一致性核对公共材料' });
   const results = await Promise.allSettled(pending.map(async section => {
     try {
       guard.signal.throwIfAborted();
       report([{ id: section.id, status: 'running' }]);
-      const html = read(section.file);
+      const html = readBody(section.file);
       const blocks = auditBlocks(html);
       const ids = new Set(blocks.flatMap(block => block.ids));
       // 核对输入使用程序分配的段落编号，模型无从改写不规范的原始 ID；返回时换回真实 ID，无法对应的置空。
@@ -254,16 +265,16 @@ async function checkLedgerSections({ aiService, workspaceDir, ledger, pending, t
 // 各小节并发核对并落盘，暂停后只补未完成的小节；程序步骤不经过主会话模型。
 // 个别小节核对失败不中断审计，失败原因写入台账交给主 Agent；服务端连续失败时报错，继续后只补剩余小节。
 // checkChanges 为 true 时按正文哈希识别已变化的小节并重新核对，未变化的参考小节直接复用上次结果。
-async function extractConsistencyLedger({ aiService, workspaceDir, signal, onActivity, checkChanges = true, onProgress = () => {} }) {
-  const { sections } = auditScope(workspaceDir);
-  const read = file => fs.readFileSync(path.join(workspaceDir, file), 'utf8');
+async function extractConsistencyLedger({ aiService, workspaceDir, contentBodyDir = workspaceDir, signal, onActivity, checkChanges = true, onProgress = () => {} }) {
+  const { sections } = auditScope(workspaceDir, contentBodyDir);
+  const readBody = file => fs.readFileSync(path.join(contentBodyDir, file), 'utf8');
   const stored = readLedger(workspaceDir);
   const ledger = { version: LEDGER_VERSION, sections: {}, failures: {} };
   for (const section of sections) {
     const entry = stored.sections?.[section.id];
     // 参考小节只抽取事实，其结果不能用于同一小节作为本轮目标时。
     if (entry?.version === LEDGER_VERSION && (section.reference || !entry.reference)
-      && (!checkChanges || entry.hash === hashHtml(read(section.file)))) ledger.sections[section.id] = entry;
+      && (!checkChanges || entry.hash === hashHtml(readBody(section.file)))) ledger.sections[section.id] = entry;
   }
   const done = () => sections.filter(section => ledger.sections[section.id]).length;
   const pending = sections.filter(section => !ledger.sections[section.id]);
@@ -273,7 +284,7 @@ async function extractConsistencyLedger({ aiService, workspaceDir, signal, onAct
   reportExtraction(onActivity, sections.length, sections.map(section => ({ id: section.id, status: ledger.sections[section.id] ? 'success' : 'pending' })));
   onProgress(done(), sections.length);
   if (pending.length) {
-    await checkLedgerSections({ aiService, workspaceDir, ledger, pending, total: sections.length, signal, onActivity,
+    await checkLedgerSections({ aiService, workspaceDir, contentBodyDir, ledger, pending, total: sections.length, signal, onActivity,
       onChecked: () => onProgress(done(), sections.length) });
   }
   writeWorkspaceFile(workspaceDir, LEDGER_FILE, buildLedgerMarkdown(sections, ledger));
@@ -283,9 +294,9 @@ async function extractConsistencyLedger({ aiService, workspaceDir, signal, onAct
 }
 
 // 单轮审计：只处理正文前后矛盾和与全局事实冲突；主 Agent 基于台账比对，统一经 repair-sections 修复。
-function buildConsistencyPrompt(state, { hasKnowledgeBase, workspaceDir }) {
+function buildConsistencyPrompt(state, { hasKnowledgeBase, workspaceDir, contentBodyDir = workspaceDir }) {
   if (state.status === 'completed') return '一致性审计已经结束。保留现有正文及结果清单，读取正文生成结果.json并标记 task_complete=true；不要重新审计、修复或调整字数。';
-  const incremental = auditScope(workspaceDir).references.length > 0;
+  const incremental = auditScope(workspaceDir, contentBodyDir).references.length > 0;
   return `现在执行全文一致性审计，一次完成审计和修复，不分轮次。一致性审计只处理两类问题：正文前后矛盾（同一小节内部或不同小节之间），以及正文与全局事实设定冲突。程序已${incremental ? '核对本轮新增小节，并汇总已完成小节的事实作为参考' : '并发核对本轮每个目标小节'}，结果在《${LEDGER_FILE}》：包括小节与全局事实的冲突、小节内部矛盾，以及按类别排列的可核对事实。
 ${incremental ? '本轮为新增小节审计：只审计和修改本轮目标小节；台账中标注“参考·只读”的已完成小节不修改，只作为比对依据。新增小节与参考小节不一致时，修改新增小节，使其与参考小节保持一致。\n' : ''}1. 阅读全局事实设定.md和该台账。台账的阅读方式自行决定，可按类别分段读取，但须覆盖其中全部问题和全部类别的事实；不必逐节通读正文。台账列出“核对失败的小节”时，这些小节的问题和事实未列入台账：先调用 recheck-sections 重新核对（失败原因指向本节 HTML 时可先修正再核对）；仍失败时读取原小节文件自行核对问题和事实，提交结论时在 manually_checked_section_ids 中列出。
 2. 复核台账列出的小节问题，剔除因对象、适用条件或阶段不同而产生的差异；再按类别比对各小节事实，找出同一事实取值不同或说法互相排斥的地方，例如数量、日期、期限、频次、时限、地点、金额、技术参数、编号与名称不一致，或同一事项的责任方互相排斥。需要核实原文时，用 search-sections 按关键词定位具体矛盾所在段落，或定点读取原小节文件；不要逐节通读全部正文，不为寻找近义说法反复检索。
@@ -298,9 +309,9 @@ ${incremental ? '本轮为新增小节审计：只审计和修改本轮目标小
 }
 
 // 汇总本轮尚未完成的修复与核对目标；原本允许记录的 remaining_issues 不新增失败条件。
-function collectConsistencySubmissionIssues(workspaceDir, state) {
+function collectConsistencySubmissionIssues(workspaceDir, state, contentBodyDir = workspaceDir) {
   if (!state.submission) return [];
-  const scope = auditScope(workspaceDir);
+  const scope = auditScope(workspaceDir, contentBodyDir);
   const byId = new Map(scope.sections.map(section => [section.id, section]));
   const issues = (state.failed_sections || []).map(id => {
     const section = byId.get(id);
@@ -339,21 +350,21 @@ function buildConsistencyReminder(state, { workspaceDir }) {
 
 // 空转诊断结论为收尾时由程序结束审计：按正文哈希重新核对改动过或此前未核对成功的小节，台账仍报告的问题如实记为遗留，跨节比对未经确认单独注明。
 // 收尾前登记 program_finalizing 及诊断说明，暂停或失败后续跑先重做收尾，已重新核对的小节按哈希复用。
-async function finalizeConsistencyAudit({ aiService, workspaceDir, signal, onActivity, consistency, protectLedger, acceptedMessages = [], reason = '' }) {
-  const read = file => fs.readFileSync(path.join(workspaceDir, file), 'utf8');
-  const { sections } = auditScope(workspaceDir);
+async function finalizeConsistencyAudit({ aiService, workspaceDir, contentBodyDir = workspaceDir, signal, onActivity, consistency, protectLedger, acceptedMessages = [], reason = '' }) {
+  const readBody = file => fs.readFileSync(path.join(contentBodyDir, file), 'utf8');
+  const { sections } = auditScope(workspaceDir, contentBodyDir);
   const before = consistency.get();
   // 待重新核对数只在首次进入收尾时统计，续跑沿用，避免已核对的小节被漏计。
   const stored = readLedger(workspaceDir);
   const rechecked = before.program_finalizing ? before.program_rechecked_sections || 0 : sections.filter(section => {
     const entry = stored.sections?.[section.id];
-    return !entry || entry.hash !== hashHtml(read(section.file));
+    return !entry || entry.hash !== hashHtml(readBody(section.file));
   }).length;
   const cause = reason ? `（${reason}）` : '';
   const notice = `主 Agent 未提交审计结论，经诊断由程序收尾${cause}，正在重新核对已修改的小节。`;
   consistency.save({ ...before, program_finalizing: true, program_finalize_reason: reason, program_rechecked_sections: rechecked, summary: notice });
   onActivity?.({ message: notice });
-  const ledger = await extractConsistencyLedger({ aiService, workspaceDir, signal, onActivity, checkChanges: true,
+  const ledger = await extractConsistencyLedger({ aiService, workspaceDir, contentBodyDir, signal, onActivity, checkChanges: true,
     onProgress: (completed, total) => consistency.save({ ...consistency.get(), extract_completed: completed, extract_total: total }) });
   signal.throwIfAborted();
   protectLedger();
@@ -374,9 +385,10 @@ async function finalizeConsistencyAudit({ aiService, workspaceDir, signal, onAct
 
 // 主 Agent 检索、重新核对、派发修复及提交结论；子任务失败随持久会话保存。
 // 程序改写台账后调用 protectLedger 重新登记；服务端连续失败时 failTask 结束整个任务，不交回 Agent 反复重试。
-function createContentGenerationConsistencyTools({ agentService, aiService, signal, activity, inspectSection, onActivity, consistency, protectLedger = () => {}, failTask = () => {} }, { Type, workspaceDir }) {
+function createContentGenerationConsistencyTools({ agentService, aiService, signal, activity, inspectSection, expectedImages, onActivity, consistency, protectLedger = () => {}, failTask = () => {}, contentBodyDir }, { Type, workspaceDir }) {
+  const bodyDir = contentBodyDir || workspaceDir;
   const result = details => ({ content: [{ type: 'text', text: JSON.stringify(details) }], details });
-  const read = file => fs.readFileSync(path.join(workspaceDir, file), 'utf8');
+  const read = file => fs.readFileSync(path.join(bodyDir, file), 'utf8');
   function requireAuditing() {
     const state = consistency.get();
     if (!state || state.status !== 'running') throw new Error('当前不在可修复的一致性审计阶段');
@@ -394,7 +406,7 @@ function createContentGenerationConsistencyTools({ agentService, aiService, sign
       const keywords = params.keywords.map(keyword => keyword.toLowerCase());
       const matches = [];
       let total = 0;
-      for (const section of auditScope(workspaceDir).sections) {
+      for (const section of auditScope(workspaceDir, bodyDir).sections) {
         if (scope && !scope.has(section.id)) continue;
         for (const block of auditBlocks(read(section.file))) {
           const lower = block.text.toLowerCase();
@@ -419,7 +431,7 @@ function createContentGenerationConsistencyTools({ agentService, aiService, sign
     }, { additionalProperties: false }),
     async execute(_callId, params, toolSignal) {
       requireAuditing();
-      const { sections } = auditScope(workspaceDir);
+      const { sections } = auditScope(workspaceDir, bodyDir);
       const byId = new Map(sections.map(section => [section.id, section]));
       const ledger = readLedger(workspaceDir);
       ledger.failures ||= {};
@@ -432,7 +444,7 @@ function createContentGenerationConsistencyTools({ agentService, aiService, sign
       }
       try {
         if (pending.length) {
-          await checkLedgerSections({ aiService, workspaceDir, ledger, pending, total: sections.length, signal: AbortSignal.any([signal, toolSignal].filter(Boolean)), onActivity });
+          await checkLedgerSections({ aiService, workspaceDir, contentBodyDir: bodyDir, ledger, pending, total: sections.length, signal: AbortSignal.any([signal, toolSignal].filter(Boolean)), onActivity });
         }
       } catch (error) {
         if (error?.code === AI_UPSTREAM_UNAVAILABLE) failTask(error);
@@ -456,7 +468,7 @@ function createContentGenerationConsistencyTools({ agentService, aiService, sign
       requireAuditing();
       const params = readTaskFile(workspaceDir, 'repair');
       // 注册工具时编排尚未完成，实际修复时才读取最终目标；参考小节只读。
-      const { targets: targetList, references } = auditScope(workspaceDir);
+      const { targets: targetList, references } = auditScope(workspaceDir, bodyDir);
       const targets = new Map(targetList.map(section => [section.id, section]));
       const referenceIds = new Set(references.map(section => section.id));
       const rules = params.rules?.trim() || '';
@@ -483,7 +495,7 @@ function createContentGenerationConsistencyTools({ agentService, aiService, sign
       // 先登记待完成项，取消或中断恢复后仍需处理；并发批次只增删本批小节，基于最新状态更新。
       const registered = consistency.get();
       consistency.save({ ...registered, failed_sections: [...new Set([...(registered.failed_sections || []), ...ids])] });
-      const { results: edited, restored } = jobs.length ? await editContentSections({ jobs, targets, workspaceDir, agentService, signal, toolSignal, activity, inspectSection,
+      const { results: edited, restored } = jobs.length ? await editContentSections({ jobs, targets, workspaceDir, contentBodyDir: bodyDir, agentService, signal, toolSignal, activity, inspectSection, expectedImages,
         onActivity: (event) => {
           // 保留原有业务进度和日志更新。
           onActivity?.(event);

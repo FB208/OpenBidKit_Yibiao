@@ -22,6 +22,7 @@ interface BidAnalysisPageProps {
   bidSectionExtractionStatus: BidSectionExtractionStatus;
   bidSectionExtractionError?: string;
   selectedSectionTitle?: string;
+  darkBidMode?: 'bright' | 'dark' | null;
   tasks: BidAnalysisTasks;
   task?: BackgroundTaskState;
   progress: number;
@@ -223,6 +224,7 @@ function BidAnalysisPage({
   bidSectionExtractionStatus,
   bidSectionExtractionError,
   selectedSectionTitle,
+  darkBidMode,
   tasks,
   task,
   progress,
@@ -536,9 +538,16 @@ function BidAnalysisPage({
           <strong>招标文件解析</strong>
           <p>并发解析招标文件，全部选中解析项结束后进入目录生成。</p>
         </div>
-        <div className="bid-analysis-config-chip" title="当前解析配置">
-          <span>{configLabel}</span>
-          <small>{selectedTasks.length} 项</small>
+        <div className="bid-analysis-command-badges">
+          {darkBidMode && (
+            <span className={`bid-analysis-dark-badge is-${darkBidMode}`}>
+              {darkBidMode === 'dark' ? '暗标' : '明标'}
+            </span>
+          )}
+          <div className="bid-analysis-config-chip" title="当前解析配置">
+            <span>{configLabel}</span>
+            <small>{selectedTasks.length} 项</small>
+          </div>
         </div>
         <div className="bid-analysis-command-actions">
           <button

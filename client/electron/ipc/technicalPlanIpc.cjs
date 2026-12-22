@@ -1,6 +1,6 @@
 const { ipcMain, shell } = require('electron');
-const { previewContentSection } = require('../services/contentGenerationOutput.cjs');
-const { previewBusinessChapter } = require('../services/businessTemplateFillTask.cjs');
+const { previewContentSection } = require('../services/contentTools/openxmlHtmlDocxConverterTool.cjs');
+const { previewBusinessChapter } = require('../services/contentTools/openxmlBusinessTemplateTool.cjs');
 const { inspectBidTemplate } = require('../services/bidTemplateExtractionTask.cjs');
 const { BID_DOCUMENT_ADJUSTMENT_KEY } = require('../services/bidDocumentAdjustmentContext.cjs');
 

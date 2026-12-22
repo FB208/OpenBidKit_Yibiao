@@ -917,6 +917,7 @@ export interface YibiaoBridge {
     startBidAnalysis: (payload: BidAnalysisStartRequest) => Promise<BidAnalysisLaunchResult>;
     cancelPendingBidAnalysis: () => Promise<void>;
     startOutlineGeneration: (payload: unknown) => Promise<unknown>;
+    startOutlineNodeClassification: () => Promise<unknown>;
     confirmBusinessFillReview: (payload: { taskId: string } & BusinessFillReviewSubmission) => Promise<{ success: boolean }>;
     suppressBusinessFillReviewAutoConfirmation: (payload: { taskId: string }) => Promise<{ success: boolean }>;
     startBidTemplateExtraction: () => Promise<unknown>;

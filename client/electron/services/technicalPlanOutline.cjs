@@ -1,5 +1,6 @@
 const { randomUUID } = require('node:crypto');
 
+const UNCLASSIFIED_CONTENT_MODE = 'unclassified';
 const CONTENT_MODE_LABELS = {
   'ai-generate': '通用AI生成',
   'template-fill': '通用模板填写',
@@ -8,8 +9,10 @@ const CONTENT_MODE_LABELS = {
   'rule-page': '规则和页码',
   'directory-generate': '目录生成',
   'manual-fill': '人工填写',
+  [UNCLASSIFIED_CONTENT_MODE]: '待分类',
 };
-const CONTENT_MODES = Object.keys(CONTENT_MODE_LABELS);
+// Agent 目标分类枚举只允许 7 种正式分类，不包含待分类占位态。
+const CONTENT_MODES = Object.keys(CONTENT_MODE_LABELS).filter((mode) => mode !== UNCLASSIFIED_CONTENT_MODE);
 const HTML_BODY_CONTENT_MODES = new Set(['ai-generate', 'engineering-appendix', 'priced-boq']);
 const NODE_ID_PATTERN = '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$';
 
@@ -120,6 +123,7 @@ function buildOutlineInput(outline) {
 }
 
 module.exports = {
+  UNCLASSIFIED_CONTENT_MODE,
   CONTENT_MODE_LABELS,
   CONTENT_MODES,
   HTML_BODY_CONTENT_MODES,

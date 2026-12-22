@@ -91,15 +91,16 @@ function parseConversion(reply, numbers) {
 }
 
 // 程序逐表转换并写回工作区；state 提供 get/save，继续时已转换的表格按原表源码已不在文件中跳过。
-async function removeDataTables({ aiService, workspaceDir, signal, onActivity, state }) {
+async function removeDataTables({ aiService, workspaceDir, contentBodyDir = workspaceDir, targets: explicitTargets, signal, onActivity, state }) {
   let current = state.get();
   const save = next => {
     current = next;
     state.save(current);
   };
-  const decisions = JSON.parse(fs.readFileSync(path.join(workspaceDir, '正文编排决策.json'), 'utf8'));
-  const targets = decisions.targets.filter(section => !section.content_mode || section.content_mode === 'ai-generate');
-  const read = section => fs.readFileSync(path.join(workspaceDir, section.file), 'utf8');
+  const targets = explicitTargets
+    || JSON.parse(fs.readFileSync(path.join(workspaceDir, '正文编排决策.json'), 'utf8')).targets
+      .filter(section => !section.content_mode || section.content_mode === 'ai-generate');
+  const read = section => fs.readFileSync(path.join(contentBodyDir, section.file), 'utf8');
   // 结果不可用的表格不再重试；服务端请求失败的表格在继续时重试。
   const failures = { ...current.failures };
   for (const [key, failure] of Object.entries(failures)) if (failure.retry) delete failures[key];
@@ -136,7 +137,7 @@ async function removeDataTables({ aiService, workspaceDir, signal, onActivity, s
       });
       guard.signal.throwIfAborted();
       // 写回前重读本节：同节其他表格可能已先写回，按原表源码定位后整块替换，其余内容不变。
-      const file = path.join(workspaceDir, job.section.file);
+      const file = path.join(contentBodyDir, job.section.file);
       const html = fs.readFileSync(file, 'utf8');
       const start = html.indexOf(job.table.source);
       if (start < 0) throw new Error('原表格在转换期间已变化，未写回');
@@ -160,7 +161,7 @@ async function removeDataTables({ aiService, workspaceDir, signal, onActivity, s
       settle(job, 'error');
     },
   });
-  const summary = summarizeTableCleanup(workspaceDir, current);
+  const summary = summarizeTableCleanup(workspaceDir, current, undefined, { contentBodyDir, targets });
   save({ ...current, ...summary, submission: {} });
   report([], { label: `去表格：转换 ${summary.completed_section_ids.length} 节${summary.remaining.length ? `，${summary.remaining.length} 节保留表格` : ''}`, done: true });
   return current;
@@ -168,12 +169,14 @@ async function removeDataTables({ aiService, workspaceDir, signal, onActivity, s
 
 // 按文件复查去表格结果：没有数据表格的小节完成，仍有表格的小节连同原因记为遗留，后续提交校验据此放行。
 // 扫描全部目标小节，工具未运行（section_ids 为空）时也能找出全部剩余表格；未记录失败原因的表格使用 fallbackReason。
-function summarizeTableCleanup(workspaceDir, state, fallbackReason = '转换未完成') {
-  const decisions = JSON.parse(fs.readFileSync(path.join(workspaceDir, '正文编排决策.json'), 'utf8'));
+function summarizeTableCleanup(workspaceDir, state, fallbackReason = '转换未完成', { contentBodyDir = workspaceDir, targets: explicitTargets } = {}) {
+  const targets = explicitTargets
+    || JSON.parse(fs.readFileSync(path.join(workspaceDir, '正文编排决策.json'), 'utf8')).targets
+      .filter(item => !item.content_mode || item.content_mode === 'ai-generate');
   const remaining = [];
   const completed = [];
-  for (const section of decisions.targets.filter(item => !item.content_mode || item.content_mode === 'ai-generate')) {
-    const { tables, skipped } = scanTables(fs.readFileSync(path.join(workspaceDir, section.file), 'utf8'));
+  for (const section of targets) {
+    const { tables, skipped } = scanTables(fs.readFileSync(path.join(contentBodyDir, section.file), 'utf8'));
     if (!tables.length && !skipped.length) {
       if (state.section_ids.includes(section.id)) completed.push(section.id);
       continue;

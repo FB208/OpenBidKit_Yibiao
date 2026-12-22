@@ -10,9 +10,7 @@ const {
   TEMPLATE_EXTRACTION_AGENT_TASK_KEY,
 } = require('./outlineGenerationAgentV2Config.cjs');
 const { GLOBAL_FACTS_AGENT_TASK_KEY } = require('./globalFactsAgentV2Config.cjs');
-const { ORIGINAL_RESTORATION_AGENT_TASK_KEY } = require('./originalPlanRestorationAgentConfig.cjs');
-const { BUSINESS_TEMPLATE_FILL_AGENT_TASK_KEY, RULE_PAGE_AGENT_TASK_KEY } = require('./businessTemplateFillAgentConfig.cjs');
-const { CONTENT_GENERATION_AGENT_TASK_KEY } = require('./contentGenerationAgent.cjs');
+const { isContentTaskKey } = require('./contentTools/agentSessionRuntimeTool.cjs');
 const { FEASIBILITY_OUTLINE_AGENT_TASK_KEY } = require('./feasibilityOutlineAgentConfig.cjs');
 const { BLIND_CHECK_AGENT_TASK_KEY } = require('./blindCheckAgent.cjs');
 const { BID_DOCUMENT_ADJUSTMENT_KEY } = require('./bidDocumentAdjustmentContext.cjs');
@@ -23,10 +21,6 @@ const PERSISTENT_AGENT_TASK_KEYS = [
   OUTLINE_AGENT_TASK_KEY,
   TEMPLATE_EXTRACTION_AGENT_TASK_KEY,
   GLOBAL_FACTS_AGENT_TASK_KEY,
-  ORIGINAL_RESTORATION_AGENT_TASK_KEY,
-  CONTENT_GENERATION_AGENT_TASK_KEY,
-  BUSINESS_TEMPLATE_FILL_AGENT_TASK_KEY,
-  RULE_PAGE_AGENT_TASK_KEY,
   FEASIBILITY_OUTLINE_AGENT_TASK_KEY,
   // 暗标 AI 修复续接检查时的复核会话，只在换文件、移除和重置时删除。
   BLIND_CHECK_AGENT_TASK_KEY,
@@ -41,21 +35,23 @@ function removePath(targetPath) {
   fs.rmSync(targetPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 
-function clearDirectoryExcept(directory, retainedNames) {
+// 清空指定目录但保留精确白名单或命中前缀谓词的子项。
+function clearDirectoryExcept(directory, retainedNames, retainPredicate) {
   if (!fs.existsSync(directory)) return;
   const retained = new Set(retainedNames);
   for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-    if (retained.has(entry.name)) continue;
+    if (retained.has(entry.name) || (typeof retainPredicate === 'function' && retainPredicate(entry.name))) continue;
     removePath(path.join(directory, entry.name));
   }
 }
 
-// 每次启动清理异常关闭遗留的普通 Pi 任务归档。
+// 每次启动清理异常关闭遗留的普通 Pi 任务归档（保留所有 technical-plan-content:* 正文持久会话）。
 function clearStalePiTaskArchives(app) {
   try {
     clearDirectoryExcept(
       path.join(getAgentRuntimeDir(app), 'pi', 'tasks'),
       PERSISTENT_AGENT_TASK_KEYS,
+      isContentTaskKey,
     );
   } catch (error) {
     console.warn('[storage-cleanup] 清理普通 Pi 任务归档失败', error?.message || String(error));
@@ -129,6 +125,7 @@ function runHistoricalStorageCleanup({ app, db, configStore, onStatus }) {
   run('清理普通 Pi 任务归档', () => clearDirectoryExcept(
     path.join(agentRuntimeDir, 'pi', 'tasks'),
     PERSISTENT_AGENT_TASK_KEYS,
+    isContentTaskKey,
   ));
   run('清理旧 Agent 缓存', () => removePath(path.join(userDataDir, 'agent-cache')));
   run('清理废弃工作区状态', () => {

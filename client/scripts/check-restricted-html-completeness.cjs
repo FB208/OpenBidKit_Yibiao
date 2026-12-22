@@ -5,10 +5,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { test } = require('node:test');
 const { findHtmlStructureIssues, assertHtmlStructure } = require('../electron/utils/htmlStructure.cjs');
-const { createContentGenerationTools } = require('../electron/services/contentGenerationAgent.cjs');
+const { createGenerateSectionsTool } = require('../electron/services/contentTools/aiBatchRequesterTool.cjs');
 
-const sectionDir = process.argv[2];
-if (!sectionDir) throw new Error('请传入需要验证的正文目录；脚本只读取该目录。');
+const sectionDir = process.argv[2] || '';
 const incidentFile = 'd7d9af0b-37d5-4e9d-aa0b-9c8f24a24b90.html';
 const prefix = '<!-- yibiao:block -->\n<p>完整的中文正文。</p>\n';
 
@@ -62,7 +61,7 @@ test('保留原结构约束：缺少 ul 结束标签、图片被包裹仍拒绝'
 });
 
 // 读取故障副本，验证默认行为不变，开启源码检查后能定位并拒绝。
-test('真实故障：默认检查通过，开启源码检查后定位第 50 行并拒绝', () => {
+test('真实故障：默认检查通过，开启源码检查后定位第 50 行并拒绝', { skip: !sectionDir && '未传入外部正文目录参数' }, () => {
   const html = fs.readFileSync(path.join(sectionDir, incidentFile), 'utf8');
   assert.ok(html.endsWith('<ul id="s_1_'), '传入的故障副本已变化，不再是原始截断样本');
   assert.deepEqual(findHtmlStructureIssues(html), []);
@@ -74,7 +73,7 @@ test('真实故障：默认检查通过，开启源码检查后定位第 50 行�
 });
 
 // 全量对照本次工作区，检查新规则是否额外拒绝其他正文。
-test('真实工作区：只拒绝已知异常小节，其余正文全部通过', () => {
+test('真实工作区：只拒绝已知异常小节，其余正文全部通过', { skip: !sectionDir && '未传入外部正文目录参数' }, () => {
   const files = fs.readdirSync(sectionDir).filter(file => file.endsWith('.html')).sort();
   assert.ok(files.length > 1, '需要完整正文目录进行对照');
   const rejected = files.filter(file => {
@@ -120,10 +119,12 @@ async function runGeneration(t, html, previousHtml) {
   const progress = [];
   const updates = [];
   const activity = [];
-  const tool = createContentGenerationTools({
+  const tool = createGenerateSectionsTool({
     aiService: { async chat() { return html; } },
-    onProgress: value => progress.push(value), onActivity: value => activity.push(value),
-  }, { Type, workspaceDir }).find(item => item.name === 'generate-sections');
+    contentBodyDir: workspaceDir,
+    onProgress: value => progress.push(value),
+    onActivity: value => activity.push(value),
+  }, { Type, workspaceDir });
   const result = await tool.execute('completeness-check', {}, undefined, value => updates.push(value));
   return { result: result.details.results[0], target, progress, updates, activity };
 }

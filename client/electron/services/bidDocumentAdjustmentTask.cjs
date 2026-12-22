@@ -2,7 +2,8 @@ const { BID_DOCUMENT_ADJUSTMENT_KEY, adjustmentSections, buildAdjustmentContext,
   adjustmentWorkspaceInstructions, buildAdjustmentPrompt, buildSectionRequirement } = require('./bidDocumentAdjustmentContext.cjs');
 const { captureAdjustmentState, synchronizeAdjustment } = require('./bidDocumentAdjustmentSync.cjs');
 const { captureExportFailure, readExportFailure, buildExportRepairRequirement } = require('./bidDocumentExportFailure.cjs');
-const { createContentGenerationImageTools, imageToolNames } = require('./contentGenerationImageTools.cjs');
+const toolRegistry = require('./contentTools/registry.cjs');
+const { imageToolNames } = require('./contentTools/sectionImageListerTool.cjs');
 const { resolveImageKinds } = require('./contentImageKinds.cjs');
 const { NATIVE_AGENT_TOOLS } = require('./agent/agentToolEnvironment.cjs');
 const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
@@ -78,12 +79,20 @@ async function runBidDocumentAdjustmentTask({ app, agentService, aiService, work
       signal: runSignal, max_retries: 0, timeout_ms: 60 * 60 * 1000,
       active_tools: [...NATIVE_AGENT_TOOLS, 'ask-user', 'report-failure', 'json-validation',
         ...(context.bodyDir ? imageToolNames(imageKinds) : [])],
-      create_tools: toolContext => context.bodyDir ? createContentGenerationImageTools({
-        aiService, signal: runSignal, imageKinds, onActivity: activity, resourceWorkspaceDir: context.bodyDir,
-        codingImageOptimization: context.plan.contentGenerationOptions?.codingImageOptimization === true,
-        getSections: () => adjustmentSections(workspaceStore.loadTechnicalPlan().outlineData?.outline).filter(item => isHtmlBodyMode(item.content_mode)),
-        failTask: error => { if (!controller.signal.aborted) controller.abort(error); },
-      }, toolContext) : [],
+      create_tools: toolContext => context.bodyDir ? toolRegistry.createAgentTools(
+        ['section-image-lister', 'section-image-generator', 'local-coding-rerenderer'],
+        {
+          aiService,
+          signal: runSignal,
+          imageKinds,
+          onActivity: activity,
+          contentBodyDir: context.bodyDir,
+          codingImageOptimization: context.plan.contentGenerationOptions?.codingImageOptimization === true,
+          getSections: () => adjustmentSections(workspaceStore.loadTechnicalPlan().outlineData?.outline).filter(item => isHtmlBodyMode(item.content_mode)),
+          failTask: error => { if (!controller.signal.aborted) controller.abort(error); },
+        },
+        toolContext,
+      ) : [],
       onSessionStarted() { markPending(); },
       onActivity: activity,
       async validateOutput() {

@@ -339,6 +339,7 @@ const bridge = {
     startBidAnalysis: (payload) => ipcRenderer.invoke('tasks:start-bid-analysis', payload),
     cancelPendingBidAnalysis: () => ipcRenderer.invoke('tasks:cancel-pending-bid-analysis'),
     startOutlineGeneration: (payload) => ipcRenderer.invoke('tasks:start-outline-generation', payload),
+    startOutlineNodeClassification: () => ipcRenderer.invoke('tasks:start-outline-node-classification'),
     confirmBusinessFillReview: (payload) => ipcRenderer.invoke('tasks:confirm-business-fill-review', payload),
     suppressBusinessFillReviewAutoConfirmation: (payload) => ipcRenderer.invoke('tasks:suppress-business-fill-review-auto-confirmation', payload),
     startBidTemplateExtraction: () => ipcRenderer.invoke('tasks:start-bid-template-extraction'),

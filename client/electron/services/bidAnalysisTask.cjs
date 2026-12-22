@@ -2,6 +2,7 @@ const { buildBidSectionContextHint } = require('../utils/bidSectionContext.cjs')
 const { mergeSegmentedAiResults } = require('../utils/segmentedAiResultMerger.cjs');
 const { splitUserTextByContextLimit } = require('../utils/userTextSplitter.cjs');
 const { warmPromptPrefix } = require('../utils/promptPrefixCache.cjs');
+const { detectBidDarkMode } = require('./bidDarkModeDetection.cjs');
 
 const MARKDOWN_MISSING_RESULT = '未提取到';
 
@@ -386,14 +387,24 @@ async function runBidAnalysisTask({ aiService, workspaceStore, updateTask, check
       contentGenerationPlans: {},
       contentGenerationRuntime: undefined,
       outlineData: null,
+      darkBidMode: null,
+      darkBidSourceHash: null,
     };
     initialEventPatch = {
       technicalPlanPatch: {
         projectOverview: '',
         techRequirements: '',
+        darkBidMode: null,
+        darkBidSourceHash: null,
       },
     };
   }
+  const currentTenderHash = storedPlanForHint.tenderFile?.contentHash || '';
+  const shouldDetectDarkBid = Boolean(currentTenderHash) && (
+    (forceRerun && !requestedTaskIds)
+    || !storedPlanForHint.darkBidMode
+    || storedPlanForHint.darkBidSourceHash !== currentTenderHash
+  );
   checkpointTask(
     { status: 'running', progress: 0, logs: initialLogs },
     initialPartial,
@@ -481,6 +492,41 @@ async function runBidAnalysisTask({ aiService, workspaceStore, updateTask, check
     }
   }
 
+  // 按当前投标范围工作副本哈希核对并执行暗标自动识别。
+  let darkBidDetectionError = null;
+  async function runDarkBidDetectionSafely() {
+    if (!shouldDetectDarkBid) return;
+    try {
+      const detectWork = () => detectBidDarkMode(fileContent, aiService, taskControl?.signal);
+      const darkBidMode = diagnose?.runStep
+        ? await diagnose.runStep({
+          title: '招标文件解析',
+          stage: '暗标识别',
+          goal: '识别当前投标范围招标文件是否包含暗标编制或评审要求',
+          work: detectWork,
+          getReadOnlyPaths: () => {
+            const p = typeof workspaceStore.getTenderMarkdownPath === 'function' ? workspaceStore.getTenderMarkdownPath() : '';
+            return p ? [p] : [];
+          },
+          signal: taskControl?.signal,
+          notify: (message) => updateTask({ status: 'running', progress: doneProgress(currentTasks), logs: [message] }),
+        })
+        : await detectWork();
+      workspaceStore.saveDarkBidDetection({
+        darkBidMode,
+        darkBidSourceHash: currentTenderHash,
+      });
+      const label = darkBidMode === 'dark' ? '暗标' : '明标';
+      checkpointTask(
+        { status: 'running', progress: doneProgress(currentTasks), logs: [`暗标识别结果：${label}`] },
+        {},
+        { technicalPlanPatch: { darkBidMode, darkBidSourceHash: currentTenderHash } },
+      );
+    } catch (error) {
+      darkBidDetectionError = error;
+    }
+  }
+
   // 各解析项共用 system 与招标文件消息，先按段预热这一前缀，再并发全部解析项。
   if (tasksToRun.length > 1) {
     await Promise.all(fileSegments.map((segment, index) => warmPromptPrefix({
@@ -491,7 +537,17 @@ async function runBidAnalysisTask({ aiService, workspaceStore, updateTask, check
       onActivity: ({ message }) => updateTask({ status: 'running', progress: doneProgress(currentTasks), logs: [message] }),
     })));
   }
-  await Promise.all(tasksToRun.map(runOneSafely));
+  await Promise.all([
+    ...tasksToRun.map(runOneSafely),
+    runDarkBidDetectionSafely(),
+  ]);
+
+  if (darkBidDetectionError) {
+    if (taskControl?.signal?.aborted) throw darkBidDetectionError;
+    const message = `暗标识别失败：${darkBidDetectionError.message || '未知错误'}`;
+    checkpointTask({ status: 'error', progress: 100, error: message, logs: [message] });
+    return;
+  }
 
   const missingRequiredTasks = getMissingRequiredTasks(currentTasks);
   if (missingRequiredTasks.length) {

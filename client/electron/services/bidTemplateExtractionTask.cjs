@@ -1,37 +1,42 @@
 const { collectTemplateItems } = require('./outlineFormatExtraction.cjs');
 const { formatProgressTitle } = require('./outlineGenerationTaskV2.cjs');
-const { collectOutlineLeaves, isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
+const { UNCLASSIFIED_CONTENT_MODE, collectOutlineLeaves, isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
 const { runTemplateExtractionTask } = require('./templateExtractionTask.cjs');
 
-// 按当前目录计算应进入投标模版的条目：原文位置按稳定 ID 取自一级目录提取记录，提取规则与目录生成时相同。
+// 按当前目录计算应进入投标模版的条目：关联已知原文位置，并跳过确认在招标原件中无现成格式的节点。
 function collectCurrentTemplateItems(plan) {
   const formatSources = plan.outlineGenerationTask?.stats?.format_sources || {};
+  const noFormatIds = new Set(plan.outlineGenerationTask?.stats?.no_format_node_ids || []);
   const withSources = (items) => (items || []).map((item) => ({
     ...item,
     ...(formatSources[item.id] ? { source: formatSources[item.id] } : {}),
     ...(item.children?.length ? { children: withSources(item.children) } : {}),
   }));
-  return collectTemplateItems(withSources(plan.outlineData?.outline));
+  return collectTemplateItems(withSources(plan.outlineData?.outline))
+    .filter((item) => !noFormatIds.has(item.id));
 }
 
-// “下一步”前核对投标模版：当前非 AI 叶子按提取规则应进入模版却没有对应章节，或填写方式（自动填写、规则和页码）与章节不一致。
-// 技术文件独立成册、没有招标 Word 原件或正文已开始时不检查。
+// “下一步”前核对投标模版：当前非 HTML 正文叶子按提取规则应进入模版却缺少对应章节，或填写方式与章节不一致。
+// 已启用投标文件 AI 调整、技术文件独立成册或没有招标 Word 原件时不检查。
 function inspectBidTemplate(workspaceStore) {
   const plan = workspaceStore.loadTechnicalPlan();
   const result = { added: [], changed: [] };
   const outlineMode = plan.outlineGenerationTask?.stats?.agent?.resume_payload?.outline_mode || plan.outlineMode;
   if (!plan.outlineData?.outline?.length
+    || plan.documentAdjustmentEnabled
     || outlineMode === 'standalone-technical'
-    || !workspaceStore.listTenderSourceDocxRelativePaths().length
-    || plan.contentGenerationTask
-    || plan.contentGenerationRuntime?.generation_started) {
+    || !workspaceStore.listTenderSourceDocxRelativePaths().length) {
     return result;
   }
   const chapters = new Map((workspaceStore.hasBidTemplate() ? workspaceStore.readBidTemplateFields().chapters || [] : [])
     .filter((chapter) => chapter.id)
     .map((chapter) => [chapter.id, chapter]));
   const leaves = new Map(collectOutlineLeaves(plan.outlineData.outline)
-    .filter(({ item }) => !isHtmlBodyMode(item.content_mode) && item.content_mode !== 'directory-generate')
+    .filter(({ item }) => (
+      !isHtmlBodyMode(item.content_mode)
+      && item.content_mode !== 'directory-generate'
+      && item.content_mode !== UNCLASSIFIED_CONTENT_MODE
+    ))
     .map(({ item }) => [item.id, item]));
   for (const item of collectCurrentTemplateItems(plan)) {
     const leaf = leaves.get(item.id);
@@ -51,7 +56,11 @@ async function runBidTemplateExtractionTask({ agentService, aiService, workspace
   let logs = ['开始按当前目录重新提取投标模版'];
   let progress = 5;
   let task = checkpointTask({ status: 'running', progress, logs }, {}, {
-    technicalPlanPatch: { bidTemplateExists: false, bidTemplateChapterIds: [] },
+    technicalPlanPatch: {
+      bidTemplateExists: false,
+      bidTemplateChapterIds: [],
+      contentGenerationRuntime: workspaceStore.readContentGenerationRuntime(),
+    },
   }).task;
 
   function publish(message, nextProgress = progress) {
@@ -87,6 +96,7 @@ async function runBidTemplateExtractionTask({ agentService, aiService, workspace
       bidTemplateChapterIds: bidTemplateExists
         ? (workspaceStore.readBidTemplateFields().chapters || []).map((chapter) => chapter.id).filter(Boolean)
         : [],
+      contentGenerationRuntime: workspaceStore.readContentGenerationRuntime(),
     },
   });
 }

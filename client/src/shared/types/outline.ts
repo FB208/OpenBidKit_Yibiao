@@ -5,7 +5,8 @@ export type OutlineContentMode =
   | 'engineering-appendix'
   | 'rule-page'
   | 'directory-generate'
-  | 'manual-fill';
+  | 'manual-fill'
+  | 'unclassified';
 
 export const OUTLINE_CONTENT_MODE_LABELS: Record<OutlineContentMode, string> = {
   'ai-generate': '通用AI生成',
@@ -15,6 +16,7 @@ export const OUTLINE_CONTENT_MODE_LABELS: Record<OutlineContentMode, string> = {
   'rule-page': '规则和页码',
   'directory-generate': '目录生成',
   'manual-fill': '人工填写',
+  unclassified: '待分类',
 };
 
 export const HTML_BODY_CONTENT_MODES: ReadonlySet<OutlineContentMode> = new Set([

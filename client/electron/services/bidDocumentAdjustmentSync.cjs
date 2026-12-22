@@ -2,11 +2,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { load } = require('cheerio');
-const { adjustmentSections, CONTENT_TASK_KEY } = require('./bidDocumentAdjustmentContext.cjs');
-const { countHtmlWords } = require('./contentGenerationWordTools.cjs');
-const { convertContentSections } = require('./contentGenerationOutput.cjs');
+const { adjustmentSections } = require('./bidDocumentAdjustmentContext.cjs');
+const { countHtmlWords } = require('./contentTools/htmlWordAdjusterTool.cjs');
+const { convertContentSections } = require('./contentTools/openxmlHtmlDocxConverterTool.cjs');
 const { findHtmlStructureIssues } = require('../utils/htmlStructure.cjs');
-const { renderBusinessTemplate, summarizeFillStats, loadBusinessFillScope } = require('./businessTemplateFillTask.cjs');
+const { renderBusinessTemplate, summarizeFillStats, loadBusinessFillScope } = require('./contentTools/openxmlBusinessTemplateTool.cjs');
 const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
 
 // 内容指纹也覆盖图片字节；不保存正式文件的副本。
@@ -25,9 +25,10 @@ function outlineStructureKey(items = [], parent = '') {
 }
 
 // 读取当前正式状态和引用资源，给提交、异常收尾及中断恢复共用。
-function captureAdjustmentState(workspaceStore, agentService) {
+function captureAdjustmentState(workspaceStore) {
   const plan = workspaceStore.loadTechnicalPlan();
-  const bodyDir = agentService.loadPersistentTask(CONTENT_TASK_KEY)?.paths.workspaceDir;
+  const candidateBodyDir = workspaceStore.getContentBodyDir();
+  const bodyDir = fs.existsSync(candidateBodyDir) ? candidateBodyDir : '';
   const files = {};
   const sections = adjustmentSections(plan.outlineData?.outline);
   for (const section of sections.filter(item => isHtmlBodyMode(item.content_mode))) {

@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { readWordPageAnchors } = require('./contentGenerationLayout.cjs');
+const { readWordPageAnchors } = require('./contentTools/wordLayoutGapMeasurerTool.cjs');
 const { removeTemporaryDir } = require('../utils/forceRemove.cjs');
 
 const TOC_BOOKMARK_PREFIX = '_Toc';

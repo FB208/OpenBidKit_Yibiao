@@ -10,7 +10,7 @@ const {
   normalizeReferenceDocumentIds,
   validateGlobalFactsResponse,
 } = require('./globalFactsTask.cjs');
-const { buildCredentialLibraryInput } = require('./businessTemplateFillTask.cjs');
+const { buildCredentialLibraryInput } = require('./materialCatalog.cjs');
 
 const GLOBAL_FACTS_OUTPUT_FILE = 'global-facts.json';
 const CREDENTIAL_FACTS_FILE = '资信库.json';

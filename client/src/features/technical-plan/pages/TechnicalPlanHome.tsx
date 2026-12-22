@@ -200,6 +200,11 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
   const sortLeaveResolverRef = useRef<((allowed: boolean) => void) | null>(null);
   const outlineWordControlLeaveResolverRef = useRef<((allowed: boolean) => void) | null>(null);
   const bidTemplateMismatchResolverRef = useRef<((choice: BidTemplateMismatchChoice) => void) | null>(null);
+  const pendingOutlineNextRef = useRef<{
+    stage: 'classifying' | 'extracting-template';
+    taskId?: string;
+    targetStep: TechnicalPlanStep;
+  } | null>(null);
   const shownWordControlWarningTaskIdsRef = useRef(new Set<string>());
   const steps = technicalPlanSteps;
   const activeIndex = Math.max(0, steps.indexOf(state.step));
@@ -228,12 +233,17 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
   const isGlobalFactsAdjusting = state.globalFactsAdjustmentTask?.status === 'running' || state.globalFactsAdjustmentTask?.status === 'pausing';
   const contentTaskStatus = state.contentGenerationTask?.status;
   const isBidTemplateExtracting = state.bidTemplateExtractionTask?.status === 'running' || state.bidTemplateExtractionTask?.status === 'pausing';
-  // HTML 正文小节在会话工作区中；已完成记录及生成中保存的进度都需要清空确认。
+  const isOutlineClassifying = state.outlineNodeClassificationTask?.status === 'running' || state.outlineNodeClassificationTask?.status === 'pausing';
+  const hasExistingBusinessOrRuleResults = Boolean(
+    state.contentGenerationRuntime?.business_fill || state.contentGenerationRuntime?.rule_page,
+  );
+  // HTML 正文小节在共享正式产物目录中；已完成记录及生成中保存的进度都需要清空确认。
   const hasGeneratedBody = Boolean(state.contentGenerationTask?.stats?.content?.generation_completed)
     || collectLeafItems(state.outlineData?.outline || []).some(item => isHtmlBodyContentMode(item.content_mode) && (
       state.contentGenerationSections?.[item.id]?.status === 'success'
       || Object.hasOwn(state.contentGenerationRuntime?.section_words || {}, item.id)
       || state.contentGenerationRuntime?.html_output?.word_sections.some(section => section.section_id === item.id)
+      || state.contentGenerationRuntime?.tasks?.some(t => t.outputKind === 'section-html' && t.completedNodeIds?.includes(item.id))
     ));
   // 任一技术方案任务进行中（含正文已暂停）都锁定导出；失败不算进行中，导出时由 Main 跳过未完成小节。
   const exportBlockingTask = ([
@@ -241,6 +251,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
     ['招标文件解析', state.bidAnalysisTask],
     ['目录生成', state.outlineGenerationTask],
     ['目录AI调整', state.outlineAdjustmentTask],
+    ['目录分类识别', state.outlineNodeClassificationTask],
     ['投标模版提取', state.bidTemplateExtractionTask],
     ['规则和页码编制', state.rulePageCompileTask],
     ['全局事实设定', state.globalFactsTask],
@@ -259,7 +270,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
   const isNextDisabled = activeIndex >= steps.length - 1
     || (state.step === 'document-analysis' && !state.tenderFile)
     || (state.step === 'bid-analysis' && !bidAnalysisReady)
-    || (state.step === 'outline-generation' && (!state.outlineData || !state.outlineWordControlSnapshot || isBidTemplateExtracting))
+    || (state.step === 'outline-generation' && (!state.outlineData || !state.outlineWordControlSnapshot || isBidTemplateExtracting || isOutlineClassifying))
     || (state.step === 'global-facts' && (!globalFactsReady || isGlobalFactsAdjusting));
   const nextTooltip = state.step === 'document-analysis' && !state.tenderFile
       ? '上传完招标文件后才能进入下一步'
@@ -281,6 +292,8 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
                     ? '目录生成完成后才能进入全局事实设定'
                     : state.step === 'outline-generation' && !state.outlineWordControlSnapshot
                       ? '当前目录缺少字数控制生效配置，请重新生成目录'
+                    : state.step === 'outline-generation' && isOutlineClassifying
+                      ? '正在自动识别待分类目录节点，请稍候'
                     : state.step === 'outline-generation' && isBidTemplateExtracting
                       ? '投标模版正在重新提取，请等待结束后再进入下一步'
                     : state.step === 'global-facts' && isGlobalFactsAdjusting
@@ -328,10 +341,12 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
 
   const startBidTemplateExtraction = async () => {
     try {
-      await window.yibiao!.tasks.startBidTemplateExtraction();
+      const started = await window.yibiao!.tasks.startBidTemplateExtraction() as BackgroundTaskState | undefined;
       showToast('投标模版提取已在后台启动', 'success');
+      return started;
     } catch (error) {
       showToast(error instanceof Error ? error.message : '启动投标模版提取失败', 'error');
+      return undefined;
     }
   };
 
@@ -439,8 +454,24 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
         showToast('当前目录缺少字数控制生效配置，请重新生成目录后再进入下一步', 'info');
         return;
       }
+      const leaves = collectLeafItems(finalOutlineData?.outline || []);
+      if (leaves.some((item) => item.content_mode === 'unclassified')) {
+        try {
+          const started = await window.yibiao!.tasks.startOutlineNodeClassification() as BackgroundTaskState | undefined;
+          pendingOutlineNextRef.current = {
+            stage: 'classifying',
+            taskId: started?.task_id,
+            targetStep: step,
+          };
+          showToast('存在待分类目录节点，正在自动识别分类', 'info');
+        } catch (error) {
+          pendingOutlineNextRef.current = null;
+          showToast(error instanceof Error ? error.message : '启动目录分类识别失败', 'error');
+        }
+        return;
+      }
       // 整本导出只在一个“目录生成”小节处生成目录。
-      const tocItems = collectLeafItems(finalOutlineData?.outline || []).filter((item) => item.content_mode === 'directory-generate');
+      const tocItems = leaves.filter((item) => item.content_mode === 'directory-generate');
       if (tocItems.length > 1) {
         showToast(`目录中有 ${tocItems.length} 个“目录生成”小节（${tocItems.map((item) => `${item.number} ${item.title}`).join('、')}），整本导出只能生成一个目录，请删除多余的小节或改为其他处理方式`, 'error');
         return;
@@ -456,7 +487,14 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
           const choice = await confirmBidTemplateMismatch(inspection);
           if (choice === 'cancel') return;
           if (choice === 'extract') {
-            await startBidTemplateExtraction();
+            const started = await startBidTemplateExtraction();
+            if (started) {
+              pendingOutlineNextRef.current = {
+                stage: 'extracting-template',
+                taskId: started.task_id,
+                targetStep: 'global-facts',
+              };
+            }
             return;
           }
         }
@@ -527,6 +565,8 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
             bidSectionExtractionStatus: technicalPlan.bidSectionExtractionStatus ?? prev.bidSectionExtractionStatus,
             bidSectionExtractionError: hasOwnField(technicalPlan, 'bidSectionExtractionError') ? technicalPlan.bidSectionExtractionError : prev.bidSectionExtractionError,
             tenderFile: technicalPlan.tenderFile ?? prev.tenderFile,
+            darkBidMode: hasOwnField(technicalPlan, 'darkBidMode') ? (technicalPlan.darkBidMode ?? null) : prev.darkBidMode,
+            darkBidSourceHash: hasOwnField(technicalPlan, 'darkBidSourceHash') ? (technicalPlan.darkBidSourceHash ?? null) : prev.darkBidSourceHash,
             bidAnalysisTask: hasOwnField(technicalPlan, 'bidAnalysisTask') ? trimTaskLogs(technicalPlan.bidAnalysisTask) : prev.bidAnalysisTask,
             bidAnalysisTasks: hasOwnField(technicalPlan, 'bidAnalysisTasks') ? (technicalPlan.bidAnalysisTasks || {}) : prev.bidAnalysisTasks,
             bidAnalysisProgress: technicalPlan.bidAnalysisProgress ?? prev.bidAnalysisProgress,
@@ -564,6 +604,8 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
             bidAnalysisProgress: technicalPlan.bidAnalysisProgress ?? prev.bidAnalysisProgress,
             projectOverview: technicalPlan.projectOverview ?? prev.projectOverview,
             techRequirements: technicalPlan.techRequirements ?? prev.techRequirements,
+            darkBidMode: hasOwnField(technicalPlan, 'darkBidMode') ? (technicalPlan.darkBidMode ?? null) : prev.darkBidMode,
+            darkBidSourceHash: hasOwnField(technicalPlan, 'darkBidSourceHash') ? (technicalPlan.darkBidSourceHash ?? null) : prev.darkBidSourceHash,
             outlineGenerationTask: outlineDataReset ? undefined : prev.outlineGenerationTask,
             globalFactsTask: outlineDataReset ? undefined : prev.globalFactsTask,
             globalFactsAdjustmentTask: outlineDataReset ? undefined : prev.globalFactsAdjustmentTask,
@@ -618,12 +660,31 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
           };
         }
 
+        if (taskType === 'outline-node-classification') {
+          const hasOutlineData = hasOwnField(technicalPlan, 'outlineData') || hasOwnField(event, 'outlineData');
+          const patchOutlineData = hasOwnField(technicalPlan, 'outlineData') ? technicalPlan.outlineData : event.outlineData;
+          return {
+            ...prev,
+            outlineNodeClassificationTask: trimTaskLogs(technicalPlan.outlineNodeClassificationTask) || latestTask,
+            outlineData: hasOutlineData ? (patchOutlineData || null) : prev.outlineData,
+            outlineGenerationTask: hasOwnField(technicalPlan, 'outlineGenerationTask')
+              ? trimTaskLogs(technicalPlan.outlineGenerationTask)
+              : prev.outlineGenerationTask,
+            contentGenerationRuntime: hasOwnField(technicalPlan, 'contentGenerationRuntime')
+              ? technicalPlan.contentGenerationRuntime
+              : prev.contentGenerationRuntime,
+          };
+        }
+
         if (taskType === 'bid-template-extraction') {
           return {
             ...prev,
             bidTemplateExtractionTask: trimTaskLogs(technicalPlan.bidTemplateExtractionTask) || latestTask,
             bidTemplateExists: hasOwnField(technicalPlan, 'bidTemplateExists') ? Boolean(technicalPlan.bidTemplateExists) : prev.bidTemplateExists,
             bidTemplateChapterIds: hasOwnField(technicalPlan, 'bidTemplateChapterIds') ? technicalPlan.bidTemplateChapterIds : prev.bidTemplateChapterIds,
+            contentGenerationRuntime: hasOwnField(technicalPlan, 'contentGenerationRuntime')
+              ? technicalPlan.contentGenerationRuntime
+              : prev.contentGenerationRuntime,
           };
         }
 
@@ -733,6 +794,42 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
       setExportTemplatesLoading(false);
     }
   }, [showToast]);
+
+  useEffect(() => {
+    const pending = pendingOutlineNextRef.current;
+    if (!pending) return;
+    if (state.step !== 'outline-generation') {
+      pendingOutlineNextRef.current = null;
+      return;
+    }
+
+    if (pending.stage === 'classifying') {
+      const classificationTask = state.outlineNodeClassificationTask;
+      if (!classificationTask || (pending.taskId && classificationTask.task_id !== pending.taskId)) return;
+      if (classificationTask.status === 'error') {
+        pendingOutlineNextRef.current = null;
+        showToast(classificationTask.error || '目录分类识别失败', 'error');
+      } else if (classificationTask.status === 'success') {
+        pendingOutlineNextRef.current = null;
+        void switchStep(pending.targetStep);
+      }
+      return;
+    }
+
+    if (pending.stage === 'extracting-template') {
+      const extractionTask = state.bidTemplateExtractionTask;
+      if (!extractionTask || (pending.taskId && extractionTask.task_id !== pending.taskId)) return;
+      if (extractionTask.status === 'error') {
+        pendingOutlineNextRef.current = null;
+      } else if (extractionTask.status === 'success') {
+        pendingOutlineNextRef.current = null;
+        setState((prev) => ({ ...prev, step: pending.targetStep }));
+        window.yibiao?.technicalPlan.updateStep(pending.targetStep).catch((error) => {
+          showToast(error instanceof Error ? error.message : '保存技术方案步骤失败', 'error');
+        });
+      }
+    }
+  });
 
   useEffect(() => {
     if (state.step === 'generation-settings') void loadExportTemplates();
@@ -986,7 +1083,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
   const isAiAdjusting = isDocumentAiStep ? isDocumentAdjusting : isFactsAiStep ? isGlobalFactsAdjusting : isOutlineAdjusting;
   const aiAdjustDisabled = isDocumentAiStep ? !state.outlineData || Boolean(exportBlockingTask) || isExporting : isFactsAiStep
     ? !state.globalFacts.length || isGlobalFactsGenerating || isGlobalFactsAdjusting
-    : !state.outlineData || !state.outlineWordControlSnapshot || isOutlineGenerating || isOutlineAdjusting || isBidTemplateExtracting;
+    : !state.outlineData || !state.outlineWordControlSnapshot || isOutlineGenerating || isOutlineAdjusting || isBidTemplateExtracting || isOutlineClassifying;
   const documentAdjustmentEnabled = Boolean(state.documentAdjustmentEnabled);
   const aiAdjustTooltip = isDocumentAiStep ? (isDocumentAdjusting ? 'AI 正在调整投标文件' : documentAdjustmentEnabled ? '通过桌宠 AI 对话调整投标文件' : '启用 AI 调整后，通过桌宠 AI 对话调整投标文件') : isFactsAiStep
     ? (isGlobalFactsAdjusting
@@ -996,6 +1093,8 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
         : '通过桌宠 AI 对话调整当前全局事实')
     : (isOutlineAdjusting
       ? 'AI 正在按要求调整目录，请稍候'
+      : isOutlineClassifying
+        ? '正在自动识别待分类目录节点，请等待结束后再调整目录'
       : isBidTemplateExtracting
         ? '投标模版正在重新提取，请等待结束后再调整目录'
       : isOutlineGenerating || !state.outlineData
@@ -1283,6 +1382,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
           bidSectionExtractionStatus={state.bidSectionExtractionStatus}
           bidSectionExtractionError={state.bidSectionExtractionError}
           selectedSectionTitle={state.tenderFile?.selectedSectionTitle}
+          darkBidMode={state.darkBidMode}
           tasks={state.bidAnalysisTasks}
           task={state.bidAnalysisTask}
           progress={state.bidAnalysisProgress}
@@ -1309,6 +1409,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
           contentTaskStatus={state.contentGenerationTask?.status}
           aiAdjustmentRunning={isOutlineAdjusting}
           templateExtractionTask={state.bidTemplateExtractionTask}
+          classificationTask={state.outlineNodeClassificationTask}
           rulePageCompileTask={state.rulePageCompileTask}
           onOutlineSaved={saveOutline}
           onSortGuardChange={(guard) => {
@@ -1339,6 +1440,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
           stepNumber={activeStepNumber}
           hasOriginalPlan={Boolean(state.originalPlanFile?.markdownPath)}
           hasPricedBoq={Boolean(state.pricedBoqFile)}
+          pricedBoqSourceKind={state.pricedBoqFile?.sourceKind}
           originalPlanContentHash={state.originalPlanFile?.contentHash}
           outlineWordControlSnapshot={state.outlineWordControlSnapshot}
           outlineData={state.outlineData}
@@ -1474,7 +1576,9 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
         onOpenChange={(open) => !open && resolveBidTemplateMismatch('cancel')}
         kicker="投标模版"
         title="目录与投标模版不一致"
-        description="当前投标模版中没有这些章节或填写方式不符，是否重新提取投标模版？重新提取会替换现有模版，耗时数分钟。"
+        description={hasExistingBusinessOrRuleResults
+          ? '目录中的商务或规则章节已变更，重新提取投标模版将清空已生成的商务模版填写与规则和页码结果（已有技术正文不受影响），是否重新提取？'
+          : '当前投标模版中没有这些章节或填写方式不符，是否重新提取投标模版？重新提取会替换现有模版，耗时数分钟。'}
         cardClassName="bid-template-mismatch-card"
         actions={(
           <>

@@ -1,11 +1,13 @@
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const cheerio = require('cheerio');
-const { CONTENT_GENERATION_AGENT_TASK_KEY } = require('./contentGenerationAgent.cjs');
 const { TASK_DIAGNOSED_FAILURE_CODE } = require('./pi/piStallDiagnosis.cjs');
 const { findHtmlStructureIssues, repairHtmlStructure, closeOpenTemplates, ownImages } = require('../utils/htmlStructure.cjs');
 const { collectOutlineLeaves, findOutlineNode } = require('./technicalPlanOutline.cjs');
+
+const LEGACY_CONTENT_AGENT_TASK_KEY = 'technical-plan-content-generation';
 
 // 转换副本：结构完整的正文原样使用；有结构问题时按整本导出的规则修复副本（含补齐提示词结束标签），源 HTML 不回写。
 function convertibleHtml(html) {
@@ -27,7 +29,7 @@ function scanGeneratedSections(workspaceDir, targets) {
 }
 
 // 每次读取最新正文生成独立临时 Word；未完成的配图仅在预览副本中显示占位；已上传外部 Word 清单原件时直接预览原件。
-async function previewContentSection({ sectionId, agentService, openXmlHelperService, workspaceStore }) {
+async function previewContentSection({ sectionId, agentService, openXmlHelperService, workspaceStore, contentBodyDir }) {
   const boqSource = workspaceStore?.getPricedBoqSourceInfo?.();
   if (boqSource?.sourceKind === 'docx' && fs.existsSync(boqSource.absoluteSourcePath)) {
     const node = findOutlineNode(workspaceStore.loadTechnicalPlan()?.outlineData?.outline || [], sectionId);
@@ -35,7 +37,11 @@ async function previewContentSection({ sectionId, agentService, openXmlHelperSer
       return new Uint8Array(fs.readFileSync(boqSource.absoluteSourcePath));
     }
   }
-  const workspaceDir = agentService.loadPersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY)?.paths.workspaceDir;
+  const sharedBodyDir = contentBodyDir || workspaceStore?.getContentBodyDir?.();
+  const sectionRelPath = path.join('正文', `${encodeURIComponent(sectionId)}.html`);
+  const workspaceDir = sharedBodyDir && fs.existsSync(path.join(sharedBodyDir, sectionRelPath))
+    ? sharedBodyDir
+    : (agentService?.loadPersistentTask?.(LEGACY_CONTENT_AGENT_TASK_KEY)?.paths.workspaceDir || sharedBodyDir);
   if (!workspaceDir) return null;
   let body;
   try {
@@ -90,8 +96,9 @@ async function previewContentSection({ sectionId, agentService, openXmlHelperSer
 // 小节 Word 仅转换正文，目录标题由页面显示；只复用已登记成功且仍存在的文件。
 // 转换不做结构校验，有结构问题的旧正文在副本中修复后转换并通过 onStructureRepaired 留痕，源 HTML 不回写。
 // 无法导出的单张图片由助手在原位改为文字提示，通过 onImagesSkipped 留痕，不使本节转换失败。
-async function convertContentSections({ result, outputDir, openXmlHelperService, workspaceStore, signal, completed = [], onProgress = () => {}, onActivity, onStructureRepaired, onImagesSkipped, runSectionStep }) {
-  const { workspaceDir, sections } = result;
+async function convertContentSections({ result, contentBodyDir, outputDir, openXmlHelperService, workspaceStore, signal, completed = [], onProgress = () => {}, onActivity, onStructureRepaired, onImagesSkipped, runSectionStep }) {
+  const workspaceDir = contentBodyDir || result.workspaceDir;
+  const { sections } = result;
   const boqSource = workspaceStore?.getPricedBoqSourceInfo?.();
   const uploadedDocxBoqIds = boqSource?.sourceKind === 'docx' && fs.existsSync(boqSource.absoluteSourcePath)
     ? new Set(collectOutlineLeaves(workspaceStore.loadTechnicalPlan()?.outlineData?.outline || [])
@@ -107,16 +114,24 @@ async function convertContentSections({ result, outputDir, openXmlHelperService,
     const file = `${encodeURIComponent(section.section_id)}.docx`;
     const target = path.join(outputDir, file);
     try {
-      if (saved.get(section.section_id)?.file !== file) {
+      const isExternalDocx = uploadedDocxBoqIds.has(section.section_id);
+      const rawSourceHtml = isExternalDocx ? '' : fs.readFileSync(path.join(workspaceDir, section.file), 'utf8');
+      const currentHtmlHash = isExternalDocx
+        ? 'external-docx'
+        : crypto.createHash('sha256').update(rawSourceHtml, 'utf8').digest('hex');
+      const prevEntry = saved.get(section.section_id);
+      const upToDate = prevEntry?.file === file && Boolean(prevEntry.html_hash) && prevEntry.html_hash === currentHtmlHash;
+
+      if (!upToDate) {
         // 单节独立转换并验收，避免某节失败回滚时与已提交的其他小节状态不一致。
         const convertOne = async () => {
           onActivity?.({ progress: { step: 'word-converting', label: `正在转换 ${section.number} ${section.title}` } });
-          if (uploadedDocxBoqIds.has(section.section_id)) {
+          if (isExternalDocx) {
             fs.copyFileSync(boqSource.absoluteSourcePath, `${target}.tmp`);
             fs.renameSync(`${target}.tmp`, target);
             return { problems: [], repairs: [], imageWarnings: [] };
           }
-          const { html: body, problems, repairs } = convertibleHtml(fs.readFileSync(path.join(workspaceDir, section.file), 'utf8'));
+          const { html: body, problems, repairs } = convertibleHtml(rawSourceHtml);
           const rendered = await openXmlHelperService.createRestrictedHtmlDocx(body, template.config, {
             assetRoot: workspaceDir, copyAssets: true, signal,
           });
@@ -134,7 +149,7 @@ async function convertContentSections({ result, outputDir, openXmlHelperService,
         if (imageWarnings.length) {
           onImagesSkipped?.(`小节 ${section.number} ${section.title} 有 ${imageWarnings.length} 张图片无法写入 Word，已在原位置用文字标出：${[...new Set(imageWarnings.map(item => `${item.assetRef}（${item.reason}）`))].join('；')}。`);
         }
-        saved.set(section.section_id, { section_id: section.section_id, file });
+        saved.set(section.section_id, { section_id: section.section_id, file, html_hash: currentHtmlHash });
         onProgress(sections.flatMap(item => saved.has(item.section_id) ? [saved.get(item.section_id)] : []));
       }
     } catch (error) {

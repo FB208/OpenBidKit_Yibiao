@@ -52,6 +52,11 @@ function getTechnicalPlanDir(app) {
   return path.join(getWorkspaceDir(app), 'technical-plan');
 }
 
+/** 正文生成阶段唯一共享正式产物根目录（正式受限 HTML、配图、原图与专项数据 JSON）。 */
+function getTechnicalPlanContentBodyDir(app) {
+  return path.join(getTechnicalPlanDir(app), 'content-body');
+}
+
 function getFeasibilityReportDir(app) {
   return path.join(getWorkspaceDir(app), 'feasibility-report');
 }
@@ -306,6 +311,8 @@ module.exports = {
   getOpenXmlJobsDir,
   getRejectionCheckDir,
   getRejectionCheckDocumentMarkdownPath,
+  getContentBodyDir: getTechnicalPlanContentBodyDir,
+  getTechnicalPlanContentBodyDir,
   getTechnicalPlanDir,
   getTechnicalPlanLogsDir,
   getTechnicalPlanOriginalPlanMarkdownPath,

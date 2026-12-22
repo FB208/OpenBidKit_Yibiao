@@ -5,7 +5,6 @@ const { ensureDiagnosisSource } = require('./diagnosisSourceService.cjs');
 const { isHtmlBodyMode, numberOutline } = require('./technicalPlanOutline.cjs');
 
 const BID_DOCUMENT_ADJUSTMENT_KEY = 'technical-plan-document-adjustment';
-const CONTENT_TASK_KEY = 'technical-plan-content-generation';
 
 // 当前树顺序决定编号，正文文件始终按稳定节点 ID 寻址。
 function adjustmentSections(items = [], prefix = '') {
@@ -18,12 +17,13 @@ function adjustmentSections(items = [], prefix = '') {
 }
 
 // 每次发送要求重新解析正式路径；只提供位置和结构，不复制业务文件。
-async function buildAdjustmentContext({ app, workspaceStore, agentService }) {
+async function buildAdjustmentContext({ app, workspaceStore }) {
   const plan = workspaceStore.loadTechnicalPlan();
   const projectDir = workspaceStore.getContentWordOutputDir();
   const workspaceRoot = getWorkspaceDir(app);
   const sourceDir = await ensureDiagnosisSource(app);
-  const bodyDir = agentService.loadPersistentTask(CONTENT_TASK_KEY)?.paths.workspaceDir || '';
+  const candidateBodyDir = workspaceStore.getContentBodyDir();
+  const bodyDir = fs.existsSync(candidateBodyDir) ? candidateBodyDir : '';
   const available = file => fs.existsSync(file) ? file : '';
   const paths = {
     数据库: getWorkspaceDatabasePath(app),
@@ -161,5 +161,5 @@ ${items.join('\n')}
 只修改上述小节，未要求调整的内容和图片保持不变。${sectionWords ? `新写的小节每节约 ${sectionWords} 字。` : ''}`;
 }
 
-module.exports = { BID_DOCUMENT_ADJUSTMENT_KEY, CONTENT_TASK_KEY, adjustmentSections,
+module.exports = { BID_DOCUMENT_ADJUSTMENT_KEY, adjustmentSections,
   buildAdjustmentContext, buildAdjustmentFiles, adjustmentWorkspaceInstructions, buildAdjustmentPrompt, buildSectionRequirement };

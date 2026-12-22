@@ -51,15 +51,16 @@ const SUPPLEMENT_SYSTEM = `你负责为投标正文补写一段过渡文字，�
 只输出这一段文字。`;
 
 // 逐处补写并写回工作区；state 提供 get/save，继续时已插入补写段落的位置跳过。
-async function supplementLayoutGaps({ aiService, workspaceDir, signal, onActivity, state }) {
+async function supplementLayoutGaps({ aiService, workspaceDir, contentBodyDir = workspaceDir, targets: explicitTargets, globalFactsRequirements, signal, onActivity, state }) {
   let current = state.get();
   const save = next => {
     current = next;
     state.save(current);
   };
-  const decisions = JSON.parse(fs.readFileSync(path.join(workspaceDir, '正文编排决策.json'), 'utf8'));
-  const targets = new Map(decisions.targets.map(section => [section.id, section]));
-  const read = section => fs.readFileSync(path.join(workspaceDir, section.file), 'utf8');
+  const decisions = explicitTargets ? null : JSON.parse(fs.readFileSync(path.join(workspaceDir, '正文编排决策.json'), 'utf8'));
+  const targetList = explicitTargets || decisions.targets;
+  const targets = new Map(targetList.map(section => [section.id, section]));
+  const read = section => fs.readFileSync(path.join(contentBodyDir, section.file), 'utf8');
   // 结果不可用的位置不再重试；服务端请求失败的位置在继续时重试。
   const failures = { ...current.failures };
   for (const [key, failure] of Object.entries(failures)) if (failure.retry) delete failures[key];
@@ -81,7 +82,10 @@ async function supplementLayoutGaps({ aiService, workspaceDir, signal, onActivit
     if (!failed) save({ ...current, completed_section_ids: [...new Set([...current.completed_section_ids, item.job.section_id])] });
     report([{ id: item.job.section_id, status: failed ? 'error' : 'success' }]);
   };
-  const sharedInput = `全局事实设定（完整内容）：\n${fs.readFileSync(path.join(workspaceDir, '全局事实设定.md'), 'utf8')}\n\n本项目事实缺失处理要求：\n${decisions.global_facts_requirements}`;
+  const factsFile = [path.join(contentBodyDir, '全局事实设定.md'), path.join(workspaceDir, '全局事实设定.md')].find(p => fs.existsSync(p));
+  const factsText = factsFile ? fs.readFileSync(factsFile, 'utf8') : '未设定全局事实。';
+  const reqText = globalFactsRequirements || decisions?.global_facts_requirements || '以全局事实设定为准，不虚构无依据的数值或承诺。';
+  const sharedInput = `全局事实设定（完整内容）：\n${factsText}\n\n本项目事实缺失处理要求：\n${reqText}`;
   if (items.length > 1) await warmPromptPrefix({ aiService, messages: sharedPrefixMessages(SUPPLEMENT_SYSTEM, sharedInput), signal, onActivity, logTitle: '格式补写-公共前缀预热', label: '格式补写公共材料' });
   await runAiBatch({
     items, signal,
@@ -106,7 +110,7 @@ async function supplementLayoutGaps({ aiService, workspaceDir, signal, onActivit
       });
       guard.signal.throwIfAborted();
       // 写回前重读本节：同节其他位置可能已先插入，重新定位后插在图片块的分隔注释之前，其余内容不变。
-      const file = path.join(workspaceDir, item.section.file);
+      const file = path.join(contentBodyDir, item.section.file);
       const html = fs.readFileSync(file, 'utf8');
       const target = locateGap(html, item.gap);
       if (!target) throw new Error('图片块在补写期间已变化，未写回');
@@ -122,21 +126,21 @@ async function supplementLayoutGaps({ aiService, workspaceDir, signal, onActivit
       settle(item, 'error');
     },
   });
-  const summary = summarizeLayoutSupplement(workspaceDir, current);
+  const summary = summarizeLayoutSupplement(workspaceDir, current, undefined, { contentBodyDir, targets: targetList });
   save({ ...current, ...summary, submission: {} });
   report([], { label: `格式补写：完成 ${summary.completed_section_ids.length} 节${summary.failed_gaps.length ? `，${summary.failed_gaps.length} 处未补写` : ''}`, done: true });
   return current;
 }
 
 // 按文件复查补写结果：全部位置已插入补写的小节完成，其余位置连同原因记入 failed_gaps；未记录失败原因的位置使用 fallbackReason。
-function summarizeLayoutSupplement(workspaceDir, state, fallbackReason = '补写未完成') {
-  const decisions = JSON.parse(fs.readFileSync(path.join(workspaceDir, '正文编排决策.json'), 'utf8'));
-  const targets = new Map(decisions.targets.map(section => [section.id, section]));
+function summarizeLayoutSupplement(workspaceDir, state, fallbackReason = '补写未完成', { contentBodyDir = workspaceDir, targets: explicitTargets } = {}) {
+  const targetList = explicitTargets || JSON.parse(fs.readFileSync(path.join(workspaceDir, '正文编排决策.json'), 'utf8')).targets;
+  const targets = new Map(targetList.map(section => [section.id, section]));
   const completed = [];
   const failedGaps = [];
   for (const job of state.jobs) {
     const section = targets.get(job.section_id);
-    const html = fs.readFileSync(path.join(workspaceDir, section.file), 'utf8');
+    const html = fs.readFileSync(path.join(contentBodyDir, section.file), 'utf8');
     const missing = job.gaps.filter(gap => !locateGap(html, gap)?.inserted);
     if (!missing.length) completed.push(job.section_id);
     for (const gap of missing) {

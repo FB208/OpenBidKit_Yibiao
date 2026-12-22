@@ -17,7 +17,7 @@ export type BidAnalysisLaunchResult =
   | { phase: 'analysis-started' | 'preparing'; taskId: string }
   | { phase: 'waiting-selection' };
 export type BidSectionExtractionStatus = 'idle' | 'running' | 'success' | 'error';
-export type BackgroundTaskType = 'bid-section-extraction' | 'bid-analysis' | 'outline-generation' | 'outline-adjustment' | 'bid-template-extraction' | 'rule-page-compile' | 'global-facts-generation' | 'global-facts-adjustment' | 'content-generation' | 'bid-document-adjustment';
+export type BackgroundTaskType = 'bid-section-extraction' | 'bid-analysis' | 'outline-generation' | 'outline-adjustment' | 'outline-node-classification' | 'bid-template-extraction' | 'rule-page-compile' | 'global-facts-generation' | 'global-facts-adjustment' | 'content-generation' | 'bid-document-adjustment';
 export type BackgroundTaskStatus = 'running' | 'pausing' | 'paused' | 'success' | 'error';
 export type ContentGenerationSectionStatus = 'idle' | 'running' | 'success' | 'error';
 export type ContentGenerationPhase = 'planning' | 'restoring' | 'generating' | 'specialized-generating' | 'sections-completed' | 'word-converting' | 'word-completed' | 'auditing' | 'table-cleaning' | 'layout-checking' | 'business-filling' | 'done';
@@ -151,6 +151,7 @@ export interface BackgroundTaskState {
       };
     };
     format_sources?: Record<string, OutlineSourceRange>;
+    no_format_node_ids?: string[];
     /** 目录生成时并行的投标模版提取；status=error 时目录已保存，模版需在“下一步”时重新提取。 */
     template_agent?: {
       task_key: string;
@@ -298,7 +299,7 @@ export interface RulePageState {
 /** 商务模版填写副流程状态，统计以填写项为单位（同名字段或表格单元格）。 */
 export interface BusinessTemplateFillState {
   phase: 'filling' | 'reviewing' | 'rendering' | 'completed';
-  status: 'running' | 'paused' | 'interrupted' | 'error' | 'success';
+  status: 'running' | 'paused' | 'interrupted' | 'error' | 'success' | 'skipped_missing_fact';
   field_count: number;
   filled_count: number;
   manual_count: number;
@@ -436,7 +437,43 @@ export interface BusinessFillReviewSubmission {
   values: BusinessFillReviewValue[];
 }
 
+export interface PlannedTaskState {
+  taskId: string;
+  kind: 'category' | 'fixed-flow';
+  label: string;
+  ruleSource: 'builtin' | 'specialized-guide';
+  ruleId: string;
+  executorType: 'agent' | 'tool';
+  outputKind: 'section-html' | 'business-template' | 'rule-table' | 'none';
+  targetNodeIds: string[];
+  dependsOnTaskIds: string[];
+  strictDependsOnTaskIds?: string[];
+  requiredFacts: string[];
+  producedFacts: string[];
+  status: 'pending' | 'running' | 'waiting_review' | 'success' | 'error' | 'skipped_missing_fact' | 'skipped_upstream_error';
+  sessionStarted?: boolean;
+  currentStage?: string;
+  completedNodeIds: string[];
+  failedNodes: Array<{ nodeId: string; error: string }>;
+  error: string | null;
+}
+
+export interface RuntimeFactEntry {
+  status: 'ready' | 'placeholder';
+  value: string;
+  uppercase?: string;
+  cents?: number | null;
+  source?: 'generated' | 'uploaded' | 'placeholder';
+  sourceNodeId?: string;
+  updatedAt: string;
+}
+
 export interface ContentGenerationRuntimeState {
+  version?: number;
+  mode?: 'normal' | 'single-section' | 'rule-page-only';
+  restored_original_source_hash?: string;
+  tasks?: PlannedTaskState[];
+  runtimeFacts?: Record<string, RuntimeFactEntry>;
   /** 独立调整修改正式文件后使技术、商务预览同时失效。 */
   content_revision?: string;
   /** 已确认的 HTML 实际字数，按稳定小节 ID 保存，不保存 HTML 正文。 */
@@ -534,6 +571,8 @@ export interface TechnicalPlanState {
   tenderFiles: TechnicalPlanTenderSourceFile[];
   originalPlanFile: TechnicalPlanOriginalPlanFile | null;
   pricedBoqFile: TechnicalPlanPricedBoqFile | null;
+  darkBidMode?: 'bright' | 'dark' | null;
+  darkBidSourceHash?: string | null;
   projectOverview: string;
   techRequirements: string;
   bidAnalysisMode: BidAnalysisMode;
@@ -555,6 +594,7 @@ export interface TechnicalPlanState {
   bidAnalysisTask?: BackgroundTaskState;
   outlineGenerationTask?: BackgroundTaskState;
   outlineAdjustmentTask?: BackgroundTaskState;
+  outlineNodeClassificationTask?: BackgroundTaskState;
   bidTemplateExtractionTask?: BackgroundTaskState;
   rulePageCompileTask?: BackgroundTaskState;
   globalFactsMode: GlobalFactsMode;

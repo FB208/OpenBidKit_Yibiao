@@ -72,8 +72,8 @@ function formatImageBlocks(blocks) {
   return blocks.length ? blocks.map((block, index) => `【原始图片块 ${index + 1}】\n${block}`).join('\n\n') : '本节原本没有图片块，删除新增的图片块。';
 }
 
-// 保护阶段只按阶段门禁限制业务工具；正文图片在提交时与保护开始时的记录比对，不再拦截写入。
-function createContentImageProtection({ workspaceDir, files = [], active = false, setActiveTools = () => {}, toolNames = WORD_ADJUSTMENT_TOOLS, onEnter = () => {}, baseline }) {
+// 保护阶段记录初始图片基线供提交时比对；仅在显式指定 toolNames（如进入字数微调子阶段）时才额外收窄可用工具范围。
+function createContentImageProtection({ workspaceDir, files = [], active = false, setActiveTools = () => {}, toolNames = null, onEnter = () => {}, baseline }) {
   function capture() {
     const value = captureImages(workspaceDir, files);
     baseline?.saveRecord(IMAGE_RECORD, value);
@@ -81,7 +81,7 @@ function createContentImageProtection({ workspaceDir, files = [], active = false
   }
   // 恢复已进入保护的任务沿用保存的记录；旧任务缺少记录时按当前文件补建。
   let record = active ? baseline?.loadRecord(IMAGE_RECORD) || capture() : null;
-  if (active) setActiveTools(toolNames);
+  if (active && Array.isArray(toolNames)) setActiveTools(toolNames);
   return {
     get active() {
       return active;
@@ -93,10 +93,12 @@ function createContentImageProtection({ workspaceDir, files = [], active = false
       }
       active = true;
       toolNames = names;
-      setActiveTools(toolNames);
+      if (Array.isArray(toolNames)) setActiveTools(toolNames);
     },
     beforeToolCall({ toolCall }) {
-      if (active && !toolNames.includes(toolCall.name)) throw new Error(`正文编辑期间不能调用 ${toolCall.name}，请只调整文字并保留图片。`);
+      if (active && Array.isArray(toolNames) && !toolNames.includes(toolCall.name)) {
+        throw new Error(`正文编辑期间不能调用 ${toolCall.name}，请只调整文字并保留图片。`);
+      }
     },
     // 保护开始后返回该小节的图片记录，未进入保护时返回空值。
     recorded(file) {
@@ -107,7 +109,7 @@ function createContentImageProtection({ workspaceDir, files = [], active = false
 
 // 一致性修复及提交问题修复共用并发执行、原生文件工具和错误回传。
 // expectedImages 指定本节应保持的图片记录；检查只报告可用性，修复轮数由父阶段统一管理。
-async function editContentSections({ jobs, targets, workspaceDir, agentService, signal, toolSignal, activity, inspectSection, onActivity, title, instructions, preserveDataTables = true, preloadInput = false, expectedImages, onResult = () => {} }) {
+async function editContentSections({ jobs, targets, workspaceDir, contentBodyDir = workspaceDir, globalFactsRequirements, agentService, signal, toolSignal, activity, inspectSection, onActivity, title, instructions, preserveDataTables = true, preloadInput = false, expectedImages, onResult = () => {} }) {
   const ids = jobs.map(section => section.section_id);
   if (new Set(ids).size !== ids.length || ids.some(id => !targets.has(id))) throw new Error('只能编辑本次目标小节，同一任务中不能重复出现同一小节');
   // 编辑批次按小节互斥：不同小节可以并发，同一小节不能被两批同时修改；各工具入口仍可自行要求全部结束。
@@ -115,13 +117,36 @@ async function editContentSections({ jobs, targets, workspaceDir, agentService, 
   const busy = ids.filter(id => activity.editing.has(id));
   if (busy.length) throw new Error(`以下小节正在其他批次中编辑，请等待结束后再提交：${busy.join('、')}`);
   const combinedSignal = AbortSignal.any([signal, toolSignal].filter(Boolean));
-  const { global_facts_requirements: factsRequirements } = JSON.parse(fs.readFileSync(path.join(workspaceDir, '正文编排决策.json'), 'utf8'));
+  const decisionsPath = path.join(workspaceDir, '正文编排决策.json');
+  const factsRequirements = globalFactsRequirements
+    || (fs.existsSync(decisionsPath) ? JSON.parse(fs.readFileSync(decisionsPath, 'utf8')).global_facts_requirements : '')
+    || '以全局事实设定.md为准，严禁新增与之冲突的事实或虚构无依据的具体数值。';
   const step = ({ '一致性修复': 'consistency-repair', '提交问题修复': 'submission-fix' })[title];
   // 编辑类任务由 Agent 分批派发，程序不知道总数：按累计完成数展示，不以已派发数作分母。
   const report = items => onActivity?.({ progress: { step, label: `正在${title}`, unit: '节', items, cumulative: true } });
   const readFile = file => {
-    const target = path.join(workspaceDir, file);
+    const target = path.join(contentBodyDir, file);
     return fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : null;
+  };
+  const resolveRulesContent = () => {
+    for (const candidate of [
+      path.join(contentBodyDir, '受限HTML生成规范.md'),
+      path.join(workspaceDir, '规范/受限HTML生成规范.md'),
+      path.join(workspaceDir, '受限HTML生成规范.md'),
+    ]) {
+      if (fs.existsSync(candidate)) return fs.readFileSync(candidate, 'utf8');
+    }
+    return '';
+  };
+  const resolveFactsContent = () => {
+    for (const candidate of [
+      path.join(workspaceDir, '材料/全局事实设定.md'),
+      path.join(contentBodyDir, '全局事实设定.md'),
+      path.join(workspaceDir, '全局事实设定.md'),
+    ]) {
+      if (fs.existsSync(candidate)) return fs.readFileSync(candidate, 'utf8');
+    }
+    return '';
   };
   report(ids.map(id => ({ id, status: 'running' })));
   activity.pending += 1;
@@ -134,14 +159,15 @@ async function editContentSections({ jobs, targets, workspaceDir, agentService, 
       const section = targets.get(job.section_id);
       try {
         combinedSignal.throwIfAborted();
-        const recorded = expectedImages ? expectedImages(section) : captureImages(workspaceDir, [section.file])[section.file] || null;
+        const recorded = expectedImages ? expectedImages(section) : captureImages(contentBodyDir, [section.file])[section.file] || null;
         // 每次派发都读取当前文件；只给启用的任务提供完整材料，不复用旧快照。
         // 同批共用的规则和规范在前，本节任务和正文在最后，便于并发子会话复用请求前缀缓存。
+        const factsText = preloadInput ? resolveFactsContent() : '';
         const sharedInput = preloadInput
-          ? `\n\n受限 HTML 生成规范（完整内容）：\n${fs.readFileSync(path.join(workspaceDir, '受限HTML生成规范.md'), 'utf8')}`
+          ? `\n\n受限 HTML 生成规范（完整内容）：\n${resolveRulesContent()}${factsText ? `\n\n全局事实设定（完整内容）：\n${factsText}` : ''}`
           : '';
         const sectionInput = preloadInput
-          ? `\n\n本小节启动时的完整 HTML（${section.file}）：\n${fs.readFileSync(path.join(workspaceDir, section.file), 'utf8')}`
+          ? `\n\n本小节启动时的完整 HTML（${section.file}）：\n${fs.readFileSync(path.join(contentBodyDir, section.file), 'utf8')}`
           : '';
         const readingInstructions = preloadInput
           ? '优先使用已提供的正文和规范直接修改，通常无需重复读取。需要核对最新内容、定位编辑位置或补充上下文时，可使用 grep、read 或 bash；修改后以最新文件为准。'
@@ -149,13 +175,13 @@ async function editContentSections({ jobs, targets, workspaceDir, agentService, 
         await agentService.runTask({
           title: `${title}-${section.number}-${section.title}`, primary_session: false,
           failure_handled_by_parent: true,
-          workspace_dir: workspaceDir, active_tools: SECTION_EDIT_CHILD_TOOLS,
+          workspace_dir: contentBodyDir, active_tools: SECTION_EDIT_CHILD_TOOLS,
           before_tool_call: context => {
             onActivity?.({ message: `${title}：${section.number} ${section.title}，${['edit', 'write', 'bash'].includes(context.toolCall.name) ? '正在修改' : '正在读取核对'}` });
           },
           output_file: section.file, summary_enabled: false, signal: combinedSignal,
           max_retries: 1, timeout_ms: 30 * 60 * 1000,
-          prompt: `你负责编辑投标正文中的一个小节，执行${title}。具体小节、文件和本次要求见末尾“本次任务”。\n本项目事实缺失处理要求（仅适用于本任务允许补充的内容，不扩大本次编辑范围）：${factsRequirements}\n优先使用原生 edit 修改本次任务指定的小节文件，可按需使用 bash 处理工作区文件；不要改其他小节、输入资料或结果清单，程序会还原这些文件。已有图片块（含图注与提示词）、图片引用和顺序、图片表格布局不得删除、替换、复制、调序或修改；可以调整图文表格中的普通说明文字。编辑结束后程序检查本节结构、图片引用和图片块，问题交由主 Agent 统一处理。保留受限 HTML 结构并保持所有元素完整闭合，保留原有图片及引用、${preserveDataTables ? '原表格、' : '表格中的全部数据和含义、'}实质信息、事实参数和承诺。本次新增或改写的正文禁止使用 LaTeX 语法，包括 $...$、$$...$$、\\(...\\)、\\[...\\] 及 \\frac、\\text、\\circ 等命令。公式、参数和单位使用普通文字、Unicode 数学符号及受限 HTML 的 <sup>、<sub> 表达，例如 22 ℃ ± 2 ℃、40%～65%、≥30 m<sup>3</sup>/(h·人)。参考材料中的 LaTeX 在写入正文时也须转换为上述表达，保持数值、单位和含义不变。${instructions} 事实冲突以全局事实设定.md为准，按需读取。本次要求尚未完全达成时，保留真实正文并提交，由主 Agent 统一验收；只有无法继续执行的实际阻断才调用 report-failure。edit 返回文本未匹配等错误时，重新读取最新文件，依据实际原文修正编辑参数并重试。修改由当前子任务直接写入目标 HTML，不以返回补丁文本代替文件修改。完成本次编辑并核实真实结果后，在最后一次成功的 edit、bash 或 read 上标记 task_complete=true，不承担全文达标或修改其他小节的任务。${sharedInput}\n\n本次任务：\n你负责编辑小节 ${section.number} ${section.title}，文件为 ${section.file}。${readingInstructions}再按以下要求${title}：\n${job.instructions}${sectionInput}`,
+          prompt: `你负责编辑投标正文中的一个小节，执行${title}。具体小节、文件和本次要求见末尾“本次任务”。\n本项目事实缺失处理要求（仅适用于本任务允许补充的内容，不扩大本次编辑范围）：${factsRequirements}\n优先使用原生 edit 修改本次任务指定的小节文件，可按需使用 bash 处理工作区文件；不要改其他小节、输入资料或结果清单，程序会还原这些文件。已有图片块（含图注与提示词）、图片引用和顺序、图片表格布局不得删除、替换、复制、调序或修改；可以调整图文表格中的普通说明文字。编辑结束后程序检查本节结构、图片引用和图片块，问题交由主 Agent 统一处理。保留受限 HTML 结构并保持所有元素完整闭合，保留原有图片及引用、${preserveDataTables ? '原表格、' : '表格中的全部数据和含义、'}实质信息、事实参数和承诺。本次新增或改写的正文禁止使用 LaTeX 语法，包括 $...$、$$...$$、\\(...\\)、\\[...\\] 及 \\frac、\\text、\\circ 等命令。公式、参数和单位使用普通文字、Unicode 数学符号及受限 HTML 的 <sup>、<sub> 表达，例如 22 ℃ ± 2 ℃、40%～65%、≥30 m<sup>3</sup>/(h·人)。参考材料中的 LaTeX 在写入正文时也须转换为上述表达，保持数值、单位和含义不变。${instructions} ${factsText ? '事实冲突以文末预载的全局事实设定为准。' : '事实冲突以全局事实设定.md为准，按需读取。'}本次要求尚未完全达成时，保留真实正文并提交，由主 Agent 统一验收；只有无法继续执行的实际阻断才调用 report-failure。edit 返回文本未匹配等错误时，重新读取最新文件，依据实际原文修正编辑参数并重试。修改由当前子任务直接写入目标 HTML，不以返回补丁文本代替文件修改。完成本次编辑并核实真实结果后，在最后一次成功的 edit、bash 或 read 上标记 task_complete=true，不承担全文达标或修改其他小节的任务。${sharedInput}\n\n本次任务：\n你负责编辑小节 ${section.number} ${section.title}，文件为 ${section.file}。${readingInstructions}再按以下要求${title}：\n${job.instructions}${sectionInput}`,
           // 子任务只续接执行异常；产物检查与修复决策交由父阶段处理。
           buildRetryPrompt: (request, meta) => `上一轮小节编辑执行中断：${String(request.error?.message || request.error).slice(0, 12000)}\n在当前会话中继续处理 ${section.file}，保留已经完成的修改；完成本次编辑后标记 task_complete=true。这是第 ${meta.attempt}/${meta.max_retries} 次执行续接。`,
           onActivity,
@@ -178,7 +204,7 @@ async function editContentSections({ jobs, targets, workspaceDir, agentService, 
     for (const { id, file, content } of untouched) {
       // 期间开始的其他批次正在编辑的小节由该批自行处理。
       if (activity.editing.has(id) || readFile(file) === content) continue;
-      const target = path.join(workspaceDir, file);
+      const target = path.join(contentBodyDir, file);
       if (content === null) fs.rmSync(target, { force: true });
       else fs.writeFileSync(target, content, 'utf8');
       restored.push(file);
@@ -204,7 +230,8 @@ function formatSectionIssues(issues) {
 // 按小节并发修复提交校验发现的问题；派发前按最新文件复查，已修好的小节跳过。
 // checkSection 返回小节当前问题，fixable=false 的问题（正文或图片文件缺失等）子任务无法处理，留给主 Agent。
 // preserveDataTables 指定本批的表格保留要求；子任务只检查产物可用性，质量目标由父阶段验收。
-function createSubmissionFixTool({ agentService, signal, activity, onActivity, inspectSection, readTargets, checkSection, expectedImages, structureRule, preserveDataTables = () => true }, { Type, workspaceDir }) {
+function createSubmissionFixTool({ agentService, signal, activity, onActivity, inspectSection, readTargets, checkSection, expectedImages, structureRule, preserveDataTables = () => true, contentBodyDir, globalFactsRequirements }, { Type, workspaceDir }) {
+  const bodyDir = contentBodyDir || workspaceDir;
   return {
     name: SUBMISSION_FIX_TOOL, label: '并发修复提交问题', executionMode: 'sequential',
     description: `提交校验退回的问题涉及超过 ${SUBMISSION_FIX_PARALLEL_THRESHOLD} 个小节时使用：读取 ${SUBMISSION_ISSUES_FILE} 中按小节记录的问题（HTML 结构、图片块等），每个小节交给一个子任务并发修复。派发前按最新文件复查，已修好的小节跳过；子任务获得本节完整 HTML、本节问题及需要恢复的原始图片块，完成后程序校验本节。正文或图片文件缺失等子任务无法处理的问题列在 unresolved 中，由你直接处理。返回 total、success、skipped 和 unresolved。`,
@@ -224,7 +251,7 @@ function createSubmissionFixTool({ agentService, signal, activity, onActivity, i
         else if (manual.length) settled.set(id, { section_id: id, status: 'error', error: `子任务无法处理，请直接修复：${manual.map(item => item.message).join('；')}` });
         else jobs.push({ section_id: id, instructions: `修复程序提交校验发现的以下问题，只改与问题相关的内容：\n${formatSectionIssues(issues)}` });
       }
-      const { results: edited, restored } = jobs.length ? await editContentSections({ jobs, targets, workspaceDir, agentService, signal, toolSignal, activity, inspectSection, onActivity,
+      const { results: edited, restored } = jobs.length ? await editContentSections({ jobs, targets, workspaceDir, contentBodyDir: bodyDir, globalFactsRequirements, agentService, signal, toolSignal, activity, inspectSection, onActivity,
         title: '提交问题修复', preloadInput: true, expectedImages, preserveDataTables: preserveDataTables(),
         instructions: `只修复本次列出的问题，不改写其他正文。${structureRule}`,
       }) : { results: [], restored: [] };

@@ -32,8 +32,8 @@ function countHtmlWords(html) {
 const readDecisions = workspaceDir => JSON.parse(fs.readFileSync(path.join(workspaceDir, '正文编排决策.json'), 'utf8'));
 
 // 每轮按真实小节结果统计通用 AI 正文字数（工程附表与已标价工程量清单不计入正文字数控制）；提交检查可传入本次已读取的 sections，避免再次扫描正文。
-function checkWordCount(workspaceDir, { sections: inspectedSections } = {}) {
-  const decisions = readDecisions(workspaceDir);
+function checkWordCount(workspaceDir, { sections: inspectedSections, contentBodyDir = workspaceDir, decisions: explicitDecisions } = {}) {
+  const decisions = explicitDecisions || readDecisions(workspaceDir);
   const aiTargets = decisions.targets.filter(section => !section.content_mode || section.content_mode === 'ai-generate');
   const inspected = inspectedSections === undefined ? null : new Map(inspectedSections.map(section => [section.section_id, section]));
   const sections = [];
@@ -41,7 +41,7 @@ function checkWordCount(workspaceDir, { sections: inspectedSections } = {}) {
   for (const section of aiTargets) {
     try {
       const words = inspected ? inspected.get(section.id)?.words || 0
-        : countHtmlWords(fs.readFileSync(path.join(workspaceDir, section.file), 'utf8'));
+        : countHtmlWords(fs.readFileSync(path.join(contentBodyDir, section.file), 'utf8'));
       if (words <= 0) missing.push(section.id);
       else sections.push({ section_id: section.id, number: section.number, file: section.file, words });
     } catch (error) {
@@ -94,8 +94,9 @@ function restoreBlocks(text, blocks) {
 
 // 程序按偏差分配改写：优先把偏离本节目标最多的小节拉回目标，不够时从可改文字多的小节补足，尽量少改小节。
 // 不需要调整时返回 null；返回的 jobs 可能为空，表示没有可调整的小节。
-function planWordAdjustment(workspaceDir) {
-  const words = checkWordCount(workspaceDir);
+function planWordAdjustment(workspaceDir, { contentBodyDir = workspaceDir, decisions: explicitDecisions } = {}) {
+  const decisions = explicitDecisions || readDecisions(workspaceDir);
+  const words = checkWordCount(workspaceDir, { contentBodyDir, decisions });
   if (!words.check_total_words || !words.complete || words.in_range) return null;
   const { direction, total_words: total, minimum_words: minimum, maximum_words: maximum } = words;
   const bound = direction === 'shrink' ? maximum : minimum;
@@ -103,11 +104,11 @@ function planWordAdjustment(workspaceDir) {
   if (minimum > 0 && maximum > 0) margin = Math.min(margin, Math.floor((maximum - minimum) / 2));
   const goal = direction === 'shrink' ? bound - margin : bound + margin;
   const sign = direction === 'shrink' ? 1 : -1;
-  const targetWords = new Map(readDecisions(workspaceDir).targets
+  const targetWords = new Map(decisions.targets
     .filter(section => !section.content_mode || section.content_mode === 'ai-generate')
     .map(section => [section.id, section.content_plan?.target_words || 0]));
   const sections = words.sections.map(section => {
-    const adjustable = countHtmlWords(protectBlocks(fs.readFileSync(path.join(workspaceDir, section.file), 'utf8')).text);
+    const adjustable = countHtmlWords(protectBlocks(fs.readFileSync(path.join(contentBodyDir, section.file), 'utf8')).text);
     const target = targetWords.get(section.section_id);
     return { ...section, amount: 0, limit: Math.floor(adjustable * WORD_ADJUST_SECTION_LIMIT[direction]),
       deviation: target > 0 ? (section.words - target) * sign : 0 };
@@ -168,7 +169,7 @@ ${rules}
 
 // 逐节直接调用模型改写并写回工作区；结果与目标偏差过大或输出不可用时在同一对话追问一次。
 // state 提供 get/save，进度随每节完成保存；继续时只补未成功且非结果不可用的小节，服务端请求失败的小节会重试。
-async function adjustContentWordCount({ aiService, workspaceDir, signal, onActivity, state, validateHtml }) {
+async function adjustContentWordCount({ aiService, workspaceDir, contentBodyDir = workspaceDir, signal, onActivity, state, validateHtml }) {
   let current = state.get();
   const save = next => {
     current = next;
@@ -183,7 +184,13 @@ async function adjustContentWordCount({ aiService, workspaceDir, signal, onActiv
   const report = (items, extra = {}) => onActivity?.({ progress: { step: 'word-adjust',
     label: `字数校正第 ${current.round} 轮：当前 ${currentWords()} 字，目标约 ${current.goal} 字（要求 ${wordRange(current)} 字）`,
     unit: '节', total: current.planned_count, items, ...extra } });
-  const read = file => fs.readFileSync(path.join(workspaceDir, file), 'utf8');
+  const readBody = file => fs.readFileSync(path.join(contentBodyDir, file), 'utf8');
+  const readMaterial = (primaryRel, fallbackRel) => {
+    for (const candidate of [path.join(workspaceDir, primaryRel), path.join(contentBodyDir, fallbackRel), path.join(workspaceDir, fallbackRel)]) {
+      if (fs.existsSync(candidate)) return fs.readFileSync(candidate, 'utf8');
+    }
+    return '未提供';
+  };
   while (current.status === 'running') {
     const decisions = readDecisions(workspaceDir);
     const targets = new Map(decisions.targets.map(section => [section.id, section]));
@@ -196,7 +203,7 @@ async function adjustContentWordCount({ aiService, workspaceDir, signal, onActiv
     // 写回后、记录前中断的小节字数已变化，按已完成处理，避免重复改写。
     for (const job of current.jobs) {
       if (current.results[job.section_id]?.status === 'success') continue;
-      const words = countHtmlWords(read(targets.get(job.section_id).file));
+      const words = countHtmlWords(readBody(targets.get(job.section_id).file));
       if (words !== job.from_words) succeed(job, words);
     }
     const pending = current.jobs.filter(job => {
@@ -206,14 +213,14 @@ async function adjustContentWordCount({ aiService, workspaceDir, signal, onActiv
     report(current.jobs.map(job => ({ id: itemId(job.section_id), status: current.results[job.section_id]?.status === 'success' ? 'success' : 'pending' })));
     if (pending.length) {
       const system = buildAdjustSystem(current.direction);
-      const sharedInput = `项目概述：\n${read('项目概述.md')}\n\n全局事实设定（完整内容）：\n${read('全局事实设定.md')}\n\n本项目事实缺失处理要求：\n${decisions.global_facts_requirements}`;
+      const sharedInput = `项目概述：\n${readMaterial('材料/招标关键信息与评分要求.md', '项目概述.md')}\n\n全局事实设定（完整内容）：\n${readMaterial('材料/全局事实设定.md', '全局事实设定.md')}\n\n本项目事实缺失处理要求：\n${decisions.global_facts_requirements}`;
       if (pending.length > 1) await warmPromptPrefix({ aiService, messages: sharedPrefixMessages(system, sharedInput), signal, onActivity, logTitle: '字数校正-公共前缀预热', label: '字数校正公共材料' });
       await runAiBatch({
         items: pending, signal,
         async run(job, guard) {
           report([{ id: itemId(job.section_id), status: 'running' }]);
           const section = targets.get(job.section_id);
-          const file = path.join(workspaceDir, section.file);
+          const file = path.join(contentBodyDir, section.file);
           const original = fs.readFileSync(file, 'utf8');
           const { text, blocks } = protectBlocks(original);
           // 模型只看到可改文字，目标按图片块和表格之外的字数换算。
@@ -254,12 +261,12 @@ async function adjustContentWordCount({ aiService, workspaceDir, signal, onActiv
       });
     }
     // 本轮结束复查总字数：仍未达标、本轮向目标推进且未到轮数上限时按最新字数再分配一轮。
-    const words = checkWordCount(workspaceDir);
+    const words = checkWordCount(workspaceDir, { contentBodyDir });
     const results = Object.values(current.results);
     const history = [...current.history, { round: current.round, before_words: current.round_start_words, after_words: words.total_words,
       success: results.filter(item => item.status === 'success').length, failed: results.filter(item => item.status === 'error').length }];
     const progressed = (current.round_start_words - words.total_words) * sign > 0;
-    const next = !words.in_range && progressed && current.round < WORD_ADJUST_MAX_ROUNDS ? planWordAdjustment(workspaceDir) : null;
+    const next = !words.in_range && progressed && current.round < WORD_ADJUST_MAX_ROUNDS ? planWordAdjustment(workspaceDir, { contentBodyDir }) : null;
     if (next?.jobs.length) {
       save({ ...current, round: current.round + 1, direction: next.direction, goal: next.goal, round_start_words: words.total_words,
         planned_count: current.planned_count + next.jobs.length, jobs: next.jobs, results: {}, history });
@@ -267,7 +274,7 @@ async function adjustContentWordCount({ aiService, workspaceDir, signal, onActiv
       save({ ...current, status: 'completed', final_words: words.total_words, in_range: words.in_range, history });
     }
   }
-  reportWordCount(workspaceDir, checkWordCount(workspaceDir));
+  reportWordCount(workspaceDir, checkWordCount(workspaceDir, { contentBodyDir }));
   report([], { label: `字数校正完成：${current.initial_words} → ${current.final_words} 字（要求 ${wordRange(current)} 字），改写 ${current.rewritten_section_ids.length} 节${current.in_range ? '' : '，仍未达标'}`, done: true });
   return current;
 }
@@ -282,20 +289,21 @@ function wordAdjustResult(state) {
 const WORD_COUNT_ONLY_NOTE = '本工具只统计实际字数：保持正文不变，不以任何方式（包括脚本批量删改）调整字数；字数要求由程序在本阶段提交后按设置统一处理。';
 
 // 统计字数并启用图片保护；字数校正阶段由 adjust-word-count 执行程序改写。
-function createContentGenerationWordTools({ aiService, signal, activity, inspectSection, onActivity, imageProtection, wordAdjust, validateHtml, failTask = () => {} }, { Type, workspaceDir, setActiveTools }) {
+function createContentGenerationWordTools({ aiService, signal, activity, inspectSection, onActivity, imageProtection, wordAdjust, validateHtml, failTask = () => {}, contentBodyDir }, { Type, workspaceDir, setActiveTools }) {
+  const bodyDir = contentBodyDir || workspaceDir;
   let protection = imageProtection;
   // 正文和配图全部就绪才启用保护，避免把未完成配图锁在保护阶段。
   function enterProtection() {
     const decisions = readDecisions(workspaceDir);
     const inspections = decisions.targets.map(section => inspectSection(section, { checkStructure: true }));
-    const words = checkWordCount(workspaceDir, { sections: inspections.map(item => item.section).filter(Boolean) });
+    const words = checkWordCount(workspaceDir, { contentBodyDir: bodyDir, decisions, sections: inspections.map(item => item.section).filter(Boolean) });
     if (words.complete) {
       // 图片保护记录只建立在结构和引用有效的正文上，复用同一次检查得到的字数。
       for (let index = 0; index < inspections.length; index += 1) {
         const issues = inspections[index].issues;
         if (issues.length) throw new Error(`${decisions.targets[index].file}：${issues.map(issue => issue.message).join('；')}`);
       }
-      protection ||= createContentImageProtection({ workspaceDir, files: decisions.targets.map(section => section.file), setActiveTools });
+      protection ||= createContentImageProtection({ workspaceDir: bodyDir, files: decisions.targets.map(section => section.file), setActiveTools });
       protection.enter();
     }
     return words;
@@ -323,7 +331,7 @@ function createContentGenerationWordTools({ aiService, signal, activity, inspect
       if (!state) throw new Error('当前不在字数校正阶段');
       if (state.status !== 'completed') {
         try {
-          await adjustContentWordCount({ aiService, workspaceDir, signal: AbortSignal.any([signal, toolSignal].filter(Boolean)), onActivity, state: wordAdjust, validateHtml });
+          await adjustContentWordCount({ aiService, workspaceDir, contentBodyDir: bodyDir, signal: AbortSignal.any([signal, toolSignal].filter(Boolean)), onActivity, state: wordAdjust, validateHtml });
         } catch (error) {
           // 服务端连续失败时结束整个任务，避免交回 Agent 反复重试；继续任务后从已保存的进度接着改写。
           if (error?.code === AI_UPSTREAM_UNAVAILABLE) failTask(error);

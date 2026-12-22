@@ -207,11 +207,11 @@ return kit.bidFigureSvg({
 画布比例为 ${frameSize}，固定坐标系为 1240×${height}，四周留约 40px 安全边距（内容集中在 x: 40..1200、y: 40..${height - 40}），程序按 2 倍像素输出。有效图形应均衡铺满主体空间，避免底部或四周大片留白。
 
 出版级专业设计规范（反廉价卡片、彻底杜绝穿框压线）：
-1. 视觉风格：干净纸白底（#ffffff），4px 网格对齐，节点采用 1px～1.5px 精细描边与克制圆角（rx="8"），禁止厚重投影、花哨渐变和廉价仪表盘块。采用深石板灰文字（#0f172a 主字 / #475569 辅字）、单一商务主色（#1d4ed8，浅底 #eff6ff）+ 最多 1 个辅助语义色（#0f766e 或 #d97706）。
-2. 信息密度与精炼：主节点建议 ≤ 9 个、主要连线 ≤ 12 条；每个节点只放精炼标题 + 最多 1 行简短副标（不把大段清单堆进一个方框）。严禁使用仅含标题的等大空白矩形网格敷衍绘图。
-3. 严格正交圆角连线 + 白底胶囊线标：非同轴节点必须走带圆角（r=8）的水平/垂直正交折线，禁止斜线随意穿越节点；平行连线间距 ≥ 12px；连线箭头使用 <marker> 定义。凡是放在连线上或跨线的文字说明（如“通过”“退回整改”“心跳上报”），必须先在文字正下方垫一个不透明白色圆角矩形（<rect fill="#ffffff" stroke="#cbd5e1" rx="6"/>），严禁裸字压线！
+1. 视觉风格：干净纸白底（#ffffff），节点采用 1px～1.5px 精细描边与克制圆角（rx="8"），禁止厚重投影、花哨渐变和廉价仪表盘块。采用深石板灰文字（#0f172a 主字 / #475569 辅字）、单一商务主色（#1d4ed8，浅底 #eff6ff）+ 最多 1 个辅助语义色（#0f766e 或 #d97706）。
+2. 信息密度与预设节点尺寸档位（直接套用标准档位排布，无需逐字做算术公式验算）：主节点建议 ≤ 9 个、主要连线 ≤ 12 条；常规单行/短副标节点直接选用 240×92（字数略多用 280×96），三行说明节点选用 300×116，菱形判断框选用 240×96；连线白底胶囊标签直接选用 128×40（2～4 字）或 160×40（5～6 字）。严禁使用仅含标题的等大空白矩形网格敷衍绘图。
+3. 正交圆角连线与充裕跨层/胶囊净距：非同轴节点走带圆角（r=8）的水平/垂直正交折线，禁止斜线穿越节点，连线箭头使用 <marker> 定义；横向相邻节点净距 ≥ 48px，纵向跨层节点净距 ≥ 80px（两层之间含连线胶囊标签时层间净距留 ≥ 96px）。凡连线上的文字说明必须垫不透明白底圆角胶囊（<rect fill="#ffffff" stroke="#cbd5e1" rx="6"/>），胶囊居中置于连线直线段中点，与任何节点框边或菱形斜边保持 ≥ 14px 净距，严禁贴靠框边或压住菱形尖角！
 4. 严格四层 Z-order 绘制顺序：源码必须严格按 <g id="layer-bg">（白底、分区浅底与标题）→ <g id="layer-links">（所有连线与箭头）→ <g id="layer-nodes">（所有实体节点框）→ <g id="layer-labels">（白底胶囊与全部文字）分层排列，从结构上杜绝线条穿字、矩形盖字。
-5. 硬性中文容器宽度公式：盛放文字的 <rect> 宽度必须 ≥ 单行最长字符数 × 字号 × 1.35 + 48，上下内边距 ≥ 24px；字体使用 font-family="Microsoft YaHei, PingFang SC, Noto Sans SC, sans-serif"，正文与节点字号 ≥ 22px，主标题 32～36px，长文本用 <tspan> 手动换行且行距 ≥ 字号 × 1.35，保证所有文字绝不顶破边框、不重叠、不越界。`);
+5. 精炼文字排版：字体固定 font-family="Microsoft YaHei, PingFang SC, Noto Sans SC, sans-serif"，主标题 32～36px、节点正文 22px、副标与胶囊文字 20～22px；节点单行文案控制在 8～10 字以内（超出用 <tspan dy="30"> 换两行）并在预设框内居中排布，保证文字不顶破边框、不重叠、不越界。`);
   }
   return withAppendix(`${common}
 生成完整独立 HTML 文档，用于排版类与数据统计图表类配图（如甘特图、时间轴图、界面原型图、热力图、散点图、瀑布图、箱线图、仪表图等），可用 HTML/CSS 与内嵌图表图形，不受正文受限 HTML 标签限制；不使用脚本、外部资源或网络依赖。
@@ -235,10 +235,10 @@ function createContentGenerationImageTools({
   imageKinds = [], registerImageKinds = imageKinds, imagePromptAppendix = '', aiImagePromptAppendix = '',
   getImageConfig = () => ({ imageKinds, imagePromptAppendix, aiImagePromptAppendix }),
   sections = [], getSections = () => sections, beforeApply = () => {}, failTask = () => {},
-  taskDir = TASK_DIR, listDir = LIST_DIR, resourceWorkspaceDir,
+  taskDir = TASK_DIR, listDir = LIST_DIR, resourceWorkspaceDir, contentBodyDir,
 }, { Type, workspaceDir: taskWorkspaceDir }) {
-  // 调整会话把任务清单留在自己的工作区，正文、图片和源码保留正式资源根。
-  const workspaceDir = resourceWorkspaceDir || taskWorkspaceDir;
+  // 调整会话或分类会话把任务清单留在自己的工作区，正文、图片和源码统一落在共享正式资源根 contentBodyDir。
+  const workspaceDir = contentBodyDir || resourceWorkspaceDir || taskWorkspaceDir;
   // 记录已耗尽过一轮内部自循环仍无法成图的 image_id，限制最多 1 次简化换图重绘。
   const exhaustedImageIds = new Set();
   // 跨多批 wait=false 非阻塞投递共享的在途配图会话，在 wait=true 汇合或任务中止时释放。
@@ -820,8 +820,9 @@ function createContentGenerationImageTools({
         async (_image, result, combinedSignal) => renderImage(result, combinedSignal));
     },
   }))];
-  return resourceWorkspaceDir ? tools.map(tool => ({
-    ...tool, description: `任务 JSON 和清单位于当前工作区；正文、图片及 source_file 相对路径属于正式资源根 ${resourceWorkspaceDir}。${tool.description}`,
+  const externalRoot = contentBodyDir || resourceWorkspaceDir;
+  return externalRoot && externalRoot !== taskWorkspaceDir ? tools.map(tool => ({
+    ...tool, description: `任务 JSON 和清单位于当前工作区；正文、图片及 source_file 相对路径属于正式资源根 ${externalRoot}。${tool.description}`,
   })) : tools;
 }
 

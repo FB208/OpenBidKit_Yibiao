@@ -28,7 +28,7 @@ export function isFilled(unit: BusinessFillReviewUnit, draft: UnitDraft) {
 
 /**
  * 逐行清单表和可重复条目按行（条）决定待处理：有任一格已填的行，空格待处理；一行都没填时只有第一行待处理，其余行为未使用的空行，导出时删除或留空。
- * 签章格子不算已填。与 Main 的 businessTemplateFillTask.cjs findIdleListUnits 同一规则，改动时同步。
+ * 签章格子不算已填。与 Main 的 contentTools/openxmlBusinessTemplateTool.cjs findIdleListUnits 同一规则，改动时同步。
  */
 export function findIdleListUnitKeys(units: BusinessFillReviewUnit[], isUnitFilled: (unit: BusinessFillReviewUnit) => boolean) {
   const tables = new Map<string, BusinessFillReviewUnit[]>();

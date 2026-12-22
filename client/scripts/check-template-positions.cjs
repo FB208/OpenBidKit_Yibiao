@@ -285,7 +285,8 @@ test('标题段：指定其他段落、写 null 表示没有标题段；默认�
 });
 
 // 规则和页码表：Agent 按全部行逐行决定原地填写（from）、照某行新增（like）或整表重建；新增行落在所照行所在的分段。
-const { collectRuleTableSpecs, checkRulePageResult, describeRuleBasis } = require('../electron/services/rulePageCompileTask.cjs');
+const { collectRuleTableSpecs, describeRuleBasis } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
+const { checkRulePageResult } = require('../electron/services/contentTools/businessAndRuleValidatorTool.cjs');
 const { buildRuleTableFills } = require('../electron/services/rulePageTables.cjs');
 const { readTemplateLayout } = require('../electron/services/pi/piOpenXmlTool.cjs');
 
@@ -315,9 +316,9 @@ function tableRowsText(xml) {
 
 test('应答依据：按目录标明的依据只给对应评分要求，缺失时明确只依据原文条款', () => {
   const references = { technical: '技术评分', business: '' };
-  assert.equal(describeRuleBasis('technical', references), '本表应答技术部分，参考 技术评分要求.md。');
+  assert.equal(describeRuleBasis('technical', references), '本表应答技术部分，参考 材料/技术评分要求.md。');
   assert.equal(describeRuleBasis('business', references), '本表应答商务部分，本次没有商务评分要求，只依据招标原文条款。');
-  assert.match(describeRuleBasis('both', references), /^本表同时应答技术和商务：技术条目参考 技术评分要求\.md；商务条目本次没有商务评分要求/);
+  assert.match(describeRuleBasis('both', references), /^本表同时应答技术和商务：技术条目参考 材料\/技术评分要求\.md；商务条目本次没有商务评分要求/);
   assert.match(describeRuleBasis(undefined, references), /未指定应答依据/);
 });
 
@@ -471,7 +472,7 @@ test('规则表：分段表格新增行落在所照行的分段、照分段行�
 });
 
 // 可重复条目：Agent 标出的段落条目按条编号、逐条填写，未使用的条目整本导出时删除。
-const { groupFieldUnits, buildFieldsInput } = require('../electron/services/businessTemplateFillTask.cjs');
+const { groupFieldUnits, buildFieldsInput, buildFillUnits, buildConfirmedEntries } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
 
 test('可重复条目：字段按条编号并逐条填写，只校验能否执行；未使用的条目回填时标记、截章时删除', async () => {
   const name = 'repeat-source';
@@ -574,7 +575,7 @@ test('可重复条目：字段按条编号并逐条填写，只校验能否执�
 });
 
 // 金额联动：填写 Agent 声明同值和大写，程序只校验能否执行，确认弹窗按来源同步、换算大写。
-const { checkBusinessTemplateFillResult, buildConfirmedEntries } = require('../electron/services/businessTemplateFillTask.cjs');
+const { checkBusinessTemplateFillResult } = require('../electron/services/contentTools/businessAndRuleValidatorTool.cjs');
 
 test('金额联动：links 校验能否执行并记下联动，确认时保留联动；金额换算中文大写', async () => {
   const fields = [
@@ -648,7 +649,6 @@ const { defaultExportFormat } = require('../electron/services/exportFormatDefaul
 const { appendGeneratedChapters } = require('../electron/services/pi/piOpenXmlTool.cjs');
 
 test('商务生成模板：只校验能否执行，占位与已有字段同名时合为同一填写项、新名称须给值；助手追加到底稿末尾并能回填', async () => {
-  const { buildFillUnits } = require('../electron/services/businessTemplateFillTask.cjs');
   const outline = [
     { id: 'n-perf', title: '业绩一览表', content_mode: 'template-fill' },
     { id: 'n-tech', title: '服务方案', content_mode: 'ai-generate' },
@@ -1461,7 +1461,7 @@ test('页码引用：两种写法换成节点标记并可换回，字段值校�
 
 // 资信库企业资料补充字段：填写 Agent 的资信库输入带上有值的新字段，空值不输出。
 test('资信库输入：邮编、传真、法定代表人身份证号和上年度规模指标有值时输出，空值不输出', () => {
-  const { buildCredentialLibraryInput } = require('../electron/services/businessTemplateFillTask.cjs');
+  const { buildCredentialLibraryInput } = require('../electron/services/materialCatalog.cjs');
   const input = buildCredentialLibraryInput({
     profile: {
       companyName: '甲公司', phone: '021-1', fax: '021-2', postalCode: '200000', legalRepresentative: '张三',

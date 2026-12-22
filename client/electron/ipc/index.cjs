@@ -234,6 +234,7 @@ const workspaceDatabaseChannels = [
   'tasks:start-bid-analysis',
   'tasks:cancel-pending-bid-analysis',
   'tasks:start-outline-generation',
+  'tasks:start-outline-node-classification',
   'tasks:confirm-business-fill-review',
   'tasks:suppress-business-fill-review-auto-confirmation',
   'tasks:start-bid-template-extraction',

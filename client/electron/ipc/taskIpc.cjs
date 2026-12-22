@@ -18,6 +18,10 @@ function registerTaskIpc({ taskService }) {
     taskService.subscribe(event.sender);
     return taskService.startOutlineGeneration(payload);
   });
+  ipcMain.handle('tasks:start-outline-node-classification', (event, payload) => {
+    taskService.subscribe(event.sender);
+    return taskService.startOutlineNodeClassification(payload);
+  });
   ipcMain.handle('tasks:confirm-business-fill-review', (event, payload) => {
     taskService.subscribe(event.sender);
     return taskService.confirmBusinessFillReview(payload);

@@ -768,6 +768,8 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
           phase: payload.initial_stage || 'initial',
           agent_connection: 'running',
           session_file: '',
+        }, {
+          preserveWorkspace: persistentConfig.preserve_workspace === true,
         });
       if (!persistentTask) throw new Error('持久 Agent 任务不存在，请重新执行当前业务任务');
       if (persistentTask.state.run_id !== taskId) throw new Error('持久 Agent 任务与当前业务任务不匹配，请重新执行当前业务任务');

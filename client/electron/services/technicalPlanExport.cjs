@@ -1,8 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const cheerio = require('cheerio');
-const { CONTENT_GENERATION_AGENT_TASK_KEY } = require('./contentGenerationAgent.cjs');
-const { countPendingUnits, renderBusinessTemplateForExport } = require('./businessTemplateFillTask.cjs');
+const { countPendingUnits, renderBusinessTemplateForExport } = require('./contentTools/openxmlBusinessTemplateTool.cjs');
 const { collectPageRefNodeIds, collectReferencedNodeIds } = require('./rulePageTables.cjs');
 const { collectOutlineExportEntries, formatPendingMark, getPendingContentModeMessage } = require('./exportService.cjs');
 const { findHtmlStructureIssues } = require('../utils/htmlStructure.cjs');
@@ -62,7 +61,7 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
       if (!state.outlineData?.outline?.length) throw new Error('没有可导出的目录内容');
       const template = exportFormat ? null : templateStore.getTemplate(state.exportTemplateId);
       if (!exportFormat && !template) throw new Error('请先到“长嘛样”选择有效的导出模板');
-      const task = agentService.loadPersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY);
+      const contentBodyDir = technicalPlanStore.getContentBodyDir();
       const boqSource = technicalPlanStore.getPricedBoqSourceInfo?.();
       const externalBoqDocxInput = boqSource?.sourceKind === 'docx' && fs.existsSync(boqSource.absoluteSourcePath)
         ? boqSource.relativeSourcePath
@@ -73,7 +72,7 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
         export_format: exportFormat || template.config,
         export_template_scope: state.exportTemplateScope,
         unify_heading_numbering: state.unifyHeadingNumbering,
-        workspaceDir: task?.paths.workspaceDir,
+        workspaceDir: fs.existsSync(contentBodyDir) ? contentBodyDir : undefined,
         externalBoqDocxInput,
       };
     },

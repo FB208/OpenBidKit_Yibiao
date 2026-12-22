@@ -10,6 +10,7 @@ function nowIso() {
   return new Date().toISOString();
 }
 
+// 将持久任务逻辑标识编码为安全目录名。
 function safeTaskKey(value) {
   const key = String(value || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
   if (!key) throw new Error('持久 Agent 任务缺少有效任务标识');
@@ -48,10 +49,16 @@ function removePersistentAgentTaskRoot(taskRoot) {
   });
 }
 
-// 创建全新的持久任务目录；同一业务任务重新生成时会清空旧现场。
-function createPersistentAgentTask(app, taskKey, state = {}) {
+// 创建全新的持久任务目录；preserveWorkspace 为真时保留调用方已装配的 workspace 与业务基线，仅重置会话与输入基线。
+function createPersistentAgentTask(app, taskKey, state = {}, options = {}) {
   const paths = getPersistentAgentTaskPaths(app, taskKey);
-  removePersistentAgentTaskRoot(paths.taskRoot);
+  if (options.preserveWorkspace === true) {
+    removePersistentAgentTaskRoot(paths.sessionsDir);
+    removePersistentAgentTaskRoot(path.join(paths.taskRoot, 'baseline'));
+    fs.rmSync(paths.resultFile, { force: true });
+  } else {
+    removePersistentAgentTaskRoot(paths.taskRoot);
+  }
   fs.mkdirSync(paths.workspaceDir, { recursive: true });
   fs.mkdirSync(paths.sessionsDir, { recursive: true });
   const nextState = {
@@ -98,6 +105,8 @@ function deletePersistentAgentTask(app, taskKey) {
 }
 
 module.exports = {
+  safeTaskKey,
+  removePersistentAgentTaskRoot,
   createPersistentAgentTask,
   deletePersistentAgentTask,
   getPersistentAgentSessionPath,

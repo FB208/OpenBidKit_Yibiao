@@ -14,7 +14,7 @@ function isPackagedApp() {
   return true;
 }
 
-// 解析运行时闭源专项指南 orchestrator.wasm 文件路径。
+// 解析运行时专项指南 orchestrator.wasm 文件路径。
 function getOrchestratorWasmPath() {
   if (isPackagedApp()) {
     return path.join(process.resourcesPath, 'orchestrator', 'orchestrator.wasm');
@@ -60,7 +60,13 @@ function resetOrchestratorCache() {
   cachedRuntime = null;
 }
 
-// 通过 C-ABI 同步调用闭源专项指南动作，自动管理 WASM 线性内存分配与释放。
+// 启动前核验 orchestrator.wasm 文件魔数与 C-ABI 导出符号完整可用。
+function verifyOrchestratorReady() {
+  loadOrchestratorInstance();
+  return true;
+}
+
+// 通过 C-ABI 同步调用专项指南只读动作，自动管理 WASM 线性内存分配与释放。
 function invokeOrchestrator(action, payload = {}) {
   const wasm = loadOrchestratorInstance();
   const requestBytes = Buffer.from(JSON.stringify({ action, payload }), 'utf8');
@@ -96,26 +102,37 @@ function invokeOrchestrator(action, payload = {}) {
   return parsed.data;
 }
 
-// 正文生成启动时排定各目录分类的串并行执行批次。
-function startSchedule(payload) {
-  return invokeOrchestrator('start_schedule', payload);
+// 接口 1：读取专项指南全量分类调度声明数组。
+function getGuideDeclarations() {
+  const data = invokeOrchestrator('get_guide_declarations', {});
+  return Array.isArray(data?.declarations) ? data.declarations : [];
 }
 
-// 获取闭源专项分类的执行方案（支持一次请求多类）。
-function getExecutionPlan(payload) {
-  return invokeOrchestrator('get_execution_plan', payload);
+// 接口 2：按分类 ruleId（即 contentMode）与 ProjectContext 读取专项执行规则。
+function getGuideExecutionRules({ ruleId, contentMode, projectContext }) {
+  return invokeOrchestrator('get_execution_rules', {
+    ruleId: String(ruleId || contentMode || '').trim(),
+    projectContext,
+  });
 }
 
-// 提交某分类执行结果，执行分级校验并推进下一批次。
-function submitExecutionResult(payload) {
-  return invokeOrchestrator('submit_execution_result', payload);
+// 接口 3：按阶段自动拉取专项硬结构与同会话自检验收规则（方式 A）。
+function getGuideValidationRules({ ruleId, contentMode, stage, hardRuleKeys = [], agentReviewKeys = [], projectContext }) {
+  return invokeOrchestrator('get_validation_rules', {
+    ruleId: String(ruleId || contentMode || '').trim(),
+    stage: String(stage || '').trim(),
+    hardRuleKeys,
+    agentReviewKeys,
+    projectContext,
+  });
 }
 
 module.exports = {
   getOrchestratorWasmPath,
   resetOrchestratorCache,
+  verifyOrchestratorReady,
   invokeOrchestrator,
-  startSchedule,
-  getExecutionPlan,
-  submitExecutionResult,
+  getGuideDeclarations,
+  getGuideExecutionRules,
+  getGuideValidationRules,
 };

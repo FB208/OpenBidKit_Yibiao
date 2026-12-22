@@ -248,6 +248,10 @@ async function runBidSectionExtractionTask({ aiService, workspaceStore, updateTa
       bidSections: merged.sections,
       bidSectionExtractionStatus: 'success',
       bidSectionExtractionError: undefined,
+      darkBidMode: null,
+      darkBidSourceHash: null,
+    }, {
+      technicalPlanPatch: { darkBidMode: null, darkBidSourceHash: null },
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : '多标段识别失败';

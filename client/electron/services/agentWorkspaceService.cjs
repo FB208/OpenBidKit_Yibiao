@@ -1,9 +1,8 @@
 const crypto = require('node:crypto');
 const { OUTLINE_AGENT_TASK_KEY } = require('./outlineGenerationAgentV2Config.cjs');
 const { GLOBAL_FACTS_AGENT_TASK_KEY } = require('./globalFactsAgentV2Config.cjs');
-const { CONTENT_GENERATION_AGENT_TASK_KEY } = require('./contentGenerationAgent.cjs');
 const { BID_DOCUMENT_ADJUSTMENT_KEY } = require('./bidDocumentAdjustmentContext.cjs');
-const { BUSINESS_TEMPLATE_FILL_AGENT_TASK_KEY, RULE_PAGE_AGENT_TASK_KEY } = require('./businessTemplateFillAgentConfig.cjs');
+const { isContentTaskKey } = require('./contentTools/agentSessionRuntimeTool.cjs');
 const { FEASIBILITY_OUTLINE_AGENT_TASK_KEY } = require('./feasibilityOutlineAgentConfig.cjs');
 const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
 
@@ -24,6 +23,7 @@ function hasGeneratedBody(items, plan = {}) {
         plan.contentGenerationSections?.[item.id]?.status === 'success'
         || Object.hasOwn(plan.contentGenerationRuntime?.section_words || {}, item.id)
         || plan.contentGenerationRuntime?.html_output?.word_sections.some(section => section.section_id === item.id)
+        || plan.contentGenerationRuntime?.tasks?.some(t => t.outputKind === 'section-html' && t.completedNodeIds?.includes(item.id))
       ))
   ));
 }
@@ -34,8 +34,10 @@ const STEP_WORKSPACE_IDS = Object.freeze({
   'content-edit': BID_DOCUMENT_ADJUSTMENT_KEY,
 });
 
-// 正文阶段的程序会话成为主会话时，桌宠统一显示投标文件调整工作区。
-const DOCUMENT_STAGE_TASK_KEYS = new Set([CONTENT_GENERATION_AGENT_TASK_KEY, BUSINESS_TEMPLATE_FILL_AGENT_TASK_KEY, RULE_PAGE_AGENT_TASK_KEY]);
+// 判断指定任务标识是否属于正文阶段持久会话（桌宠统一显示投标文件调整工作区）。
+function isDocumentStageTaskKey(key) {
+  return isContentTaskKey(key);
+}
 
 const TECHNICAL_PLAN_SECTIONS = new Set(['technical-plan']);
 
@@ -127,6 +129,7 @@ function createAgentWorkspaceService({ agentService, taskService, technicalPlanS
     'bid-analysis': '招标文件解析',
     'outline-generation': '目录生成',
     'outline-adjustment': '目录AI调整',
+    'outline-node-classification': '目录分类识别',
     'bid-template-extraction': '投标模版提取',
     'rule-page-compile': '规则和页码编制',
     'global-facts-generation': '全局事实设定',
@@ -345,7 +348,7 @@ function createAgentWorkspaceService({ agentService, taskService, technicalPlanS
       pendingPrimaryWorkspaceId = null;
     }
     const primaryKey = String(agentService.getPrimarySession()?.task_key || '');
-    const taskKey = DOCUMENT_STAGE_TASK_KEYS.has(primaryKey) ? BID_DOCUMENT_ADJUSTMENT_KEY : primaryKey;
+    const taskKey = isDocumentStageTaskKey(primaryKey) ? BID_DOCUMENT_ADJUSTMENT_KEY : primaryKey;
     return providers.some((provider) => provider.id === taskKey) ? taskKey : null;
   }
 
