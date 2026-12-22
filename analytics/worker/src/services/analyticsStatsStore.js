@@ -1348,6 +1348,63 @@ export async function queryStatsModelTrend(env, projectName, days) {
   return { days, dates, total, series };
 }
 
+// 公开每日文本 Token 总量趋势：窗口为 [今天-days .. 昨天]，仅聚合全网总量，不返回域名或 IP 明细。
+export async function queryPublicDailyTokenTrend(env, projectName, days) {
+  const db = requireStatsDb(env);
+  const windowStart = getBusinessDateDaysAgo(days);
+  const windowEnd = getBusinessDateDaysAgo(1);
+  const rolledDates = await queryModelRolledDates(db, projectName, windowStart, windowEnd);
+  let aeStart = windowStart;
+  while (aeStart <= windowEnd && rolledDates.has(aeStart)) {
+    aeStart = addBusinessDateDays(aeStart, 1);
+  }
+  const dailyEnd = addBusinessDateDays(aeStart, -1);
+
+  const [dailyRows, aeRows] = await Promise.all([
+    dailyEnd >= windowStart
+      ? all(db, `
+          SELECT
+            activity_date AS activityDate,
+            SUM(total_tokens) AS totalTokens
+          FROM stats_models_daily
+          WHERE project_name = ? AND request_type = 'text'
+            AND activity_date >= ? AND activity_date <= ?
+          GROUP BY activityDate
+        `, [projectName, windowStart, dailyEnd])
+      : [],
+    aeStart <= windowEnd
+      ? queryAnalytics(env, `
+          SELECT
+            ${businessDateSqlExpression()} AS activityDate,
+            SUM(double4 * _sample_interval) AS totalTokens
+          FROM ${DATASET}
+          WHERE blob1 = ${sqlString(projectName)}
+            AND blob2 = 'ai_request'
+            AND blob12 = 'text'
+            AND blob11 != ''
+            AND ${businessDateRangeCondition(aeStart, windowEnd)}
+          GROUP BY activityDate
+        `).then((result) => result.data || [])
+      : [],
+  ]);
+
+  const byDate = new Map();
+  for (const row of [...dailyRows, ...aeRows]) {
+    const date = String(row.activityDate || '').slice(0, 10);
+    const tokens = number(row.totalTokens);
+    if (!date || tokens <= 0) continue;
+    byDate.set(date, (byDate.get(date) || 0) + tokens);
+  }
+
+  const dates = [];
+  for (let cursor = windowStart; cursor <= windowEnd; cursor = addBusinessDateDays(cursor, 1)) {
+    dates.push(cursor);
+  }
+  const total = dates.map((date) => number(byDate.get(date)));
+
+  return { days, dates, total };
+}
+
 function createAgentRuntimeSummary(source = {}) {
   const successCount = number(source.successCount ?? source.success_count);
   const failedCount = number(source.failedCount ?? source.failed_count);

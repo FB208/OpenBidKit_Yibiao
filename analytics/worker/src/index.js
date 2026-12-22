@@ -14,6 +14,7 @@ import { handleAdminModelInfoCache, handleAdminModelInfoOverride, handlePublicMo
 import { handleAdminNotice, handlePublicNotice, handlePublicNoticeDelivered, handlePublicNoticeLatest, handlePublicNotices } from './routes/notice.js';
 import { handleOverview } from './routes/overview.js';
 import { handleProjects } from './routes/projects.js';
+import { handlePublicModelTrendSvg } from './routes/publicModelTrend.js';
 import { handleRetention } from './routes/retention.js';
 import { handleAdminResources, handlePublicResources, handleResourceImage } from './routes/resources.js';
 import { handleAdminPluginSync, handleAdminPlugins, handlePublicPluginDownload, handlePublicPlugins } from './routes/plugins.js';
@@ -50,6 +51,7 @@ const routes = new Map([
   ['/plugins/download', handlePublicPluginDownload],
   ['/dependencies', handlePublicDependencies],
   ['/dependencies/download', handlePublicDependencyDownload],
+  ['/public/model-trend.svg', handlePublicModelTrendSvg],
   ['/api/projects', handleProjects],
   ['/api/notice', handleAdminNotice],
   ['/api/changelogs', handleAdminChangelogs],
@@ -80,18 +82,18 @@ const routes = new Map([
 ]);
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: corsHeaders });
     }
 
     const url = new URL(request.url);
-    if (url.pathname !== '/ip-blocks' && !url.pathname.startsWith('/api/') && await isRequestIpBlocked(env, request)) {
+    if (url.pathname !== '/ip-blocks' && !url.pathname.startsWith('/api/') && !url.pathname.startsWith('/public/') && await isRequestIpBlocked(env, request)) {
       return new Response(null, { status: 204, headers: corsHeaders });
     }
     const handler = routes.get(url.pathname);
     if (handler) {
-      return handler(request, env, url);
+      return handler(request, env, url, ctx);
     }
 
     return json({ code: 404, message: 'not found' }, { status: 404 });
