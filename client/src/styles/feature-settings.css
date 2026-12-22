@@ -2000,3 +2000,297 @@ fieldset.settings-list {
   color: var(--yb-text-soft);
   font-weight: 600;
 }
+
+/* 模型服务提供商自定义下拉框（ModelProviderSelect，金银推荐梯队） */
+.provider-select-trigger {
+  display: flex;
+  width: 100%;
+  min-height: 38px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px;
+  color: var(--yb-text);
+  font-size: 13px;
+  text-align: left;
+  background-color: #eef3fa;
+  border: 1px solid #ccd6e3;
+  border-radius: var(--yb-radius-md);
+  outline: none;
+  transition: background var(--yb-duration-fast) ease, border-color var(--yb-duration-fast) ease, box-shadow var(--yb-duration-fast) ease;
+}
+
+.provider-select-trigger:hover {
+  background-color: #f4f7fc;
+  border-color: #aebed3;
+}
+
+.provider-select-trigger.is-open,
+.provider-select-trigger:focus-visible {
+  outline: none;
+  background-color: #ffffff;
+  border-color: rgba(33, 116, 253, 0.5);
+  box-shadow: var(--yb-focus-ring);
+}
+
+.provider-select-trigger.is-gold {
+  color: #6e3d04;
+  font-weight: 700;
+  background: linear-gradient(120deg, #fffdf7 0%, #fef4d8 100%);
+  border-color: #e2b04a;
+  box-shadow: 0 2px 8px rgba(202, 138, 4, 0.12);
+}
+
+.provider-select-trigger.is-gold:hover {
+  background: linear-gradient(120deg, #fffaf0 0%, #fdedc4 100%);
+  border-color: #cf921c;
+}
+
+.provider-select-trigger.is-gold.is-open,
+.provider-select-trigger.is-gold:focus-visible {
+  background: linear-gradient(120deg, #fffdf7 0%, #fef4d8 100%);
+  border-color: #cc8b14;
+  box-shadow: 0 0 0 3px rgba(217, 146, 18, 0.2);
+}
+
+.provider-select-trigger.is-silver {
+  color: #334155;
+  font-weight: 600;
+  background: linear-gradient(120deg, #f8fafc 0%, #eff3f8 100%);
+  border-color: #bcc8d8;
+}
+
+.provider-select-trigger.is-silver:hover {
+  background: linear-gradient(120deg, #f4f7fb 0%, #e9eff6 100%);
+  border-color: #94a3b8;
+}
+
+.provider-select-trigger.is-silver.is-open,
+.provider-select-trigger.is-silver:focus-visible {
+  background: linear-gradient(120deg, #f8fafc 0%, #eff3f8 100%);
+  border-color: #64748b;
+  box-shadow: 0 0 0 3px rgba(100, 116, 139, 0.18);
+}
+
+.provider-select-trigger-main,
+.provider-select-option-main {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+  gap: 7px;
+}
+
+.provider-select-option-main {
+  gap: 8px;
+}
+
+.provider-select-trigger-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+}
+
+.provider-select-trigger-icon.is-gold {
+  color: #c77d0a;
+}
+
+.provider-select-trigger-icon.is-silver {
+  color: #64748b;
+}
+
+.provider-select-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.provider-select-chevron {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  color: #536176;
+  transition: transform var(--yb-duration-fast) var(--yb-ease), color var(--yb-duration-fast) ease;
+}
+
+.provider-select-trigger.is-gold .provider-select-chevron {
+  color: #9e6208;
+}
+
+.provider-select-trigger.is-silver .provider-select-chevron {
+  color: #64748b;
+}
+
+.provider-select-trigger.is-open .provider-select-chevron {
+  transform: rotate(180deg);
+}
+
+.provider-select-menu {
+  z-index: 120;
+  display: flex;
+  width: var(--radix-popover-trigger-width);
+  max-width: calc(100vw - 24px);
+  max-height: min(400px, calc(var(--radix-popover-content-available-height, 400px) - 8px));
+  flex-direction: column;
+  gap: 5px;
+  overflow-y: auto;
+  padding: 7px;
+  background: var(--yb-surface);
+  border: 1px solid #dbe4f0;
+  border-radius: 14px;
+  box-shadow: 0 20px 48px rgba(23, 32, 51, 0.14), 0 4px 12px rgba(23, 32, 51, 0.06);
+  outline: none;
+}
+
+.provider-select-group-head {
+  padding: 3px 8px 1px;
+  color: var(--yb-text-muted);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.provider-select-divider {
+  height: 1px;
+  margin: 4px 6px 2px;
+  background: var(--yb-border-soft);
+}
+
+.provider-select-option {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  color: var(--yb-text);
+  font-size: 13px;
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  outline: none;
+  transition: background var(--yb-duration-fast) ease, border-color var(--yb-duration-fast) ease, box-shadow var(--yb-duration-fast) ease;
+}
+
+.provider-select-option:hover,
+.provider-select-option:focus-visible {
+  outline: none;
+  background: #f3f6fb;
+}
+
+.provider-select-option.is-selected {
+  color: var(--yb-primary-deep);
+  font-weight: 600;
+  background: #eef4ff;
+}
+
+/* 冠军金：易标官方API */
+.provider-select-option.is-gold {
+  padding: 10px 11px;
+  color: #6b3b03;
+  font-weight: 700;
+  background: linear-gradient(125deg, #fffcf2 0%, #fef3d4 55%, #fff8e4 100%);
+  border: 1.5px solid #e5b752;
+  box-shadow: 0 4px 12px rgba(202, 138, 4, 0.14);
+}
+
+.provider-select-option.is-gold:hover,
+.provider-select-option.is-gold:focus-visible {
+  background: linear-gradient(125deg, #fff7e0 0%, #fceac0 100%);
+  border-color: #d19318;
+  box-shadow: 0 6px 16px rgba(202, 138, 4, 0.22);
+}
+
+.provider-select-option.is-gold.is-selected {
+  color: #5c3102;
+  background: linear-gradient(125deg, #fff5d6 0%, #fce6b2 100%);
+  border-color: #c7830c;
+  box-shadow: 0 0 0 2px rgba(217, 146, 18, 0.2), 0 4px 12px rgba(202, 138, 4, 0.18);
+}
+
+/* 亚军银：金龙中转站 */
+.provider-select-option.is-silver {
+  padding: 9px 11px;
+  color: #334155;
+  font-weight: 600;
+  background: linear-gradient(125deg, #f9fbfd 0%, #f1f5f9 100%);
+  border: 1px solid #cbd5e1;
+}
+
+.provider-select-option.is-silver:hover,
+.provider-select-option.is-silver:focus-visible {
+  background: linear-gradient(125deg, #f3f6fa 0%, #e7edf4 100%);
+  border-color: #94a3b8;
+}
+
+.provider-select-option.is-silver.is-selected {
+  color: #1e293b;
+  background: linear-gradient(125deg, #eff3f8 0%, #e4ebf3 100%);
+  border-color: #7c8ea5;
+  box-shadow: 0 0 0 2px rgba(100, 116, 139, 0.14);
+}
+
+.provider-select-rank {
+  display: inline-flex;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  border-radius: 7px;
+}
+
+.provider-select-rank.is-gold {
+  color: #ffffff;
+  background: linear-gradient(135deg, #f6be3d 0%, #d8830d 55%, #b56105 100%);
+  box-shadow: 0 2px 7px rgba(196, 114, 8, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.42);
+}
+
+.provider-select-rank.is-silver {
+  color: #334155;
+  background: linear-gradient(135deg, #eef2f6 0%, #cbd5e1 55%, #94a3b8 100%);
+  border: 1px solid #b5c2d1;
+  box-shadow: 0 1px 4px rgba(100, 116, 139, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+
+.provider-select-badge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  border-radius: var(--yb-radius-pill);
+  font-size: 12px;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.provider-select-badge.is-gold {
+  padding: 2px 9px;
+  color: #ffffff;
+  font-weight: 700;
+  background: linear-gradient(120deg, #e29515 0%, #b86606 100%);
+  box-shadow: 0 2px 6px rgba(184, 102, 6, 0.28);
+}
+
+.provider-select-badge.is-silver {
+  padding: 1px 8px;
+  color: #475569;
+  font-weight: 600;
+  background: linear-gradient(180deg, #ffffff 0%, #eef2f7 100%);
+  border: 1px solid #c2cedc;
+}
+
+.provider-select-check {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  color: var(--yb-primary);
+}
+
+.provider-select-option.is-gold .provider-select-check {
+  color: #b86a06;
+}
+
+.provider-select-option.is-silver .provider-select-check {
+  color: #475569;
+}

@@ -8,6 +8,8 @@ import type { AgentSelfCheckResult, AgentSelfCheckStepStatus, AiRequestMode, Cli
 import type { SettingsPageRequest, SettingsPageState, SettingsTab } from '../types';
 import ChangelogDialog from '../../changelog/components/ChangelogDialog';
 import { useChangelogUnread } from '../../changelog/hooks/useChangelogUnread';
+import ModelProviderSelect from '../components/ModelProviderSelect';
+import type { ModelProviderOption } from '../components/ModelProviderSelect';
 import OfficialApiPanel from '../components/OfficialApiPanel';
 import type { OfficialApiTab } from '../components/OfficialApiPanel';
 import StorageSpaceDialog from '../components/StorageSpaceDialog';
@@ -59,9 +61,9 @@ function getLicenseSourceLabel(status: LicenseRuntimeStatus | null) {
   return status.sourceTrusted ? '官方发行版' : '不可信的客户端来源';
 }
 
-const textModelProviders: Array<{ value: TextModelProvider; label: string }> = [
-  { value: 'official', label: '易标官方API' },
-  { value: 'jinlong', label: '金龙中转站【推荐】' },
+const textModelProviders: Array<ModelProviderOption<TextModelProvider>> = [
+  { value: 'official', label: '易标官方API', tier: 'gold', badge: '推荐·官方' },
+  { value: 'jinlong', label: '金龙中转站', tier: 'silver', badge: '推荐·支持接入任意工具' },
   { value: 'volcengine', label: '火山方舟' },
   { value: 'deepseek', label: 'DeepSeek' },
   { value: 'agnes', label: 'Agnes AI' },
@@ -208,9 +210,9 @@ function textProfileFromState(textModel: SettingsPageState['textModel']): TextMo
   };
 }
 
-const imageProviders: Array<{ value: ImageModelProvider; label: string }> = [
-  { value: 'official', label: '易标官方API' },
-  { value: 'jinlong', label: '金龙中转站【推荐】' },
+const imageProviders: Array<ModelProviderOption<ImageModelProvider>> = [
+  { value: 'official', label: '易标官方API', tier: 'gold', badge: '推荐·官方' },
+  { value: 'jinlong', label: '金龙中转站', tier: 'silver', badge: '推荐·支持接入任意工具' },
   { value: 'volcengine', label: '火山方舟' },
   { value: 'google-ai-studio', label: 'Google AI Studio' },
   { value: 'agnes', label: 'Agnes AI' },
@@ -676,7 +678,7 @@ interface SettingsPageProps {
 function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, registerLeaveGuard }: SettingsPageProps) {
   const [state, setState] = useState<SettingsPageState>(initialState);
   const [activeTab, setActiveTab] = useState<SettingsTab>(() => request?.tab ?? 'general');
-  const textProviderRef = useRef<HTMLSelectElement>(null);
+  const textProviderRef = useRef<HTMLButtonElement>(null);
   const [savedConfig, setSavedConfig] = useState<ClientConfig | null>(null);
   const [officialApiTab, setOfficialApiTab] = useState<OfficialApiTab>('statement');
   const [textModels, setTextModels] = useState<string[]>([]);
@@ -1915,21 +1917,18 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
         <section className={`settings-page-section${state.textModel.provider === 'official' ? ' settings-official-api' : ''}`}>
           <div className="settings-group-title">服务商配置</div>
           <div className="settings-list">
-            <label className="settings-row">
+            <div className="settings-row">
               <div className="settings-row-copy">
                 <strong>服务提供商</strong>
                 {state.textModel.provider !== 'official' && <span>选择服务商会自动使用预置 Base URL；只有自定义服务商允许修改</span>}
               </div>
-              <select
-                ref={textProviderRef}
+              <ModelProviderSelect
+                triggerRef={textProviderRef}
                 value={state.textModel.provider}
-                onChange={(event) => updateTextModelProvider(event.target.value as TextModelProvider)}
-              >
-                {textModelProviders.map((provider) => (
-                  <option value={provider.value} key={provider.value}>{provider.label}</option>
-                ))}
-              </select>
-            </label>
+                options={textModelProviders}
+                onChange={updateTextModelProvider}
+              />
+            </div>
           </div>
           {state.textModel.provider === 'official' ? (
             <OfficialApiPanel
@@ -2153,23 +2152,17 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
           </div>
           <div className="settings-group-title">服务商配置</div>
           <div className="settings-list">
-            <label className="settings-row">
+            <div className="settings-row">
               <div className="settings-row-copy">
                 <strong>服务提供商</strong>
                 {state.imageModel.provider !== 'official' && <span>各家生图接口不统一，先选择服务商再配置模型</span>}
               </div>
-              <select
+              <ModelProviderSelect
                 value={state.imageModel.provider}
-                onChange={(event) => {
-                  const provider = event.target.value as ImageModelProvider;
-                  updateImageModelProvider(provider);
-                }}
-              >
-                {imageProviders.map((provider) => (
-                  <option value={provider.value} key={provider.value}>{provider.label}</option>
-                ))}
-              </select>
-            </label>
+                options={imageProviders}
+                onChange={updateImageModelProvider}
+              />
+            </div>
             {state.imageModel.provider !== 'official' && (
               <>
                 <label className="settings-row">
