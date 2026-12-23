@@ -1,0 +1,67 @@
+name: Retry Release macOS
+
+on:
+  workflow_run:
+    workflows: ["Release Client"]
+    types:
+      - completed
+
+permissions:
+  actions: write
+
+jobs:
+  retry-unacquired-macos:
+    name: Retry unacquired macOS jobs
+    # 仅在发布流失败且未超过自动重试上限时触发（原始 1 次 + 最多自动重试 4 次）
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 5
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check failed jobs and rerun if macOS runner was not acquired
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          jobs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=100")"
+
+          # 统计未分配到托管机（未执行任何步骤）的 macOS 构建任务数
+          unacquired_macos_count="$(echo "$jobs_json" | jq '
+            [.jobs[] | select(
+              (.name | startswith("Build macOS "))
+              and (.conclusion == "cancelled" or .conclusion == "failure")
+              and ((.runner_id // 0) == 0)
+              and ((.steps | length) == 0)
+            )] | length
+          ')"
+
+          if [ "$unacquired_macos_count" -eq 0 ]; then
+            echo "No unacquired macOS runner jobs found in attempt ${RUN_ATTEMPT}; skipping auto-retry."
+            exit 0
+          fi
+
+          # 若存在其他实际执行后失败的任务，说明不是单纯排队问题，不盲目重试
+          other_failed_count="$(echo "$jobs_json" | jq '
+            [.jobs[] | select(
+              .conclusion == "failure"
+              and (
+                ((.name | startswith("Build macOS ")) | not)
+                or ((.runner_id // 0) != 0)
+                or ((.steps | length) > 0)
+              )
+            )] | length
+          ')"
+
+          if [ "$other_failed_count" -gt 0 ]; then
+            echo "Detected ${other_failed_count} non-queue failure(s); skipping auto-retry."
+            exit 0
+          fi
+
+          wait_seconds=$((RUN_ATTEMPT * 180))
+          echo "Detected ${unacquired_macos_count} unacquired macOS job(s) on attempt ${RUN_ATTEMPT}. Waiting ${wait_seconds}s before rerunning failed jobs..."
+          sleep "$wait_seconds"
+
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/rerun-failed-jobs"
+          echo "Triggered rerun-failed-jobs for run ${RUN_ID}."
