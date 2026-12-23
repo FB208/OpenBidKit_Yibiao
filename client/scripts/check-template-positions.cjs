@@ -1189,7 +1189,14 @@ test('分组提取走通（假 Agent）：程序抽章扫描、按章节分组�
         }
         fs.writeFileSync(path.join(dir, '投标模版字段分类.json'), JSON.stringify({ fields: [...fields.values()], ignored_candidate_ids: [] }), 'utf8');
       }
-      await tool.execute('1', { action: 'apply-template-fields', fields_file: '投标模版字段分类.json' });
+      const applyResult = await tool.execute('1', { action: 'apply-template-fields', fields_file: '投标模版字段分类.json' });
+      const applyPayload = JSON.parse(applyResult.content[0].text);
+      assert.ok(typeof applyPayload.preview_text === 'string' && applyPayload.preview_text.length > 0, '直接内联返回效果正文');
+      assert.equal(applyResult.details.preview_inlined, true);
+      if (payload.title.includes('组）')) {
+        assert.ok(!payload.files.some((file) => file.path === '投标模版正文.txt'), '分组工作区不再挂载整本模版全文');
+        assert.ok(typeof payload.workspace_instructions === 'string' && payload.workspace_instructions.includes('分组分类公共规则'));
+      }
       await tool.execute('2', { action: 'confirm-template-fields' });
       const report = await payload.validateOutput(
         { output_content: fs.readFileSync(path.join(dir, payload.output_file), 'utf8') },
@@ -1293,6 +1300,138 @@ test('分组提取走通（假 Agent）：程序抽章扫描、按章节分组�
   assert.equal(guidedRuns.filter((item) => item.title.includes('第 2/2 组')).length, 2, '第 2 组带指导重跑一次');
   const retryGroup2 = guidedRuns.filter((item) => item.title.includes('第 2/2 组'))[1];
   assert.match(retryGroup2.prompt, /补齐漏掉的候选后重新应用并确认/);
+
+  // 边界修正增量重跑：第 1 章末尾误含下一章的独立附件号段落，修正后第 3 章（第 2 组）未变动直接平移复用，不重跑第 3 章。
+  samples.buildDocx(planDir, 'flow-boundary.docx', [
+    para('投标书', '<w:pStyle w:val="1"/>'), para('投标人名称：____'), ...blanks('事项', 34),
+    para('附件二'),
+    para('授权书', '<w:pStyle w:val="1"/>'), para('投标人名称：____'), ...blanks('条款', 34),
+    para('承诺书', '<w:pStyle w:val="1"/>'), para('投标人名称：____'), ...blanks('承诺', 34),
+    sectPr(),
+  ].join(''));
+  const boundaryItems = [
+    { id: 'b1', title: '投标书', path: '投标书', auto_fill: true, source: { start: 0, end: 37 } },
+    { id: 'b2', title: '授权书', path: '授权书', auto_fill: true, source: { start: 37, end: 73 } },
+    { id: 'b3', title: '承诺书', path: '承诺书', auto_fill: true, source: { start: 73, end: 109 } },
+  ];
+  const boundaryStore = {
+    ...store,
+    listTenderSourceDocxRelativePaths: () => ['technical-plan/flow-boundary.docx'],
+    resolveTenderSourceDocxPath: () => ['technical-plan/flow-boundary.docx'],
+  };
+  const boundaryRuns = [];
+  let reportedOnce = false;
+  const boundaryAgentService = {
+    deletePersistentTask() {},
+    async runTask(payload) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), '假边界Agent-'));
+      for (const file of payload.files) fs.writeFileSync(path.join(dir, file.path), file.content, 'utf8');
+      const tool = createPiOpenXmlTool({ workspaceDir: dir, Type, ...payload.open_xml_tool });
+      if (payload.title === '投标模版抽章') {
+        assert.match(payload.prompt, /不得照搬.*原有的 source/);
+        await tool.execute('loc', {
+          action: 'extract-chapters',
+          chapters: [
+            { id: 'b1', title: '投标书', startBlock: 0, endBlock: 36 },
+            { id: 'b2', title: '授权书', startBlock: 36, endBlock: 73 },
+            { id: 'b3', title: '承诺书', startBlock: 73, endBlock: 109 },
+          ],
+        });
+        return { task_id: payload.task_id, session_id: 'loc', validation_result: true };
+      }
+      const { candidates } = JSON.parse(fs.readFileSync(path.join(dir, '投标模版字段候选.json'), 'utf8'));
+      const chapterSet = [...new Set(candidates.map((item) => item.chapter_id))];
+      boundaryRuns.push({ title: payload.title, chapters: chapterSet });
+      const fields = new Map();
+      for (const candidate of candidates) {
+        const label = candidate.context.split('：')[0];
+        const key = label === '投标人名称' ? label : `${label}-${candidate.chapter_id}`;
+        if (!fields.has(key)) fields.set(key, { name: key, subject: '投标人', fill_by: 'ai', candidate_ids: [] });
+        fields.get(key).candidate_ids.push(candidate.candidate_id);
+      }
+      const boundaryIssues = (!reportedOnce && chapterSet.includes('b1'))
+        ? [{ chapter_id: 'b1', problem: '末尾的附件二属于下一章授权书' }]
+        : [];
+      if (boundaryIssues.length) reportedOnce = true;
+      fs.writeFileSync(path.join(dir, '投标模版字段分类.json'), JSON.stringify({
+        fields: [...fields.values()],
+        ignored_candidate_ids: [],
+        ...(boundaryIssues.length ? { boundary_issues: boundaryIssues } : {}),
+      }), 'utf8');
+      await tool.execute('1', { action: 'apply-template-fields', fields_file: '投标模版字段分类.json' });
+      await tool.execute('2', { action: 'confirm-template-fields' });
+      const report = await payload.validateOutput({ output_content: fs.readFileSync(path.join(dir, payload.output_file), 'utf8') });
+      assert.deepEqual(report.issues, []);
+      return { task_id: payload.task_id, session_id: 's', validation_result: report.value };
+    },
+  };
+  const simpleNamingAi = {
+    getTextQueueStatus: () => ({ limit: 4 }),
+    async collectJsonResponse(request) {
+      const plan = { changes: [] };
+      request.validator(plan);
+      return plan;
+    },
+  };
+  const boundaryResult = await runTemplateExtractionTask({
+    agentService: boundaryAgentService,
+    aiService: simpleNamingAi,
+    workspaceStore: boundaryStore,
+    openXmlHelperService: service,
+    taskId: 'flow-boundary',
+    items: boundaryItems,
+  });
+  // 第 1 轮跑了 b1、b2、b3 三组；第 2 轮未变动的 b3 直接复用，仅重跑边界变化的 b1、b2。
+  assert.equal(boundaryRuns.filter((run) => run.chapters.includes('b3')).length, 1, '未变动的第 3 章不重跑');
+  assert.equal(boundaryRuns.filter((run) => run.chapters.includes('b1')).length, 2, '边界变化的第 1 章重跑一次');
+  assert.equal(boundaryRuns.filter((run) => run.chapters.includes('b2')).length, 2, '相邻边界变化的第 2 章重跑一次');
+  assert.equal(boundaryResult.field_count, 105);
+
+  // 分组模式（scoped=true）下若单章效果正文超过 40,000 字符上限，工具结果不再直接塞入 preview_text，但仍写出文件供分段读取。
+  const hugeDir = fs.mkdtempSync(path.join(os.tmpdir(), '超长分组预览-'));
+  const hugeText = '超长技术参数预印条款文字'.repeat(3600);
+  samples.buildDocx(planDir, 'huge-group-source.docx', [
+    para('大表章节', '<w:pStyle w:val="1"/>'),
+    para(hugeText),
+    para('响应人：____'),
+    sectPr(),
+  ].join(''));
+  fs.writeFileSync(
+    planFile('huge-group-source.chapters.json'),
+    JSON.stringify({ version: 1, chapters: [{ id: 'hg1', title: '大表章节', auto_fill: true, start_block: 0, end_block: 3 }] }),
+    'utf8',
+  );
+  const { candidateData: hugeCand } = await service.runJob({
+    action: 'scan-template-fields',
+    request: { input: 'technical-plan/huge-group-source.docx' },
+  }).then((res) => ({
+    candidateData: JSON.parse(fs.readFileSync(path.join(res.jobDir, 'template-field-candidates.json'), 'utf8')),
+  }));
+  fs.writeFileSync(path.join(hugeDir, '投标模版字段分类.json'), JSON.stringify({
+    fields: [{ name: '响应人名称', subject: '响应人', fill_by: 'ai', candidate_ids: [hugeCand.candidates[0].candidate_id] }],
+    ignored_candidate_ids: [],
+  }), 'utf8');
+  const hugeTool = createPiOpenXmlTool({
+    workspaceDir: hugeDir,
+    Type,
+    openXmlHelperService: service,
+    listBusinessSources: () => ['technical-plan/huge-group-source.docx'],
+    resolveAgentSources: () => ['technical-plan/huge-group-source.docx'],
+    bidTemplateSourcePath: planFile('huge-group-source.docx'),
+    bidTemplateSourceRelativePath: 'technical-plan/huge-group-source.docx',
+    bidTemplatePath: planFile('huge-group-out.docx'),
+    bidTemplateRelativePath: 'technical-plan/huge-group-out.docx',
+    bidTemplateFieldsPath: planFile('huge-group-fields.json'),
+    bidTemplateFieldsRelativePath: 'technical-plan/huge-group-fields.json',
+    templateChapters: [{ id: 'hg1', title: '大表章节', auto_fill: true }],
+    actions: ['apply-template-fields', 'confirm-template-fields'],
+    scopeChapterIds: ['hg1'],
+  });
+  const hugeApply = await hugeTool.execute('1', { action: 'apply-template-fields', fields_file: '投标模版字段分类.json' });
+  const hugePayload = JSON.parse(hugeApply.content[0].text);
+  assert.equal(hugePayload.preview_text, undefined, '分组模式下超过 40,000 字符的效果正文不塞进工具结果');
+  assert.equal(hugeApply.details.preview_inlined, false);
+  assert.ok(fs.existsSync(path.join(hugeDir, '投标模版效果.txt')), '效果正文文件仍正常落盘供分段读取');
 });
 
 // 结构规则回归：单元格里唯一的段落整段是格式文字时，截章和整本导出都要留下这个段落（Word 要求单元格以段落结尾），书签不只剩一半。

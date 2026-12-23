@@ -36,6 +36,8 @@ const GROUP_OUTPUT_DIR = 'bid-template-groups';
 // 每组的目标候选数：按目录顺序把相邻章节装进一组，一章不拆；组数不超过文本模型并发上限。
 const GROUP_CANDIDATE_TARGET = 35;
 const TEMPLATE_STEP_TOTAL = 3;
+const GROUP_SHARED_REQUIREMENTS_MAX_CHARS = 20000;
+const MAX_FIELD_CONTEXTS = 6;
 // 原生工具由公共层统一开放；业务工具只开放 openxml 和报告失败。
 const TEMPLATE_AGENT_TOOLS = [...NATIVE_AGENT_TOOLS, 'openxml', 'report-failure'];
 const ajv = new Ajv({ allErrors: true, strict: true });
@@ -65,8 +67,9 @@ function createMaterialsText({ files, grouped }) {
   const names = new Set(files.map((item) => item.path));
   return [
     `- ${TEMPLATE_OUTLINE_INPUT_FILE}：用户已确认、需要抽进投标模版的全部目录（path 是从一级目录到本目录的标题链，auto_fill 表示字段是否自动填写，rule_page 表示规则和页码章节）。`,
-    `- ${AGENT_TEMPLATE_TEXT_FILE}：程序已按这些目录抽章并扫描出的完整模版正文${grouped ? '，供理解上下文' : ''}。`,
-    ...(grouped ? [`- ${GROUP_TEMPLATE_TEXT_FILE}：本组章节的模版正文。`] : []),
+    ...(grouped
+      ? [`- ${GROUP_TEMPLATE_TEXT_FILE}：本组章节的模版正文。`]
+      : [`- ${AGENT_TEMPLATE_TEXT_FILE}：程序已按这些目录抽章并扫描出的完整模版正文。`]),
     `- ${AGENT_FIELD_CANDIDATES_FILE}：程序按版式识别出的${grouped ? '本组' : '全部'}候选。`,
     ...(names.has(RESPONSE_REQUIREMENTS_FILE) ? [`- ${RESPONSE_REQUIREMENTS_FILE}：招标文件对响应文件的要求，判断要附哪些材料、哪些是格式说明时参考。`] : []),
     ...(names.has(PROJECT_OVERVIEW_FILE) ? [`- ${PROJECT_OVERVIEW_FILE}：项目概述，理解背景和术语时参考。`] : []),
@@ -125,7 +128,7 @@ function createApplyRule(index, scoped) {
 }
 
 function createReviewRule(index, focus = '') {
-  return `${index}. 应用成功后，通读工具写出的 ${AGENT_TEMPLATE_PREVIEW_FILE}（定位号与模版正文相同），以审阅人的角度按导出后的样子逐章检查${focus}：
+  return `${index}. 应用成功后，审阅效果正文（工具返回结果含 preview_text 时即为 ${AGENT_TEMPLATE_PREVIEW_FILE} 的完整内容，直接审阅即可，无需再用 read 重复读取；超长章节未返回 preview_text 时再用 read 读取 ${AGENT_TEMPLATE_PREVIEW_FILE}；定位号与模版正文相同），以审阅人的角度按导出后的样子逐章检查${focus}：
    - 标题段是不是这张表单的名称，有没有把正文段落当成标题；
    - 需要投标人写入的信息是否都有【】填写位置；
    - 同一项信息是否在同一处重复出现（如两个相邻的同一字段、补充的插入点紧挨已有空位）；
@@ -167,28 +170,49 @@ ${templateText}
 ${candidateJson}`;
 }
 
-/** 分组子会话：只为本组章节分类，按本组范围试应用并审阅本组效果正文后确认，最终写入由统稿完成。 */
-function createGroupPrompt({ files, group, groupCount, chapterCount, templateText, candidateJson }) {
-  return `${WORK_RULE}
-
-任务：程序已按用户确认的目录从招标 Word 原件抽取投标模版并扫描出候选。模版共 ${chapterCount} 章，按章节分给 ${groupCount} 个分组同时处理，你负责第 ${group.index}/${groupCount} 组，只为以下章节识别需要填写的位置并写分类文件：
-${formatChapterList(group.chapters)}
-其他章节由别的分组负责，不要为它们分类、补充位置、去掉文字或指定标题段；完整的 ${AGENT_TEMPLATE_TEXT_FILE} 只供你理解上下文和其他章节对同一主体的称谓。各组完成后由统稿统一跨章的字段命名并写入 Word，字段名照常按命名标准写。本任务只分类和标记，不生成任何字段值，也不填写模版。
-
+/** 构造所有分组子会话逐字共用的系统级分类规则与公共项目材料，使并发分组对齐 system 消息边界共享前缀缓存。 */
+function createGroupSharedInstructions(materials) {
+  const inlinedMaterials = materials.filter((file) => (
+    file.path === TEMPLATE_OUTLINE_INPUT_FILE
+    || file.path === PROJECT_OVERVIEW_FILE
+    || (file.path === RESPONSE_REQUIREMENTS_FILE && file.content.length <= GROUP_SHARED_REQUIREMENTS_MAX_CHARS)
+  ));
+  const materialBlocks = inlinedMaterials
+    .map((file) => `【公共材料：${file.path}】\n${file.content}\n【公共材料结束：${file.path}】`)
+    .join('\n\n');
+  return {
+    inlinedNames: inlinedMaterials.map((file) => file.path),
+    instructions: `分组分类公共规则（各分组共用）：
 ${createGoalText()}
 
-工作区材料：
-${createMaterialsText({ files, grouped: true })}
+工作区材料说明：
+${createMaterialsText({ files: materials, grouped: true })}
 
-必须完成的产物：当前工作目录根目录中只含本组章节的 ${TEMPLATE_CLASSIFICATION_FILE}。程序已预建空文件；空文件不算完成，首次填充必须使用 write，内容较多时可分多次写入：首次用 write，之后用 edit 补充，每次写入后保持完整有效 JSON。apply-template-fields 只按本组章节校验分类并写出本组的 ${AGENT_TEMPLATE_PREVIEW_FILE}，不生成最终 Word；审阅后调用 confirm-template-fields 确认，任务才会结束。
+产物与执行顺序要求：
+必须完成的产物：当前工作目录根目录中只含本组章节的 ${TEMPLATE_CLASSIFICATION_FILE}。程序已预建空文件；空文件不算完成，首次填充必须使用 write，内容较多时可分多次写入：首次用 write，之后用 edit 补充，每次写入后保持完整有效 JSON。apply-template-fields 只按本组章节校验分类并写出本组的 ${AGENT_TEMPLATE_PREVIEW_FILE}（体积适中时直接在 preview_text 返回全文），不生成最终 Word；审阅后调用 confirm-template-fields 确认，任务才会结束。
 
-必须按以下顺序执行：
-1. 通读本提示词末尾的本组模版正文和本组候选（与工作区 ${GROUP_TEMPLATE_TEXT_FILE}、${AGENT_FIELD_CANDIDATES_FILE} 相同，不必再读），按含义理解每张表单。
+1. 直接阅读用户消息末尾给出的本组模版正文和本组候选（与工作区 ${GROUP_TEMPLATE_TEXT_FILE}、${AGENT_FIELD_CANDIDATES_FILE} 完全一致，不必再用 ls 或 read 读取），按含义理解本组每张表单。
    ${createTemplateTextGuide()}
-2. ${createBoundaryRule()}
+2. ${createBoundaryRule()}对照下方已确认模板目录即可判断是否存在未选择的表单混入本组章节。
 ${createClassificationRules(3)}
 ${createApplyRule(7, true)}
 ${createReviewRule(8)}
+
+${materialBlocks}`,
+  };
+}
+
+/** 分组子会话用户消息：只含本组章节指派及本组正文与候选，跨章称谓统一交由后续统稿处理。 */
+function createGroupPrompt({ group, groupCount, chapterCount, templateText, candidateJson, inlinedNames = [] }) {
+  const inlineHint = inlinedNames.length
+    ? `分类规则与公共材料（${inlinedNames.join('、')}）已在系统工作区说明中完整提供，下方已直接附上本组模版正文与本组候选，无需先调用 ls 或 read 读取输入材料。`
+    : '下方已直接附上本组模版正文与本组候选，无需再用 read 重复读取这两份文件。';
+  return `${WORK_RULE}
+
+任务：程序已按用户确认的目录从招标 Word 原件抽取投标模版并扫描出候选。模版共 ${chapterCount} 章，按章节并发分类，你负责第 ${group.index}/${groupCount} 组，只为以下章节识别需要填写的位置并写分类文件：
+${formatChapterList(group.chapters)}
+其他章节由别的分组负责，不要为它们分类、补充位置、去掉文字或指定标题段；各组完成后由第 3 步统稿统一跨章的字段命名并写入 Word，你只需按命名标准写准本组各字段的“主体 + 属性”，无需查阅其他章节猜测跨组称谓。本任务只分类和标记，不生成任何字段值，也不填写模版。
+${inlineHint}
 
 本组模版正文：
 ${templateText}
@@ -227,15 +251,18 @@ ${conflictText}
 字段清单：
 ${fieldListJson}
 
-模版正文（拿不准时核对原句用）：
+模版正文摘录（保留各章开篇引导段、字段与表格上下文及完整表头，无关长静态条款与连续同结构表格行已省略，拿不准时核对原句用）：
 ${templateText}`;
 }
 
 /** 条目缺原文位置或分类发现边界错误时，由 Agent 按原文结构定位并抽章。 */
 function createLocatePrompt({ issues, files }) {
   const issueText = issues.length
-    ? `\n上次抽取后，分类时发现以下章节的边界有误：\n${issues.map((item) => `- ${item.chapter_id}：${item.problem}`).join('\n')}\n请在原文结构中核对这些章节的真实范围，修正边界后按全部目录重新抽取；其他章节沿用原来的位置。\n`
+    ? `\n上次抽取后，分类时发现以下章节的边界有误：\n${issues.map((item) => `- ${item.chapter_id}：${item.problem}`).join('\n')}\n请在原文结构中核对这些章节及其相邻受波及章节的真实起止块号（章节标题前紧邻独立成段的附件号、格式编号或表单编号属于该章节开头，应计入该章节的 startBlock，不得留在上一章末尾）：受影响章节必须填写核对后的真实 startBlock 和 endBlock，不得照搬 ${TEMPLATE_OUTLINE_INPUT_FILE} 中原有的 source；其余未受波及的章节沿用原来的位置。\n`
     : '';
+  const sourceRule = issues.length
+    ? `未受上述边界问题波及且目录带 source 时，沿用 source.start 作为 startBlock、source.end 作为 endBlock（不包含在本章内），有 source.source 时填入该章的 source。需要修正边界的章节（含相邻受波及章节）以及没有 source 的目录，必须在原文结构中找到真实章节位置和完整边界`
+    : `目录带 source 时，以 source.start 作为 startBlock、source.end 作为 endBlock（不包含在本章内），有 source.source 时填入该章的 source。目录没有 source 时，在原文结构中找到真实章节位置和完整边界`;
   return `${WORK_RULE}
 
 任务：根据用户已确认的目录，从招标 Word 原件抽取投标模版章节。本任务只抽章，不识别字段，抽章成功后程序继续识别和分类。
@@ -244,7 +271,7 @@ ${issueText}
 - ${TEMPLATE_OUTLINE_INPUT_FILE}：需要抽进投标模版的全部目录（path 是从一级目录到本目录的标题链），本任务必须只以该文件作为抽取范围依据，每个目录都要抽取，不得遗漏或增加。
 - ${AGENT_BLOCKS_FILE}：程序生成的招标原文结构，每行一个非空原文块，格式为“块号 [标记] 文本”；[标题N] 表示可用 sourceTitle 定位的原文标题，空块已省略但块号保持原值。按块号用 read 定点读取需要核对的部分；只有该文件缺失时才调用一次 openxml，action=${LIST_BLOCKS_ACTION} 重新生成。
 ${files.some((item) => item.path === RESPONSE_REQUIREMENTS_FILE) ? `- ${RESPONSE_REQUIREMENTS_FILE}：招标文件对响应文件的要求。\n` : ''}
-调用一次 openxml，action=${EXTRACT_CHAPTERS_ACTION}，每个目录抽取一章，按 items 顺序排列，id 填该目录的 id，title 使用目录标题；程序会按 id 核对是否齐全并标记是否自动填写。目录带 source 时，以 source.start 作为 startBlock、source.end 作为 endBlock（不包含在本章内），有 source.source 时填入该章的 source。目录没有 source 时，在原文结构中找到真实章节位置和完整边界：带 [标题N] 标记的原文标题可提供 sourceTitle；没有该标记时必须提供标题所在的 startBlock 和下一同级章节或附件开始位置 endBlock，endBlock 不包含在本章内；不得把两个已选目录之间的其他表单，或最后一个已选目录之后的文档尾部一并抽入；多份原件时填写 source。抽章成功后程序自动结束任务。`;
+调用一次 openxml，action=${EXTRACT_CHAPTERS_ACTION}，每个目录抽取一章，按 items 顺序排列，id 填该目录的 id，title 使用目录标题；程序会按 id 核对是否齐全并标记是否自动填写。${sourceRule}：带 [标题N] 标记且标题前无独立附件号段落的原文标题可提供 sourceTitle；其余情况必须提供章节起始块 startBlock（含标题前紧邻的独立附件号段落）和下一同级章节或附件开始位置 endBlock，endBlock 不包含在本章内；不得把两个已选目录之间的其他表单，或最后一个已选目录之后的文档尾部一并抽入；多份原件时填写 source。抽章成功后程序自动结束任务。`;
 }
 
 // ---------------------------------------------------------------------------
@@ -297,11 +324,13 @@ function splitTemplateGroups(items, candidates, maxGroups) {
   return groups;
 }
 
-/** 按章节标题行切分模版正文：开头说明、各章文字，以及段落定位号所在章节。 */
+/** 按章节标题行切分模版正文：开头说明、各章文字、段落定位号所在章节与原文，以及正文中候选所在定位号。 */
 function splitTemplateText(templateText) {
   const header = [];
   const chapters = new Map();
   const locatorChapters = new Map();
+  const locatorTexts = new Map();
+  const candidateLocators = new Map();
   let current = null;
   for (const line of String(templateText || '').split('\n')) {
     const heading = line.match(/^【章节 ([^：】]+)：/);
@@ -315,10 +344,18 @@ function splitTemplateText(templateText) {
       continue;
     }
     chapters.get(current).push(line);
-    const locator = line.match(/^(\S+) {2}/);
-    if (locator) locatorChapters.set(locator[1], current);
+    const locator = line.match(/^(\S+) {2}([\s\S]*)$/);
+    if (locator) {
+      const loc = locator[1];
+      const bodyText = locator[2];
+      locatorChapters.set(loc, current);
+      locatorTexts.set(loc, bodyText);
+      for (const hit of bodyText.matchAll(/〔(c_[0-9a-f]+)(?:：[^〕]*)?〕/g)) {
+        candidateLocators.set(hit[1], loc);
+      }
+    }
   }
-  return { header: header.join('\n'), chapters, locatorChapters };
+  return { header: header.join('\n'), chapters, locatorChapters, locatorTexts, candidateLocators };
 }
 
 function sliceTemplateText(parts, chapterIds) {
@@ -470,14 +507,40 @@ function mergeGroupClassifications(fragments, candidateData) {
   };
 }
 
-/** 统稿用的紧凑字段清单：按最终落盘字段（普通字段及每个附件拆分子项）各列一项，带类型、所在章节、位置数和最多两条原句。 */
+/** 构造补充位置在统稿字段清单中的原句摘要，存在段落原文时一并带上完整句子语境。 */
+function formatPositionContext(position, textParts) {
+  const anchor = position.text || [position.before, position.after].filter(Boolean).join('…');
+  const rawLine = String(textParts.locatorTexts?.get(position.at) || '').trim();
+  const snippet = rawLine.length > 160 ? `${rawLine.slice(0, 160)}…` : rawLine;
+  if (snippet && snippet !== anchor) {
+    return `补充位置 ${position.at}（${snippet}）${anchor ? `：${anchor}` : ''}`;
+  }
+  return `补充位置 ${position.at}：${anchor}`;
+}
+
+/** 构造候选在统稿字段清单中的原句摘要，表格候选附带扫描器已提取的表名、分组和列头结构路径。 */
+function formatCandidateContext(candidate, structureContexts, chapterLabel) {
+  const rawContext = candidate?.context || '';
+  const ctx = candidate?.context_id ? structureContexts.get(candidate.context_id) : null;
+  if (!ctx) return rawContext;
+  const pathParts = [
+    ctx.table_title && ctx.table_title !== chapterLabel ? ctx.table_title : '',
+    ctx.group_title || '',
+    ctx.column_header || '',
+  ].filter(Boolean);
+  if (!pathParts.length) return rawContext;
+  return rawContext ? `[${pathParts.join(' / ')}] ${rawContext}` : `[${pathParts.join(' / ')}]`;
+}
+
+/** 统稿用的紧凑字段清单：按最终落盘字段各列一项，带类型、所在章节、位置数和优先按不同章节覆盖的代表原句。 */
 function buildFieldList(classification, candidateData, textParts, items) {
   const candidates = new Map(candidateData.candidates.map((item) => [item.candidate_id, item]));
+  const structureContexts = new Map((candidateData.contexts || []).map((item) => [item.context_id, item]));
   const positions = new Map(classification.positions.map((item) => [item.id, item]));
   const titles = new Map(items.map((item) => [item.id, item.title]));
   const byLeafName = new Map();
 
-  const appendLeaf = (leafName, attrs, kinds, chapters, count, contexts, partOfTitle) => {
+  const appendLeaf = (leafName, attrs, kinds, chapters, count, contextItems, partOfTitle) => {
     let entry = byLeafName.get(leafName);
     if (!entry) {
       entry = {
@@ -488,7 +551,7 @@ function buildFieldList(classification, candidateData, textParts, items) {
         kinds: new Set(),
         chapters: new Set(),
         count: 0,
-        contexts: [],
+        contextItems: [],
         partOf: new Set(),
       };
       byLeafName.set(leafName, entry);
@@ -496,46 +559,304 @@ function buildFieldList(classification, candidateData, textParts, items) {
     for (const kind of kinds) entry.kinds.add(kind);
     for (const chapter of chapters) entry.chapters.add(chapter);
     entry.count += count;
-    for (const context of contexts) {
-      if (entry.contexts.length < 2 && !entry.contexts.includes(context)) entry.contexts.push(context);
-    }
+    entry.contextItems.push(...contextItems);
     if (partOfTitle) entry.partOf.add(partOfTitle);
   };
 
   for (const field of classification.fields) {
     const kinds = new Set();
     const chapters = new Set();
-    const contexts = [];
+    const contextItems = [];
     for (const id of field.candidate_ids) {
       const candidate = candidates.get(id);
       const position = positions.get(id);
       const chapterId = candidate?.chapter_id || (position ? textParts.locatorChapters.get(position.at) : '');
-      if (chapterId) chapters.add(titles.get(chapterId) || chapterId);
+      const chapterLabel = chapterId ? (titles.get(chapterId) || chapterId) : '';
+      if (chapterLabel) chapters.add(chapterLabel);
       kinds.add(locationKind(candidate, position));
-      const context = candidate?.context || (position ? `补充位置 ${position.at}：${position.text || [position.before, position.after].filter(Boolean).join('…')}` : '');
-      if (context && contexts.length < 2 && !contexts.includes(context)) contexts.push(context);
+      const context = candidate
+        ? formatCandidateContext(candidate, structureContexts, chapterLabel)
+        : (position ? formatPositionContext(position, textParts) : '');
+      if (context) contextItems.push({ chapter: chapterLabel, context });
     }
     if (!Array.isArray(field.parts)) {
-      appendLeaf(field.name, field, kinds, chapters, field.candidate_ids.length, contexts, null);
+      appendLeaf(field.name, field, kinds, chapters, field.candidate_ids.length, contextItems, null);
       continue;
     }
     for (const part of field.parts) {
       const attrs = resolvePartAttributes(field, part);
-      appendLeaf(attrs.name, attrs, kinds, chapters, field.candidate_ids.length, contexts, field.name);
+      appendLeaf(attrs.name, attrs, kinds, chapters, field.candidate_ids.length, contextItems, field.name);
     }
   }
 
-  return [...byLeafName.values()].map((entry) => ({
-    name: entry.name,
-    subject: entry.subject,
-    fill_by: entry.fill_by,
-    ...(entry.instruction ? { instruction: entry.instruction } : {}),
-    ...(entry.partOf.size ? { part_of: [...entry.partOf] } : {}),
-    kind: [...entry.kinds].join('、'),
-    chapters: [...entry.chapters],
-    count: entry.count,
-    contexts: entry.contexts,
-  }));
+  return [...byLeafName.values()].map((entry) => {
+    const contexts = [];
+    const coveredChapters = new Set();
+    for (const { chapter, context } of entry.contextItems) {
+      if (contexts.length >= MAX_FIELD_CONTEXTS) break;
+      if (chapter && !coveredChapters.has(chapter) && !contexts.includes(context)) {
+        coveredChapters.add(chapter);
+        contexts.push(context);
+      }
+    }
+    for (const { context } of entry.contextItems) {
+      if (contexts.length >= 2 || contexts.length >= MAX_FIELD_CONTEXTS) break;
+      if (!contexts.includes(context)) contexts.push(context);
+    }
+    return {
+      name: entry.name,
+      subject: entry.subject,
+      fill_by: entry.fill_by,
+      ...(entry.instruction ? { instruction: entry.instruction } : {}),
+      ...(entry.partOf.size ? { part_of: [...entry.partOf] } : {}),
+      kind: [...entry.kinds].join('、'),
+      chapters: [...entry.chapters],
+      count: entry.count,
+      contexts,
+    };
+  });
+}
+
+/**
+ * 按版式结构裁剪统稿参考模版正文：跳过无选用字段章节；有字段章节保留标题行、开篇前 3 段、字段前后各 2 段、
+ * 含字段表格前后各 3 段及表格全部非字段行（表头/分组/表注），连续同结构的数据行仅保留前 2 行，其余静态长文与重复行标记省略。
+ */
+function compactTemplateTextForNaming(textParts, classification) {
+  const positions = new Map((classification.positions || []).map((item) => [item.id, item]));
+  const activeLocators = new Set();
+  for (const field of classification.fields || []) {
+    for (const id of field.candidate_ids || []) {
+      const loc = textParts.candidateLocators?.get(id) || positions.get(id)?.at;
+      if (loc) activeLocators.add(loc);
+    }
+  }
+  const sections = [];
+  if (textParts.header) sections.push(textParts.header);
+  for (const lines of textParts.chapters.values()) {
+    const parsed = lines.map((line, idx) => {
+      if (idx === 0) return { idx, line, kind: 'heading', active: false };
+      const matched = line.match(/^(\S+) {2}([\s\S]*)$/);
+      if (!matched) return { idx, line, kind: 'other', active: false };
+      const loc = matched[1];
+      const body = matched[2];
+      const active = activeLocators.has(loc);
+      const tableMatch = loc.match(/^(b\d+(?:\.[sxn]\d+)*)\.r(\d+)\.c(\d+(?:\.\S+)?)$/);
+      if (tableMatch) {
+        return { idx, line, loc, body, kind: 'table', tableId: tableMatch[1], row: Number(tableMatch[2]), cellKey: tableMatch[3], active };
+      }
+      return { idx, line, loc, body, kind: 'para', active };
+    });
+    if (!parsed.some((item) => item.active)) continue;
+
+    const keep = new Set([0]);
+    const paraIndices = parsed.filter((item) => item.kind === 'para').map((item) => item.idx);
+    for (const pi of paraIndices.slice(0, 3)) keep.add(pi);
+    for (let k = 0; k < paraIndices.length; k += 1) {
+      if (!parsed[paraIndices[k]].active) continue;
+      for (let d = -2; d <= 2; d += 1) {
+        if (paraIndices[k + d] !== undefined) keep.add(paraIndices[k + d]);
+      }
+    }
+
+    const activeTables = new Set(parsed.filter((item) => item.kind === 'table' && item.active).map((item) => item.tableId));
+    for (const tableId of activeTables) {
+      const tableCells = parsed.filter((item) => item.kind === 'table' && item.tableId === tableId);
+      const firstCellIdx = tableCells[0].idx;
+      const lastCellIdx = tableCells[tableCells.length - 1].idx;
+      for (const pi of paraIndices.filter((i) => i < firstCellIdx).slice(-3)) keep.add(pi);
+      for (const pi of paraIndices.filter((i) => i > lastCellIdx).slice(0, 3)) keep.add(pi);
+
+      const rows = [];
+      for (const cell of tableCells) {
+        if (!rows.length || rows[rows.length - 1].row !== cell.row) rows.push({ row: cell.row, cells: [] });
+        rows[rows.length - 1].cells.push(cell);
+      }
+      let streakSig = null;
+      let streakCount = 0;
+      for (const row of rows) {
+        const hasActive = row.cells.some((cell) => cell.active);
+        const sig = hasActive
+          ? row.cells.map((cell) => `${cell.cellKey}:${cell.body.replace(/〔c_[0-9a-f]+(?:：[^〕]*)?〕/g, '〔#〕')}`).join('|')
+          : null;
+        if (sig && sig === streakSig) {
+          streakCount += 1;
+          if (streakCount > 2) {
+            row.omitted = true;
+            continue;
+          }
+        } else {
+          streakSig = sig;
+          streakCount = sig ? 1 : 0;
+        }
+        for (const cell of row.cells) keep.add(cell.idx);
+      }
+      for (let i = 0; i < rows.length; i += 1) {
+        if (!rows[i].omitted) continue;
+        const anchorIdx = rows[i].cells[0].idx;
+        let omittedCount = 0;
+        while (i < rows.length && rows[i].omitted) {
+          omittedCount += 1;
+          i += 1;
+        }
+        i -= 1;
+        parsed[anchorIdx].omittedNote = `  …（同结构表格行已省略 ${omittedCount} 行）`;
+      }
+    }
+
+    const out = [];
+    let skipped = false;
+    for (const item of parsed) {
+      if (item.omittedNote) {
+        skipped = false;
+        out.push(item.omittedNote);
+        continue;
+      }
+      if (keep.has(item.idx)) {
+        if (skipped) {
+          out.push('  …');
+          skipped = false;
+        }
+        out.push(item.line);
+      } else if ((item.kind === 'para' || (item.kind === 'table' && !activeTables.has(item.tableId))) && item.line.trim()) {
+        skipped = true;
+      }
+    }
+    sections.push(out.join('\n'));
+  }
+  return sections.join('\n');
+}
+
+/** 将分组确认后的分类拆解为按 chapterId 独立的单章分类快照，供边界修正后未变动章节按章复用。 */
+function splitClassificationByChapter(classification, chapterIds, candidateData, textParts) {
+  const candChapter = new Map(candidateData.candidates.map((item) => [item.candidate_id, item.chapter_id]));
+  const posChapter = new Map((classification.positions || []).map((pos) => [pos.id, textParts.locatorChapters.get(pos.at)]));
+  const locChapter = (id) => candChapter.get(id) || posChapter.get(id);
+  const byChapter = new Map(chapterIds.map((id) => [id, {
+    fields: [],
+    ignored_candidate_ids: [],
+    positions: [],
+    removals: [],
+    headings: [],
+    repeats: [],
+  }]));
+
+  for (const pos of classification.positions || []) {
+    byChapter.get(posChapter.get(pos.id))?.positions.push({ ...pos });
+  }
+  for (const rem of classification.removals || []) {
+    byChapter.get(textParts.locatorChapters.get(rem.at))?.removals.push({ ...rem });
+  }
+  for (const heading of classification.headings || []) {
+    byChapter.get(heading.chapter_id)?.headings.push({ ...heading });
+  }
+  for (const rep of classification.repeats || []) {
+    const ch = textParts.locatorChapters.get(rep.entries[0]?.from);
+    byChapter.get(ch)?.repeats.push({ entries: rep.entries.map((entry) => ({ ...entry })) });
+  }
+  for (const id of classification.ignored_candidate_ids || []) {
+    byChapter.get(locChapter(id))?.ignored_candidate_ids.push(id);
+  }
+  for (const field of classification.fields || []) {
+    const groupedIds = new Map();
+    for (const id of field.candidate_ids || []) {
+      const ch = locChapter(id);
+      if (!byChapter.has(ch)) continue;
+      if (!groupedIds.has(ch)) groupedIds.set(ch, []);
+      groupedIds.get(ch).push(id);
+    }
+    for (const [ch, ids] of groupedIds) {
+      byChapter.get(ch).fields.push({
+        ...field,
+        candidate_ids: ids,
+        ...(Array.isArray(field.parts) ? { parts: field.parts.map((part) => ({ ...part })) } : {}),
+      });
+    }
+  }
+  return byChapter;
+}
+
+/** 计算与全局起始块号无关的单章相对扫描指纹（块跨度、相对定位号段落文本与候选序列），用于判定重抽章后章节内容是否未变。 */
+function buildChapterScanSignature(chapterId, chapterRange, candidateData, textParts) {
+  const startBlock = Number(chapterRange.start_block);
+  const blockSpan = Number(chapterRange.end_block) - startBlock;
+  const chapterCandidates = candidateData.candidates.filter((item) => item.chapter_id === chapterId);
+  const candIndex = new Map(chapterCandidates.map((item, index) => [item.candidate_id, index]));
+  const toRelBlock = (text) => text.replace(/^b(\d+)/, (_, num) => `rb${Number(num) - startBlock}`);
+  const replaceCandIds = (text) => text.replace(/c_[0-9a-f]+/g, (id) => (candIndex.has(id) ? `#${candIndex.get(id)}` : id));
+  const rawLines = textParts.chapters.get(chapterId) || [];
+  const normalizedLines = rawLines.map((line, index) => {
+    if (index === 0) {
+      return line.replace(/(默认标题段：)b(\d+)/, (_, prefix, num) => `${prefix}rb${Number(num) - startBlock}`);
+    }
+    const matched = line.match(/^(\S+)( {2}[\s\S]*)$/);
+    if (!matched) return replaceCandIds(line);
+    return `${toRelBlock(matched[1])}${replaceCandIds(matched[2])}`;
+  });
+  const candidateFeatures = chapterCandidates.map((item) => [
+    item.kind,
+    item.text || '',
+    item.context || '',
+    item.row_number || 0,
+    item.column_number || 0,
+    item.options || null,
+  ]);
+  return {
+    signature: JSON.stringify({ blockSpan, lines: normalizedLines, candidates: candidateFeatures }),
+    startBlock,
+    candidateIds: chapterCandidates.map((item) => item.candidate_id),
+  };
+}
+
+/** 将未变动章节的分类快照按新全局起始块偏移量 delta 与新候选 ID 序列原地平移升级。 */
+function remapChapterClassification(classification, delta, oldCandidateIds, newCandidateIds) {
+  const candMap = new Map(oldCandidateIds.map((oldId, index) => [oldId, newCandidateIds[index]]));
+  const shiftLoc = (loc) => loc.replace(/^b(\d+)/, (_, num) => `b${Number(num) + delta}`);
+  const mapRef = (id) => candMap.get(id) || id;
+  return {
+    fields: (classification.fields || []).map((field) => ({
+      ...field,
+      candidate_ids: field.candidate_ids.map(mapRef),
+      ...(Array.isArray(field.parts) ? { parts: field.parts.map((part) => ({ ...part })) } : {}),
+    })),
+    ignored_candidate_ids: (classification.ignored_candidate_ids || []).map(mapRef),
+    positions: (classification.positions || []).map((pos) => ({ ...pos, at: shiftLoc(pos.at) })),
+    removals: (classification.removals || []).map((rem) => ({ ...rem, at: shiftLoc(rem.at) })),
+    headings: (classification.headings || []).map((heading) => ({
+      ...heading,
+      at: heading.at === null ? null : shiftLoc(heading.at),
+    })),
+    repeats: (classification.repeats || []).map((rep) => ({
+      entries: rep.entries.map((entry) => ({
+        from: shiftLoc(entry.from),
+        ...(entry.to ? { to: shiftLoc(entry.to) } : {}),
+      })),
+    })),
+  };
+}
+
+/** 将同一原分组内多个复用章节的单章分类快照合回一个分组片段，保持原组内同名同属性字段与补充位置不冲突。 */
+function combineChapterClassifications(chapterClassifications) {
+  const combined = { fields: [], ignored_candidate_ids: [], positions: [], removals: [], headings: [], repeats: [] };
+  const fieldBuckets = new Map();
+  for (const item of chapterClassifications) {
+    combined.positions.push(...item.positions);
+    combined.ignored_candidate_ids.push(...item.ignored_candidate_ids);
+    combined.removals.push(...item.removals);
+    combined.headings.push(...item.headings);
+    combined.repeats.push(...item.repeats);
+    for (const field of item.fields) {
+      const key = JSON.stringify([field.name, field.subject, field.fill_by, field.instruction || '', field.parts || null]);
+      const existing = fieldBuckets.get(key);
+      if (existing) {
+        existing.candidate_ids.push(...field.candidate_ids);
+      } else {
+        const copy = { ...field, candidate_ids: [...field.candidate_ids] };
+        fieldBuckets.set(key, copy);
+        combined.fields.push(copy);
+      }
+    }
+  }
+  return combined;
 }
 
 const FILL_BY_VALUES = new Set(['ai', 'manual', 'rule']);
@@ -905,7 +1226,7 @@ async function runWritingAgent({ agentService, workspaceStore, openXmlHelperServ
 }
 
 // 分组子会话：临时会话，产物写到本组临时目录；确认后的分类文件即本组结果。
-async function runGroupAgent({ agentService, workspaceStore, openXmlHelperService, items, taskId, group, groupCount, prompt, files, signal, onActivity }) {
+async function runGroupAgent({ agentService, workspaceStore, openXmlHelperService, items, taskId, group, groupCount, prompt, workspaceInstructions, files, signal, onActivity }) {
   let confirmedContent = null;
   const paths = groupOutputPaths(workspaceStore, group.index);
   const result = await agentService.runTask({
@@ -918,6 +1239,7 @@ async function runGroupAgent({ agentService, workspaceStore, openXmlHelperServic
     summary_enabled: false,
     is_final_tool_call: (call) => call.name === 'openxml' && call.arguments?.action === CONFIRM_TEMPLATE_FIELDS_ACTION,
     prompt,
+    workspace_instructions: workspaceInstructions,
     output_file: TEMPLATE_CLASSIFICATION_FILE,
     prepare_output_files: [TEMPLATE_CLASSIFICATION_FILE],
     files,
@@ -1035,6 +1357,12 @@ function chapterRangesPath(workspaceStore) {
   return path.join(parsed.dir, `${parsed.name}.chapters.json`);
 }
 
+/** 读取当前模版源文档边车 .chapters.json 中的各章顶层块区间。 */
+function readChapterRangesMap(workspaceStore) {
+  const payload = JSON.parse(fs.readFileSync(chapterRangesPath(workspaceStore), 'utf8'));
+  return new Map((payload.chapters || []).map((chapter) => [chapter.id, chapter]));
+}
+
 // ---------------------------------------------------------------------------
 // 任务入口
 // ---------------------------------------------------------------------------
@@ -1100,7 +1428,10 @@ async function runTemplateExtractionTask({
     return matched ? [matched] : [];
   };
   const notifyDiagnosis = (message) => onActivity?.({ message, visible: true });
+  const sharedGroupContext = createGroupSharedInstructions(materials);
+  const chapterOrder = new Map(items.map((item, index) => [item.id, index]));
   let boundaryIssues = [];
+  let previousRoundState = null;
   let result;
   let writtenByAgent = false;
 
@@ -1161,15 +1492,65 @@ async function runTemplateExtractionTask({
         })
         : await runScanTemplateFields();
       const textParts = splitTemplateText(templateText);
-      const groups = splitTemplateGroups(items, candidateData.candidates, maxGroups)
-        .map((chapters, index) => ({ index: index + 1, chapters }));
-      const fullFiles = [
-        ...materials,
-        { path: AGENT_TEMPLATE_TEXT_FILE, content: templateText },
-        { path: AGENT_FIELD_CANDIDATES_FILE, content: `${JSON.stringify(candidateData, null, 2)}\n` },
-      ];
+      const chapterRanges = readChapterRangesMap(workspaceStore);
+      const currentSnapshots = new Map();
+      for (const item of items) {
+        const range = chapterRanges.get(item.id);
+        if (range) {
+          currentSnapshots.set(item.id, buildChapterScanSignature(item.id, range, candidateData, textParts));
+        }
+      }
 
-      if (groups.length === 1) {
+      // 边界修正第 2 轮：未报边界问题且重抽扫描后相对结构完全未变的章节，平移块号与候选直接复用，只重跑变动章节。
+      const reusedFragments = [];
+      const reusedChapterIds = new Set();
+      if (round > 0 && previousRoundState) {
+        for (const prevGroup of previousRoundState.groups) {
+          const keptClassifications = [];
+          const keptChapterIds = [];
+          for (const ch of prevGroup.chapters) {
+            if (previousRoundState.issueChapterIds.has(ch.id)) continue;
+            const prevClassification = previousRoundState.chapterClassifications.get(ch.id);
+            const prevSnap = previousRoundState.chapterSnapshots.get(ch.id);
+            const nextSnap = currentSnapshots.get(ch.id);
+            if (!prevClassification || !prevSnap || !nextSnap || prevSnap.signature !== nextSnap.signature) continue;
+            keptClassifications.push(remapChapterClassification(
+              prevClassification,
+              nextSnap.startBlock - prevSnap.startBlock,
+              prevSnap.candidateIds,
+              nextSnap.candidateIds,
+            ));
+            keptChapterIds.push(ch.id);
+            reusedChapterIds.add(ch.id);
+          }
+          if (keptClassifications.length) {
+            reusedFragments.push({
+              firstOrder: chapterOrder.get(keptChapterIds[0]),
+              chapterIds: keptChapterIds,
+              classification: combineChapterClassifications(keptClassifications),
+            });
+          }
+        }
+      }
+
+      const targetItems = reusedChapterIds.size
+        ? items.filter((item) => !reusedChapterIds.has(item.id))
+        : items;
+      const targetScope = new Set(targetItems.map((item) => item.id));
+      const targetCandidates = reusedChapterIds.size
+        ? candidateData.candidates.filter((item) => targetScope.has(item.chapter_id))
+        : candidateData.candidates;
+      const groups = targetItems.length
+        ? splitTemplateGroups(targetItems, targetCandidates, maxGroups)
+          .map((chapters, index) => ({ index: index + 1, chapters }))
+        : [];
+
+      if (!reusedChapterIds.size && groups.length === 1) {
+        const fullFiles = [
+          ...materials,
+          { path: AGENT_TEMPLATE_TEXT_FILE, content: templateText },
+          { path: AGENT_FIELD_CANDIDATES_FILE, content: `${JSON.stringify(candidateData, null, 2)}\n` },
+        ];
         step(2, `识别到 ${candidateData.candidates.length} 个待填位置，正在分类`);
         result = await runWritingAgent({
           ...common,
@@ -1184,146 +1565,179 @@ async function runTemplateExtractionTask({
         break;
       }
 
-      step(2, `识别到 ${candidateData.candidates.length} 个待填位置，分 ${groups.length} 组并发分类`);
-      // 多组时统稿由程序完成，不建持久 Session；清掉上次提取留下的会话，避免被当作本次结果。
+      // 多组（或含复用章节局部重跑）时统稿由程序完成，不建持久 Session；清掉上次提取留下的会话。
       agentService.deletePersistentTask(TEMPLATE_EXTRACTION_AGENT_TASK_KEY);
       const completedFragments = new Map();
-      const groupGuidance = new Map();
-      const groupDiagnoses = [];
-      let pendingGroupBackups = null;
-      try {
-        while (completedFragments.size < groups.length) {
-          const remainingGroups = groups.filter((group) => !completedFragments.has(group.index));
-          const controller = new AbortController();
-          const groupSignal = AbortSignal.any([signal, controller.signal].filter(Boolean));
-          let firstFailure = null;
-          const settled = await Promise.allSettled(remainingGroups.map(async (group) => {
-            const chapterIds = group.chapters.map((item) => item.id);
-            const groupText = sliceTemplateText(textParts, chapterIds);
-            const groupCandidates = sliceCandidates(candidateData, chapterIds);
-            const files = [
-              ...materials,
-              { path: AGENT_TEMPLATE_TEXT_FILE, content: templateText },
-              { path: GROUP_TEMPLATE_TEXT_FILE, content: groupText },
-              { path: AGENT_FIELD_CANDIDATES_FILE, content: `${JSON.stringify(groupCandidates, null, 2)}\n` },
-            ];
-            const basePrompt = createGroupPrompt({
-              files,
-              group,
-              groupCount: groups.length,
-              chapterCount: items.length,
-              templateText: groupText,
-              candidateJson: JSON.stringify(groupCandidates),
-            });
-            const priorDiagnosis = groupGuidance.get(group.index);
-            const groupPrompt = priorDiagnosis
-              ? `上一次本组分类未通过，诊断结论如下：\n- 原因：${priorDiagnosis.cause}\n- 处理说明：${priorDiagnosis.guidance}\n本次为重新发起的全新会话，工作区已重置，请按上述说明完整写出本组分类文件并通过校验。\n\n${basePrompt}`
-              : basePrompt;
-            try {
-              const fragment = await runGroupAgent({
-                ...common,
-                signal: groupSignal,
+      if (!groups.length) {
+        step(2, `章节内容未变化，直接复用全部 ${reusedChapterIds.size} 章分类`);
+      } else {
+        step(
+          2,
+          reusedChapterIds.size
+            ? `已复用 ${reusedChapterIds.size} 章未变动分类，重跑 ${targetItems.length} 章（分 ${groups.length} 组）`
+            : `识别到 ${candidateData.candidates.length} 个待填位置，分 ${groups.length} 组并发分类`,
+        );
+        const groupGuidance = new Map();
+        const groupDiagnoses = [];
+        let pendingGroupBackups = null;
+        try {
+          while (completedFragments.size < groups.length) {
+            const remainingGroups = groups.filter((group) => !completedFragments.has(group.index));
+            const controller = new AbortController();
+            const groupSignal = AbortSignal.any([signal, controller.signal].filter(Boolean));
+            let firstFailure = null;
+            const settled = await Promise.allSettled(remainingGroups.map(async (group) => {
+              const chapterIds = group.chapters.map((item) => item.id);
+              const groupText = sliceTemplateText(textParts, chapterIds);
+              const groupCandidates = sliceCandidates(candidateData, chapterIds);
+              const files = [
+                ...materials,
+                { path: GROUP_TEMPLATE_TEXT_FILE, content: groupText },
+                { path: AGENT_FIELD_CANDIDATES_FILE, content: `${JSON.stringify(groupCandidates, null, 2)}\n` },
+              ];
+              const basePrompt = createGroupPrompt({
                 group,
                 groupCount: groups.length,
-                files,
-                prompt: groupPrompt,
+                chapterCount: items.length,
+                templateText: groupText,
+                candidateJson: JSON.stringify(groupCandidates),
+                inlinedNames: sharedGroupContext.inlinedNames,
               });
-              groupGuidance.delete(group.index);
-              completedFragments.set(group.index, fragment);
-              step(2, `分组分类：已完成 ${completedFragments.size}/${groups.length} 组`);
-              return fragment;
-            } catch (error) {
-              if (!firstFailure && !groupSignal.aborted) {
-                firstFailure = { group, error };
-                controller.abort(error);
+              const priorDiagnosis = groupGuidance.get(group.index);
+              const groupPrompt = priorDiagnosis
+                ? `上一次本组分类未通过，诊断结论如下：\n- 原因：${priorDiagnosis.cause}\n- 处理说明：${priorDiagnosis.guidance}\n本次为重新发起的全新会话，工作区已重置，请按上述说明完整写出本组分类文件并通过校验。\n\n${basePrompt}`
+                : basePrompt;
+              try {
+                const fragment = await runGroupAgent({
+                  ...common,
+                  signal: groupSignal,
+                  group,
+                  groupCount: groups.length,
+                  files,
+                  prompt: groupPrompt,
+                  workspaceInstructions: sharedGroupContext.instructions,
+                });
+                groupGuidance.delete(group.index);
+                completedFragments.set(group.index, fragment);
+                step(2, `分组分类：已完成 ${completedFragments.size}/${groups.length} 组`);
+                return fragment;
+              } catch (error) {
+                if (!firstFailure && !groupSignal.aborted) {
+                  firstFailure = { group, error };
+                  controller.abort(error);
+                }
+                throw error;
               }
-              throw error;
+            }));
+            const rejected = settled.find((item) => item.status === 'rejected');
+            if (!rejected) {
+              pendingGroupBackups?.cleanup();
+              pendingGroupBackups = null;
+              break;
             }
-          }));
-          const rejected = settled.find((item) => item.status === 'rejected');
-          if (!rejected) {
-            pendingGroupBackups?.cleanup();
-            pendingGroupBackups = null;
-            break;
+            const rawError = firstFailure?.error || rejected.reason;
+            const failedGroupIndex = firstFailure?.group?.index;
+            if (pendingGroupBackups) {
+              const backups = pendingGroupBackups;
+              pendingGroupBackups = null;
+              backups.restore();
+              if (groupDiagnoses.length > 0) {
+                groupDiagnoses[groupDiagnoses.length - 1].retryError = rawError?.message || String(rawError);
+              }
+            }
+            if (shouldSkipDiagnosis(rawError, signal) || typeof agentService.diagnoseFailure !== 'function') {
+              const wrapped = new Error(failedGroupIndex ? `第 ${failedGroupIndex} 组分类失败：${rawError?.message || String(rawError)}` : (rawError?.message || String(rawError)));
+              if (rawError?.code) wrapped.code = rawError.code;
+              throw wrapped;
+            }
+            // 并行分组已全部停止，先保留分组现场与共享底稿交给父步骤统一诊断。
+            const diagContext = rawError?.diagnosisContext || {};
+            const outcome = await agentService.diagnoseFailure({
+              mode: 'program_failure',
+              title: '投标模版提取',
+              stage: failedGroupIndex ? `分组分类（第 ${failedGroupIndex}/${groups.length} 组）` : '分组分类',
+              goal: '所有分组均通过 apply-template-fields 试写校验并完成分类确认',
+              progress: `已完成 ${completedFragments.size}/${groups.length} 组`,
+              error: rawError,
+              record: diagContext.record || '',
+              extraSummary: '如果共享底稿本身无异常、只是该分组分类写法有误，可选 guide 并写明具体处理说明；程序会保留已完成分组，重新启动该失败分组的全新会话按说明写出完整分类文件。',
+              toolCall: diagContext.toolName
+                ? {
+                  name: diagContext.toolName,
+                  params: diagContext.params,
+                  consecutiveFailures: diagContext.consecutiveFailures,
+                  sameErrorFailures: diagContext.sameErrorFailures,
+                  recentErrors: diagContext.recentErrors,
+                }
+                : null,
+              workspaceDir: diagContext.workspaceDir || '',
+              sessionFile: diagContext.sessionFile || '',
+              readOnlyPaths: [groupRoot].filter(p => fs.existsSync(p)),
+              editableFiles: fs.existsSync(workspaceStore.getBidTemplateSourcePath()) ? [workspaceStore.getBidTemplateSourcePath()] : [],
+              allowGuide: true,
+              allowRetry: fs.existsSync(workspaceStore.getBidTemplateSourcePath()),
+              diagnoses: groupDiagnoses,
+              maxAttempts: STALL_DIAGNOSIS_LIMIT,
+              signal,
+              notify: notifyDiagnosis,
+            });
+            if (outcome.skipped) {
+              const wrapped = new Error(failedGroupIndex ? `第 ${failedGroupIndex} 组分类失败：${rawError?.message || String(rawError)}` : (rawError?.message || String(rawError)));
+              if (rawError?.code) wrapped.code = rawError.code;
+              throw wrapped;
+            }
+            if (outcome.action === 'retry') {
+              if (failedGroupIndex && outcome.diagnosis?.guidance) {
+                groupGuidance.set(failedGroupIndex, outcome.diagnosis);
+              }
+              pendingGroupBackups = outcome.backups;
+              continue;
+            }
+            if (outcome.action === 'guide') {
+              if (failedGroupIndex && outcome.diagnosis?.guidance) {
+                groupGuidance.set(failedGroupIndex, outcome.diagnosis);
+              }
+              continue;
+            }
+            throw outcome.error || rawError;
           }
-          const rawError = firstFailure?.error || rejected.reason;
-          const failedGroupIndex = firstFailure?.group?.index;
+        } finally {
           if (pendingGroupBackups) {
             const backups = pendingGroupBackups;
             pendingGroupBackups = null;
             backups.restore();
-            if (groupDiagnoses.length > 0) {
-              groupDiagnoses[groupDiagnoses.length - 1].retryError = rawError?.message || String(rawError);
-            }
           }
-          if (shouldSkipDiagnosis(rawError, signal) || typeof agentService.diagnoseFailure !== 'function') {
-            const wrapped = new Error(failedGroupIndex ? `第 ${failedGroupIndex} 组分类失败：${rawError?.message || String(rawError)}` : (rawError?.message || String(rawError)));
-            if (rawError?.code) wrapped.code = rawError.code;
-            throw wrapped;
-          }
-          // 并行分组已全部停止，先保留分组现场与共享底稿交给父步骤统一诊断。
-          const diagContext = rawError?.diagnosisContext || {};
-          const outcome = await agentService.diagnoseFailure({
-            mode: 'program_failure',
-            title: '投标模版提取',
-            stage: failedGroupIndex ? `分组分类（第 ${failedGroupIndex}/${groups.length} 组）` : '分组分类',
-            goal: '所有分组均通过 apply-template-fields 试写校验并完成分类确认',
-            progress: `已完成 ${completedFragments.size}/${groups.length} 组`,
-            error: rawError,
-            record: diagContext.record || '',
-            extraSummary: '如果共享底稿本身无异常、只是该分组分类写法有误，可选 guide 并写明具体处理说明；程序会保留已完成分组，重新启动该失败分组的全新会话按说明写出完整分类文件。',
-            toolCall: diagContext.toolName
-              ? {
-                name: diagContext.toolName,
-                params: diagContext.params,
-                consecutiveFailures: diagContext.consecutiveFailures,
-                sameErrorFailures: diagContext.sameErrorFailures,
-                recentErrors: diagContext.recentErrors,
-              }
-              : null,
-            workspaceDir: diagContext.workspaceDir || '',
-            sessionFile: diagContext.sessionFile || '',
-            readOnlyPaths: [groupRoot].filter(p => fs.existsSync(p)),
-            editableFiles: fs.existsSync(workspaceStore.getBidTemplateSourcePath()) ? [workspaceStore.getBidTemplateSourcePath()] : [],
-            allowGuide: true,
-            allowRetry: fs.existsSync(workspaceStore.getBidTemplateSourcePath()),
-            diagnoses: groupDiagnoses,
-            maxAttempts: STALL_DIAGNOSIS_LIMIT,
-            signal,
-            notify: notifyDiagnosis,
-          });
-          if (outcome.skipped) {
-            const wrapped = new Error(failedGroupIndex ? `第 ${failedGroupIndex} 组分类失败：${rawError?.message || String(rawError)}` : (rawError?.message || String(rawError)));
-            if (rawError?.code) wrapped.code = rawError.code;
-            throw wrapped;
-          }
-          if (outcome.action === 'retry') {
-            if (failedGroupIndex && outcome.diagnosis?.guidance) {
-              groupGuidance.set(failedGroupIndex, outcome.diagnosis);
-            }
-            pendingGroupBackups = outcome.backups;
-            continue;
-          }
-          if (outcome.action === 'guide') {
-            if (failedGroupIndex && outcome.diagnosis?.guidance) {
-              groupGuidance.set(failedGroupIndex, outcome.diagnosis);
-            }
-            continue;
-          }
-          throw outcome.error || rawError;
+          fs.rmSync(groupRoot, { recursive: true, force: true });
         }
-      } finally {
-        if (pendingGroupBackups) {
-          const backups = pendingGroupBackups;
-          pendingGroupBackups = null;
-          backups.restore();
-        }
-        fs.rmSync(groupRoot, { recursive: true, force: true });
       }
-      const fragments = groups.map((group) => completedFragments.get(group.index));
 
-      const issues = fragments.flatMap((item) => item.classification.boundary_issues || []);
+      const rerunFragments = groups.map((group) => ({
+        firstOrder: chapterOrder.get(group.chapters[0].id),
+        chapterIds: group.chapters.map((ch) => ch.id),
+        classification: completedFragments.get(group.index).classification,
+      }));
+      const fragments = [...reusedFragments, ...rerunFragments]
+        .sort((left, right) => left.firstOrder - right.firstOrder)
+        .map((entry, idx) => ({ index: idx + 1, classification: entry.classification }));
+
+      const issues = rerunFragments.flatMap((item) => item.classification.boundary_issues || []);
       if (issues.length && round === 0) {
+        const chapterClassifications = new Map();
+        for (const group of groups) {
+          const perChapter = splitClassificationByChapter(
+            completedFragments.get(group.index).classification,
+            group.chapters.map((ch) => ch.id),
+            candidateData,
+            textParts,
+          );
+          for (const [chId, cls] of perChapter) chapterClassifications.set(chId, cls);
+        }
+        previousRoundState = {
+          groups,
+          chapterClassifications,
+          chapterSnapshots: currentSnapshots,
+          issueChapterIds: new Set(issues.map((item) => item.chapter_id)),
+        };
         boundaryIssues = issues;
         continue;
       }
@@ -1332,14 +1746,15 @@ async function runTemplateExtractionTask({
       step(3, '统一跨章字段命名');
       const { classification, conflicts } = mergeGroupClassifications(fragments, candidateData);
       const fieldList = buildFieldList(classification, candidateData, textParts, items);
+      const compactTemplateText = compactTemplateTextForNaming(textParts, classification);
       const finalClassification = await runNamingStep({
         aiService,
         classification,
         fieldList,
         conflicts,
-        groupCount: groups.length,
+        groupCount: fragments.length,
         chapterCount: items.length,
-        templateText,
+        templateText: compactTemplateText,
         signal,
       });
       step(3, '写入投标模版');
@@ -1408,6 +1823,11 @@ module.exports = {
   sliceCandidates,
   mergeGroupClassifications,
   buildFieldList,
+  compactTemplateTextForNaming,
+  splitClassificationByChapter,
+  buildChapterScanSignature,
+  remapChapterClassification,
+  combineChapterClassifications,
   applyNamingPlan,
   chaptersFromItems,
   hasAllSources,

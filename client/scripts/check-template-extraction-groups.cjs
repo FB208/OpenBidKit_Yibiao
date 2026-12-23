@@ -10,6 +10,11 @@ const {
   sliceCandidates,
   mergeGroupClassifications,
   buildFieldList,
+  compactTemplateTextForNaming,
+  splitClassificationByChapter,
+  buildChapterScanSignature,
+  remapChapterClassification,
+  combineChapterClassifications,
   applyNamingPlan,
   chaptersFromItems,
   hasAllSources,
@@ -142,8 +147,9 @@ test('合并：补充位置 id 加组前缀并同步引用；同名同属性合�
   const list = buildFieldList(classification, { candidates: candidatesFor({ a: 2, b: 1 }) }, textParts, ITEMS);
   assert.deepEqual(list[0], {
     name: '投标人名称', subject: '投标人', fill_by: 'ai', kind: '文字', chapters: ['投标书', '授权书'], count: 3,
-    contexts: ['a 第 0 处【▢】', '补充位置 b1：␣项目'],
+    contexts: ['a 第 0 处【▢】', 'b 第 0 处【▢】'],
   });
+  assert.deepEqual(list[1].contexts, ['补充位置 b1：日期：']);
   assert.deepEqual(list[2].chapters, ['授权书']);
 });
 
@@ -454,4 +460,161 @@ test('业务工具连续失败诊断阈值与诊断现场记录：不同报错�
   const record = extractSessionRecord({ getBranch: () => fakeBranch }, null, { stage: 'test' });
   assert.ok(Buffer.byteLength(record, 'utf8') < 50 * 1024, '原会话记录应小于 50KB 单次读取上限');
   assert.match(record, /最终关键报错：尚未分类 c_demo/);
+});
+
+test('统稿正文裁剪与表格上下文：保留开篇引导段、多列表头与表前后说明，折叠连续同结构数据行与中间长静态条款，并在字段清单附带表名与列头', () => {
+  const fullText = [
+    '投标模版正文：说明',
+    '【章节 a：投标书】默认标题段：b0 投标书',
+    'b0  投标书',
+    'b1  致：天津某采购中心',
+    'b2  兹授权本单位参与本项目投标并承诺如下：',
+    'b3  长篇静态条款一',
+    'b4  长篇静态条款二',
+    'b5  长篇静态条款三',
+    'b6  长篇静态条款四',
+    'b7  以下填写项目基本信息：',
+    'b8  项目名称：〔c_a100aa：____〕',
+    'b9  表一：主要项目业绩一览表',
+    'b10.r1.c1.p1  序号',
+    'b10.r1.c2.p1  用户单位名称',
+    'b10.r1.c3.p1  合同金额',
+    'b10.r2.c1.p1  （空）〔c_2100aaaa〕',
+    'b10.r2.c2.p1  （空）〔c_2200aaaa〕',
+    'b10.r2.c3.p1  （空）〔c_2300aaaa〕',
+    'b10.r3.c1.p1  （空）〔c_3100aaaa〕',
+    'b10.r3.c2.p1  （空）〔c_3200aaaa〕',
+    'b10.r3.c3.p1  （空）〔c_3300aaaa〕',
+    'b10.r4.c1.p1  （空）〔c_4100aaaa〕',
+    'b10.r4.c2.p1  （空）〔c_4200aaaa〕',
+    'b10.r4.c3.p1  （空）〔c_4300aaaa〕',
+    'b10.r5.c1.p1  （空）〔c_5100aaaa〕',
+    'b10.r5.c2.p1  （空）〔c_5200aaaa〕',
+    'b10.r5.c3.p1  （空）〔c_5300aaaa〕',
+    'b11  注：上表业绩须附合同复印件。',
+    'b12  投标日期：____年__月__日',
+    '【章节 b：纯说明章节】默认标题段：b20 说明',
+    'b20  本章只有忽略候选〔c_b200bb〕',
+  ].join('\n');
+  const parts = splitTemplateText(fullText);
+  const classification = {
+    fields: [
+      { name: '项目名称', subject: '本项目', fill_by: 'ai', candidate_ids: ['c_a100aa'] },
+      { name: '业绩用户单位', subject: '投标人业绩', fill_by: 'ai', candidate_ids: ['c_2200aaaa', 'c_3200aaaa', 'c_4200aaaa', 'c_5200aaaa'] },
+      { name: '投标日期', subject: '投标文件', fill_by: 'ai', candidate_ids: ['g1-p1'] },
+    ],
+    ignored_candidate_ids: ['c_b200bb', 'c_2100aaaa', 'c_2300aaaa', 'c_3100aaaa', 'c_3300aaaa', 'c_4100aaaa', 'c_4300aaaa', 'c_5100aaaa', 'c_5300aaaa'],
+    positions: [{ id: 'g1-p1', at: 'b12', op: 'span', text: '_年_月_日' }],
+  };
+  const compact = compactTemplateTextForNaming(parts, classification);
+  assert.ok(compact.includes('b1  致：天津某采购中心') && compact.includes('b2  兹授权本单位参与本项目投标并承诺如下：'), '保留开篇致函与主语声明段');
+  assert.ok(!compact.includes('b4  长篇静态条款二') && !compact.includes('b5  长篇静态条款三'), '折叠中间远离字段的连续长静态条款');
+  assert.ok(compact.includes('  …'), '跳过静态段落处标记省略');
+  assert.ok(compact.includes('b9  表一：主要项目业绩一览表'), '保留表前标题段');
+  assert.ok(
+    compact.includes('b10.r1.c1.p1  序号')
+    && compact.includes('b10.r1.c2.p1  用户单位名称')
+    && compact.includes('b10.r1.c3.p1  合同金额'),
+    '多列表头全部完整保留，不丢失前序表头列',
+  );
+  assert.ok(compact.includes('b10.r2.c2.p1') && compact.includes('b10.r3.c2.p1'), '保留前 2 行同结构数据行作为样本');
+  assert.ok(!compact.includes('b10.r4.c2.p1') && !compact.includes('b10.r5.c2.p1'), '第 3 行起的连续同结构数据行被折叠');
+  assert.ok(compact.includes('  …（同结构表格行已省略 2 行）'));
+  assert.ok(compact.includes('b11  注：上表业绩须附合同复印件。'), '保留表后填表说明');
+  assert.ok(!compact.includes('【章节 b：纯说明章节】'), '无选用字段的章节整章不进入统稿正文');
+
+  const candidateData = {
+    contexts: [{ context_id: 'ctx_perf', chapter_name: '投标书', table_title: '主要项目业绩一览表', group_title: '近三年业绩', column_header: '用户单位名称' }],
+    candidates: [
+      { candidate_id: 'c_a100aa', kind: 'underlined-space', chapter_id: 'a', context: '项目名称：【▢】' },
+      { candidate_id: 'c_2200aaaa', kind: 'empty-table-cell', chapter_id: 'a', context_id: 'ctx_perf', context: '【▢第2列】' },
+      { candidate_id: 'c_3200aaaa', kind: 'empty-table-cell', chapter_id: 'a', context_id: 'ctx_perf', context: '【▢第2列】' },
+      { candidate_id: 'c_4200aaaa', kind: 'empty-table-cell', chapter_id: 'a', context_id: 'ctx_perf', context: '【▢第2列】' },
+      { candidate_id: 'c_5200aaaa', kind: 'empty-table-cell', chapter_id: 'a', context_id: 'ctx_perf', context: '【▢第2列】' },
+    ],
+  };
+  const fieldList = buildFieldList(classification, candidateData, parts, ITEMS);
+  const perfField = fieldList.find((item) => item.name === '业绩用户单位');
+  assert.deepEqual(perfField.contexts, ['[主要项目业绩一览表 / 近三年业绩 / 用户单位名称] 【▢第2列】']);
+});
+
+test('边界修正按章增量复用：拆分单章快照、识别相对指纹恒等章节并按块号偏移与新候选 ID 原地升级', () => {
+  const oldText = splitTemplateText([
+    '说明',
+    '【章节 a：投标书】默认标题段：b0 投标书',
+    'b0  投标书',
+    'b1  投标人：〔c_1111aaaa：____〕',
+    'b2  附件2（误抽入的下一章编号）',
+    '【章节 c：承诺书】默认标题段：b10 承诺书',
+    'b10  格式三',
+    'b11  承诺书',
+    'b12  承诺人：〔c_2222bbbb：____〕',
+    'b13  签署日期：____年__月__日',
+  ].join('\n'));
+  const oldCandidates = {
+    candidates: [
+      { candidate_id: 'c_1111aaaa', kind: 'underlined-space', chapter_id: 'a', text: '____', context: '投标人：【▢】' },
+      { candidate_id: 'c_2222bbbb', kind: 'underlined-space', chapter_id: 'c', text: '____', context: '承诺人：【▢】' },
+    ],
+  };
+  const groupCls = {
+    fields: [
+      { name: '投标人名称', subject: '投标人', fill_by: 'ai', candidate_ids: ['c_1111aaaa', 'c_2222bbbb'] },
+      { name: '签署日期', subject: '承诺书', fill_by: 'ai', candidate_ids: ['p1'] },
+    ],
+    ignored_candidate_ids: [],
+    positions: [{ id: 'p1', at: 'b13', op: 'span', text: '_年_月_日' }],
+    removals: [{ at: 'b10', text: '格式三', kind: 'heading-number' }],
+    headings: [{ chapter_id: 'c', at: 'b11' }],
+    repeats: [{ entries: [{ from: 'b12' }, { from: 'b13' }] }],
+  };
+  const byChapter = splitClassificationByChapter(groupCls, ['a', 'c'], oldCandidates, oldText);
+  assert.deepEqual(byChapter.get('a').fields.map((f) => f.candidate_ids), [['c_1111aaaa']]);
+  assert.deepEqual(byChapter.get('c').fields.map((f) => [f.name, f.candidate_ids]), [
+    ['投标人名称', ['c_2222bbbb']],
+    ['签署日期', ['p1']],
+  ]);
+
+  // 重抽章后：a 去掉了末尾误抽块（0..2），c 物理内容未变但全局块号从 10..14 平移为 8..12，候选哈希也因块号改变而变化。
+  const newText = splitTemplateText([
+    '说明',
+    '【章节 a：投标书】默认标题段：b0 投标书',
+    'b0  投标书',
+    'b1  投标人：〔c_1111aaaa：____〕',
+    '【章节 c：承诺书】默认标题段：b8 承诺书',
+    'b8  格式三',
+    'b9  承诺书',
+    'b10  承诺人：〔c_9999ffff：____〕',
+    'b11  签署日期：____年__月__日',
+  ].join('\n'));
+  const newCandidates = {
+    candidates: [
+      { candidate_id: 'c_1111aaaa', kind: 'underlined-space', chapter_id: 'a', text: '____', context: '投标人：【▢】' },
+      { candidate_id: 'c_9999ffff', kind: 'underlined-space', chapter_id: 'c', text: '____', context: '承诺人：【▢】' },
+    ],
+  };
+  const oldSigA = buildChapterScanSignature('a', { start_block: 0, end_block: 3 }, oldCandidates, oldText);
+  const newSigA = buildChapterScanSignature('a', { start_block: 0, end_block: 2 }, newCandidates, newText);
+  assert.notEqual(oldSigA.signature, newSigA.signature, '边界变化的章节指纹不同');
+
+  const oldSigC = buildChapterScanSignature('c', { start_block: 10, end_block: 14 }, oldCandidates, oldText);
+  const newSigC = buildChapterScanSignature('c', { start_block: 8, end_block: 12 }, newCandidates, newText);
+  assert.equal(oldSigC.signature, newSigC.signature, '仅全局块号平移且候选哈希变化的未改动章节相对指纹恒等');
+
+  const remappedC = remapChapterClassification(
+    byChapter.get('c'),
+    newSigC.startBlock - oldSigC.startBlock,
+    oldSigC.candidateIds,
+    newSigC.candidateIds,
+  );
+  assert.deepEqual(remappedC.fields.map((f) => [f.name, f.candidate_ids]), [
+    ['投标人名称', ['c_9999ffff']],
+    ['签署日期', ['p1']],
+  ]);
+  assert.equal(remappedC.positions[0].at, 'b11');
+  assert.equal(remappedC.removals[0].at, 'b8');
+  assert.equal(remappedC.headings[0].at, 'b9');
+  assert.deepEqual(remappedC.repeats[0].entries, [{ from: 'b10' }, { from: 'b11' }]);
+  const combined = combineChapterClassifications([remappedC]);
+  assert.equal(combined.fields.length, 2);
 });

@@ -52,6 +52,8 @@ const STAGE_OUTPUT_FILES = {
   outline_review: [OUTLINE_OUTPUT_FILE, OUTLINE_REVIEW_FILE],
 };
 const AI_CONTENT_MODE = 'ai-generate';
+const INLINE_STRUCTURE_MAX_CHARS = 200000;
+const INLINE_STAGE_FILES_MAX_CHARS = 80000;
 // 这些阶段会写回完整目录，需要核对已锁定节点未被改动。
 const CONFIRMED_OUTLINE_LOCKED_STAGES = new Set(['children_generation', 'leaf_adjustment', 'outline_review']);
 const ORIGINAL_ONLY_DIRECTORY_RULE = '目录来源仅限原方案.md：提取并补齐原方案中实际存在的目录，保留其顺序和层级；不得依据其他资料或专业经验新增原方案中不存在的章节，也不得为凑字数或小节数量新增、拆分章节。';
@@ -814,6 +816,22 @@ function createOutputFileRequirements(stage) {
   return `本阶段必需文件：${STAGE_OUTPUT_FILES[stage].join('、')}。程序已在当前工作目录根目录准备好这些文件，你只负责填入或修改内容，不要自行创建其他位置的副本、改名或删除文件。已有目录必须保留用户确认的内容和节点 ID。所有必需文件都必须包含完整、有效且符合 Schema 的纯 JSON；空文件不算完成，只在回复中输出 JSON 不算写入。全部文件写入并通过校验后才能结束本阶段。`;
 }
 
+// 在字符预算内将本阶段必读材料直接附在提示词末尾，省去模型先逐轮调用 ls/read 分段读取。
+function appendInlineInputFiles(prompt, requiredFiles, optionalFiles = [], maxTotalChars = INLINE_STAGE_FILES_MAX_CHARS) {
+  const validRequired = requiredFiles.filter((file) => file.content);
+  const requiredChars = validRequired.reduce((sum, file) => sum + file.content.length, 0);
+  if (!validRequired.length || requiredChars > maxTotalChars) return prompt;
+  const selected = [...validRequired];
+  let usedChars = requiredChars;
+  for (const file of optionalFiles) {
+    if (!file.content || usedChars + file.content.length > maxTotalChars) continue;
+    selected.push(file);
+    usedChars += file.content.length;
+  }
+  const blocks = selected.map((file) => `【文件开始：${file.path}】\n${file.content}\n【文件结束：${file.path}】`).join('\n\n');
+  return `${prompt}\n\n以下文件完整内容已直接附上，请直接阅读使用，无需再用 ls、read 或 bash 重复读取这些已附上的文件：\n${blocks}`;
+}
+
 // 仅将产物校验失败交回当前 Session 修复，不重跑用户确认和阶段交接。
 function createOutputRepairPrompt(request, meta) {
   if (request.kind === 'execution') return null;
@@ -1187,6 +1205,7 @@ async function runOutlineGenerationTaskV2({ agentService, ordinaryAgentService, 
   // 技术方案挂载节点：有评分项时取评分规划分支，无评分项模式取已确认的 AI 生成叶子。
   let anchorNodeIds = new Set();
   let technicalBranches = [];
+  let technicalScoreGroups = null;
   let scoreDirectoryPlan = null;
   let allowRootChanges = false;
   let fixedAiLeafCount = 0;
@@ -1299,23 +1318,33 @@ async function runOutlineGenerationTaskV2({ agentService, ordinaryAgentService, 
         word_adjustment_attempts: 0,
       },
     });
+    const childrenFiles = [
+      { path: OUTLINE_OUTPUT_FILE, content: JSON.stringify({ outline: confirmedOutline }, null, 2) },
+      {
+        path: LEAF_ALLOCATION_FILE,
+        content: JSON.stringify({
+          mode: targetLeafCount === null ? 'agent-decides' : 'allocated',
+          target_ai_leaf_count: targetLeafCount,
+          fixed_ai_leaf_count: fixedAiLeafCount,
+          allocatable_ai_leaf_count: allocatedAiLeafCount,
+          allocations,
+        }, null, 2),
+      },
+    ];
+    const planningInlineFiles = [
+      ...(technicalScoreGroups ? [{ path: TECHNICAL_SCORE_GROUPS_FILE, content: JSON.stringify(technicalScoreGroups, null, 2) }] : []),
+      ...(scoreDirectoryPlan ? [{ path: SCORE_DIRECTORY_PLAN_FILE, content: JSON.stringify(scoreDirectoryPlan, null, 2) }] : []),
+    ];
     return {
       stage: 'children_generation',
       message: 'Agent 正在生成子目录',
-      prompt: createChildrenPrompt({ hasOriginalPlan, originalOnly, targetLeafCount, allowRootChanges, standaloneTechnical }),
-      files: [
-        { path: OUTLINE_OUTPUT_FILE, content: JSON.stringify({ outline: confirmedOutline }, null, 2) },
-        {
-          path: LEAF_ALLOCATION_FILE,
-          content: JSON.stringify({
-            mode: targetLeafCount === null ? 'agent-decides' : 'allocated',
-            target_ai_leaf_count: targetLeafCount,
-            fixed_ai_leaf_count: fixedAiLeafCount,
-            allocatable_ai_leaf_count: allocatedAiLeafCount,
-            allocations,
-          }, null, 2),
-        },
-      ],
+      prompt: appendInlineInputFiles(
+        createChildrenPrompt({ hasOriginalPlan, originalOnly, targetLeafCount, allowRootChanges, standaloneTechnical }),
+        [...childrenFiles, ...planningInlineFiles],
+        [],
+        INLINE_STAGE_FILES_MAX_CHARS,
+      ),
+      files: childrenFiles,
     };
   }
 
@@ -1360,20 +1389,39 @@ async function runOutlineGenerationTaskV2({ agentService, ordinaryAgentService, 
     tenderStructure = await prepareTenderStructure({ workspaceStore, openXmlHelperService, signal: taskControl.signal });
   }
   const sectionHint = buildOutlineSectionHint(storedPlan);
+  const baseInitialPrompt = formatExtraction
+    ? createFormatOutlinePrompt({
+        structure: tenderStructure,
+        fallbackInstruction: taskInstruction,
+        sectionHint,
+        outputRequirements: createOutputFileRequirements('initial-outline'),
+        outputFile: OUTLINE_OUTPUT_FILE,
+      })
+    : createInitialPrompt(taskInstruction, { noTechnicalScoreMode, tenderStructure, sectionHint });
+  const initialRequiredInlineFiles = formatExtraction
+    ? tenderStructure.files
+    : originalOnly
+      ? initialFiles
+      : initialFiles.filter((file) => file.path !== '原方案.md' && !file.path.startsWith('参考知识库/'));
+  const initialOptionalInlineFiles = formatExtraction
+    ? initialFiles.filter((file) => !file.path.startsWith('参考知识库/'))
+    : originalOnly
+      ? []
+      : [
+          ...(tenderStructure ? tenderStructure.files : []),
+          ...initialFiles.filter((file) => file.path === '原方案.md'),
+        ];
   updateAgentState({ status: 'running', phase: 'initial-outline', agent_connection: 'running', session_file: '' });
   const initialResult = await agentService.runTask({
     task_id: task.task_id,
     title: '投标文件一级目录生成',
     summary_enabled: false,
-    prompt: formatExtraction
-      ? createFormatOutlinePrompt({
-          structure: tenderStructure,
-          fallbackInstruction: taskInstruction,
-          sectionHint,
-          outputRequirements: createOutputFileRequirements('initial-outline'),
-          outputFile: OUTLINE_OUTPUT_FILE,
-        })
-      : createInitialPrompt(taskInstruction, { noTechnicalScoreMode, tenderStructure, sectionHint }),
+    prompt: appendInlineInputFiles(
+      baseInitialPrompt,
+      initialRequiredInlineFiles,
+      initialOptionalInlineFiles,
+      INLINE_STRUCTURE_MAX_CHARS,
+    ),
     output_file: OUTLINE_OUTPUT_FILE,
     prepare_output_files: [OUTLINE_OUTPUT_FILE],
     files: tenderStructure ? [...initialFiles, ...tenderStructure.files] : initialFiles,
@@ -1486,23 +1534,35 @@ async function runOutlineGenerationTaskV2({ agentService, ordinaryAgentService, 
       })
     : null;
 
+  const confirmedOutlineFile = { path: OUTLINE_OUTPUT_FILE, content: JSON.stringify({ outline: confirmedOutline }, null, 2) };
+  const techScoreFile = { path: '技术评分信息.md', content: storedPlan.techRequirements || '' };
   const directoryPromise = requiresTechnicalDirectoryGeneration ? agentService.runTask({
     task_id: task.task_id,
     title: '技术方案目录生成 V2',
     summary_enabled: false,
     prompt: noTechnicalScoreMode
-      ? createNoTechnicalScoreChildrenPrompt({ targetLeafCount, standaloneTechnical, originalOnly })
-      : createScorePlanningPrompt({ standaloneTechnical }),
+      ? appendInlineInputFiles(
+          createNoTechnicalScoreChildrenPrompt({ targetLeafCount, standaloneTechnical, originalOnly }),
+          [confirmedOutlineFile],
+          initialFiles.filter((file) => !file.path.startsWith('参考知识库/')),
+          INLINE_STAGE_FILES_MAX_CHARS,
+        )
+      : appendInlineInputFiles(
+          createScorePlanningPrompt({ standaloneTechnical }),
+          [confirmedOutlineFile, techScoreFile],
+          initialFiles.filter((file) => file.path === '项目概述.md' || file.path === '原方案.md'),
+          INLINE_STAGE_FILES_MAX_CHARS,
+        ),
     output_file: OUTLINE_OUTPUT_FILE,
     prepare_output_files: noTechnicalScoreMode ? [] : STAGE_OUTPUT_FILES['score-planning'],
     files: noTechnicalScoreMode
       ? [
-          { path: OUTLINE_OUTPUT_FILE, content: JSON.stringify({ outline: confirmedOutline }, null, 2) },
+          confirmedOutlineFile,
           ...initialFiles,
         ]
       : [
-          { path: OUTLINE_OUTPUT_FILE, content: JSON.stringify({ outline: confirmedOutline }, null, 2) },
-          { path: '技术评分信息.md', content: storedPlan.techRequirements || '' },
+          confirmedOutlineFile,
+          techScoreFile,
           ...knowledgeFiles,
         ],
     signal: parallelSignal,
@@ -1560,6 +1620,7 @@ async function runOutlineGenerationTaskV2({ agentService, ordinaryAgentService, 
         // 用户批准新增的一级目录在此获得正式 ID，后续分配、子目录和审核均使用同一份身份。
         confirmedOutline = meta.validation_result[OUTLINE_OUTPUT_FILE].outline;
         knownNodeIds = collectOutlineIds(confirmedOutline);
+        technicalScoreGroups = meta.validation_result[TECHNICAL_SCORE_GROUPS_FILE];
         scoreDirectoryPlan = meta.validation_result[SCORE_DIRECTORY_PLAN_FILE];
         scoreDirectoryPlan = synchronizeScoreDirectoryPlan(scoreDirectoryPlan, confirmedOutline);
         await meta.writeFiles([
@@ -1589,21 +1650,32 @@ async function runOutlineGenerationTaskV2({ agentService, ordinaryAgentService, 
         allocatedAiLeafCount = targetLeafCount === null ? null : targetLeafCount - fixedAiLeafCount;
         if (allocatedAiLeafCount !== null && technicalBranches.length > 1) {
           publish('技术方案目录已确认，Agent 正在分配 AI 生成小节', 50);
+          const leafContextFile = {
+            path: LEAF_ALLOCATION_CONTEXT_FILE,
+            content: JSON.stringify({
+              mode: 'allocated',
+              target_ai_leaf_count: targetLeafCount,
+              fixed_ai_leaf_count: fixedAiLeafCount,
+              allocatable_ai_leaf_count: allocatedAiLeafCount,
+              technical_branches: technicalBranches,
+            }, null, 2),
+          };
           return {
             stage: 'leaf_allocation',
             prepare_output_files: [LEAF_ALLOCATION_FILE],
             message: 'Agent 正在分配 AI 生成小节',
-            prompt: createLeafAllocationPrompt(),
-            files: [{
-              path: LEAF_ALLOCATION_CONTEXT_FILE,
-              content: JSON.stringify({
-                mode: 'allocated',
-                target_ai_leaf_count: targetLeafCount,
-                fixed_ai_leaf_count: fixedAiLeafCount,
-                allocatable_ai_leaf_count: allocatedAiLeafCount,
-                technical_branches: technicalBranches,
-              }, null, 2),
-            }],
+            prompt: appendInlineInputFiles(
+              createLeafAllocationPrompt(),
+              [
+                { path: OUTLINE_OUTPUT_FILE, content: JSON.stringify({ outline: confirmedOutline }, null, 2) },
+                { path: TECHNICAL_SCORE_GROUPS_FILE, content: JSON.stringify(technicalScoreGroups, null, 2) },
+                { path: SCORE_DIRECTORY_PLAN_FILE, content: JSON.stringify(scoreDirectoryPlan, null, 2) },
+                leafContextFile,
+              ],
+              [],
+              INLINE_STAGE_FILES_MAX_CHARS,
+            ),
+            files: [leafContextFile],
           };
         }
         const allocations = allocatedAiLeafCount === null

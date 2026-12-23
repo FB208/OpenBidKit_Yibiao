@@ -23,6 +23,8 @@ const OPENXML_ENVIRONMENT_ERROR_CODE = 'OPENXML_ENVIRONMENT';
 const REPEATED_FAILURE_LIMIT = 3;
 // 审阅效果正文后修改并重新应用的建议上限，达到后提示直接确认，不强制。
 const REVIEW_APPLY_LIMIT = 3;
+// 直接随工具结果内联返回效果正文的字符上限（单组与分组共用），超长章节改由 Agent 分段读取文件。
+const INLINE_PREVIEW_MAX_CHARS = 40000;
 const ACTION_LABELS = {
   [LIST_BLOCKS_ACTION]: '读取招标原文结构',
   [EXTRACT_CHAPTERS_ACTION]: '抽取投标模版章节',
@@ -383,8 +385,8 @@ function describeTool(actions, scoped) {
   }
   if (actions.includes(APPLY_TEMPLATE_FIELDS_ACTION)) {
     parts.push(scoped
-      ? 'apply-template-fields 只传 fields_file，按本组章节校验分类，成功后写出只含本组章节的投标模版效果.txt；'
-      : 'apply-template-fields 只传 fields_file，按分类写入 Word 内容控件，成功后写出投标模版效果.txt；');
+      ? 'apply-template-fields 只传 fields_file，按本组章节校验分类，成功后写出只含本组章节的投标模版效果.txt 并在体积适中时在 preview_text 中直接提供效果正文；'
+      : 'apply-template-fields 只传 fields_file，按分类写入 Word 内容控件，成功后写出投标模版效果.txt 并在体积适中时在 preview_text 中直接返回效果正文；');
     parts.push('审阅无误后调用 confirm-template-fields 结束；失败时编辑分类文件后重新提交路径，不要在工具参数里重复输出字段清单。');
   }
   return parts.join('');
@@ -568,16 +570,28 @@ function createPiOpenXmlTool({
           lastApplied = { path: classificationPath, content: classificationContent };
           appliedCount += 1;
           const scopeNote = scoped ? '（只含本组章节）' : '';
-          return createToolResult({
+          const inlinePreview = result.previewText.length <= INLINE_PREVIEW_MAX_CHARS;
+          const summaryPayload = {
             ok: true,
             action,
             preview_path: AGENT_TEMPLATE_PREVIEW_FILE,
             ...(scoped ? {} : { file_path: AGENT_TEMPLATE_FIELDS_FILE, template_file_path: AGENT_TEMPLATE_FILE, output: result.output }),
             field_count: result.fieldCount,
-            message: appliedCount >= REVIEW_APPLY_LIMIT
-              ? `已按分类写出 ${AGENT_TEMPLATE_PREVIEW_FILE}${scopeNote}，已修改应用 ${appliedCount} 次：只剩明显错误时再修改，否则直接调用 confirm-template-fields 确认。`
-              : `已按分类写出 ${AGENT_TEMPLATE_PREVIEW_FILE}${scopeNote}。请通读并审阅导出效果，有问题修改分类文件后重新应用，确认无误后调用 confirm-template-fields。`,
-          });
+          };
+          const message = appliedCount >= REVIEW_APPLY_LIMIT
+            ? `已按分类写出 ${AGENT_TEMPLATE_PREVIEW_FILE}${scopeNote}${inlinePreview ? '（完整内容已在 preview_text 中直接返回，无需再调用 read 读取）' : ''}，已修改应用 ${appliedCount} 次：只剩明显错误时再修改，否则直接调用 confirm-template-fields 确认。`
+            : inlinePreview
+              ? `已按分类写出 ${AGENT_TEMPLATE_PREVIEW_FILE}${scopeNote}，完整内容已在 preview_text 中直接返回（无需再调用 read 读取）。请直接逐章审阅导出效果，有问题修改分类文件后重新应用，确认无误后直接调用 confirm-template-fields。`
+              : `已按分类写出 ${AGENT_TEMPLATE_PREVIEW_FILE}${scopeNote}。请通读并审阅导出效果，有问题修改分类文件后重新应用，确认无误后调用 confirm-template-fields。`;
+          return createToolResult(
+            {
+              ...summaryPayload,
+              ...(inlinePreview ? { preview_text: result.previewText } : {}),
+              message,
+            },
+            false,
+            { ...summaryPayload, preview_inlined: inlinePreview },
+          );
         }
 
         if (action === CONFIRM_TEMPLATE_FIELDS_ACTION) {

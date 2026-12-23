@@ -138,9 +138,9 @@ ${structureDescriptions.map((item) => `- ${item}`).join('\n')}
 3. title 取原文中该条目的标题，只去掉序号、附件编号、章节编号等前缀和仅表示格式或样式的标注，其余文字原样保留，不改写、不补充、不概括。
 4. 原文只给出标题、要求投标人自行编写内容的条目，同样作为节点。
 5. 只在中标后、签订合同或履约验收时使用、投标阶段不需要提交的条目也要列出，并设置 post_award=true；其他节点不填写 post_award。
-6. 位置规则：start 为起始位置；end 为结束位置之后的第一个位置，不包含在范围内。format_scope 的各段合起来覆盖整个格式章节。每个节点必须填写 source：start 为该条目标题所在位置；end 为同一段内下一个同级条目的起始位置，最后一个条目取父节点或该段的 end。每个一级目录必须完整位于 format_scope 的某一段内，一级目录按 format_scope 的段落顺序排列；子节点必须与父节点位于同一份文件且范围位于父节点内，同级节点按位置递增且不重叠。${sourceInstruction}
+6. 位置规则：start 为起始位置；end 为结束位置之后的第一个位置，不包含在范围内。format_scope 的各段合起来覆盖整个格式章节。每个节点必须填写 source：若原文中该条目标题前紧邻独立成段的附件号、格式编号或表单编号（如单独一行的“附件1”“格式二”“附件2-5（2）”），该编号段落属于本条目开头，start 从该编号段落所在位置起算，否则取该条目标题所在位置；end 为同一段内下一个同级条目的起始位置，最后一个条目取父节点或该段的 end。每个一级目录必须完整位于 format_scope 的某一段内，一级目录按 format_scope 的段落顺序排列；子节点必须与父节点位于同一份文件且范围位于父节点内，同级节点按位置递增且不重叠。${sourceInstruction}
 7. 原文中有投标文件目录或组成清单时，用它核对条目是否齐全、顺序是否一致。
-8. 当某个上级格式条目（如施工组织设计、技术方案等）本身既要求投标人自行编写方案正文，又在其下直接列出了若干工程附表或子格式条目（如附表一、附表二……）时：该上级条目保留为带 children 的父节点，在其 children 的第 1 项生成一个与父节点同标题的 content_mode="ai-generate" 正文挂载子叶子（其 source.start 取父条目标题所在位置，source.end 取其后第 1 个子条目的 source.start，用于承载该章方案正文的后续多级展开），后面再按原文顺序依次排列各子条目（如各 engineering-appendix 叶子）。仅作为纯粹分卷/分组标题、自身不要求编写方案正文的上级条目，不要额外生成同名子叶子。
+8. 当某个上级格式条目（如施工组织设计、技术方案等）本身既要求投标人自行编写方案正文，又在其下直接列出了若干工程附表或子格式条目（如附表一、附表二……）时：该上级条目保留为带 children 的父节点，在其 children 的第 1 项生成一个与父节点同标题的 content_mode="ai-generate" 正文挂载子叶子（其 source.start 取父条目 source.start，source.end 取其后第 1 个子条目的 source.start，用于承载该章方案正文的后续多级展开），后面再按原文顺序依次排列各子条目（如各 engineering-appendix 叶子）。仅作为纯粹分卷/分组标题、自身不要求编写方案正文的上级条目，不要额外生成同名子叶子。
 
 第三步（basis=${RESPONSE_REQUIREMENTS_BASIS}）：${fallbackInstruction}只生成平铺的一级目录，不生成 children，不填写 source 和 post_award。
 
@@ -226,7 +226,7 @@ function validateFormatOutline(generated, structure, file) {
     const haystack = normalizeTitleText(units.map((entry) => entry.text).join(''));
     if (title && haystack.includes(title)) return;
     const excerpt = units.map((entry) => `${entry.position} ${truncateText(entry.text)}`).join('；') || '（该范围内没有文字）';
-    addIssue(`${path}/title`, `「${item.title}」与位置 ${range.start} 起的原文不符，该位置开始的原文为：${excerpt}。title 只能去掉序号、编号前缀和格式标注，其余照抄原文，不得改写、合并或补充；位置有误时请把 source.start 改为该条目标题所在位置。`);
+    addIssue(`${path}/title`, `「${item.title}」与位置 ${range.start} 起的原文不符，该位置开始的原文为：${excerpt}。title 只能去掉序号、编号前缀和格式标注，其余照抄原文，不得改写、合并或补充；位置有误时请把 source.start 改为该条目起始位置（标题前紧邻独立成段的附件号、格式编号或表单编号时从该编号段落起算，否则取标题所在位置）。`);
   };
 
   // 节点须位于上级范围内：一级目录的上级是 format_scope 的各段，并按段落顺序排列；子目录的上级是父节点。
