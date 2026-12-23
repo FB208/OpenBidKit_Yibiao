@@ -127,7 +127,7 @@ function buildImageInstructions(projectContext) {
     useHtmlImages: projectContext.useHtmlImages,
   });
   if (!kinds.length) {
-    return '无图：不安排配图、不留图片占位、不调用配图工具。已有原图按提供的对应关系复用，不受无图限制。';
+    return `无图：不安排配图、不留图片占位、不调用配图工具。${projectContext.hasRestoredDrafts ? '已有原图按提供的对应关系复用，不受无图限制。' : ''}`;
   }
   const hasAi = kinds.includes('ai');
   const darkClause = projectContext.isDarkBid
@@ -182,8 +182,12 @@ function buildGenerateStagePrompt(projectContext) {
   const hasImages = kinds.length > 0;
   const sourceKinds = ['html', 'svg'].filter(k => kinds.includes(k));
   const sourceLabel = sourceKinds.map(k => k.toUpperCase()).join('/');
+  const hasRestored = Boolean(projectContext.hasRestoredDrafts);
   const darkWritingClause = projectContext.isDarkBid
     ? '\n- **暗标匿名红线**：本项目已识别为暗标，正文与图注中严禁出现投标人企业名称、简称、过往合同编号、真实人名或任何身份暗示标记！'
+    : '';
+  const restorationClause = hasRestored
+    ? '\n- **原方案底稿任务已由程序逐节定死**：程序已在 `正文编排决策.json` 的 `targets[*].writing_mode` 中按各节底稿与字数阈值确定任务类型（`organize_restored` 只整理不扩写、`expand_restored` 保留底稿并扩写、`generate` 全新撰写），调用 `generate-sections` 时会自动向每节注入底稿、原图路径映射与对应唯一执行指令；你无需判断各节扩写或整理策略，仅按 `image_layout_quota` 为新增配图分配 `instructions`（按需查阅 `已还原底稿/` 了解章节内容），原表格与 `reused_original=true` 的原图不占新增名额。'
     : '';
   const wordAdjustClause = projectContext.wordCountRepair
     ? '调用 `check-word-count` 后，若返回总字数未落在目标区间（程序已自动启用字数微调规划），继续调用 `adjust-word-count` 完成字数微调；'
@@ -192,12 +196,14 @@ function buildGenerateStagePrompt(projectContext) {
   const imageStep = hasImages
     ? `3. **提取清单与批量配图**：
    - 调用 \`list-section-images\` 生成 \`程序清单/正文图片清单.json\` 并查看布局统计 summary；
-   - 阅读 \`规范/配图类型对照表.md\`，将待生成的新增图片写入 \`${taskFilePath('images')}\`（格式：\`{"images":[{"image_id":"清单标识","kind":"${imageKindList(kinds)}","prompt":"..."}]}\`；${kinds.includes('ai') ? 'AI 项必填匹配画框比例的具体像素 size（square 用 `"1024x1024"`、wide 用 `"1024x683"`、tall 用 `"768x1024"`、panorama 用 `"1024x576"`）与 style；' : ''}${sourceKinds.length ? `${sourceLabel} 项必填 frame_size${kinds.includes('svg') ? '，SVG 另必填 svg_mode（infographic/diagram/anatomy）' : ''}，prompt 写清完整准确数据与结构；` : ''}原方案图片 \`reused_original=true\` 直接复用不重生）；
+   - 阅读 \`规范/配图类型对照表.md\`，将待生成的新增图片写入 \`${taskFilePath('images')}\`（格式：\`{"images":[{"image_id":"清单标识","kind":"${imageKindList(kinds)}","prompt":"..."}]}\`；${kinds.includes('ai') ? 'AI 项必填匹配画框比例的具体像素 size（square 用 `"1024x1024"`、wide 用 `"1024x683"`、tall 用 `"768x1024"`、panorama 用 `"1024x576"`）与 style；' : ''}${sourceKinds.length ? `${sourceLabel} 项必填 frame_size${kinds.includes('svg') ? '，SVG 另必填 svg_mode（infographic/diagram/anatomy）' : ''}，prompt 写清完整准确数据与结构` : ''}${hasRestored ? '；清单中 `reused_original=true` 的原方案图片已就绪，直接跳过不写入配图任务' : ''}）；
    - 调用 \`generate-section-images\` 提交（图片较多时前几批可传 \`{"wait":false}\` 后台并发投递，末批传 \`{"wait":true}\` 统一汇合；若某图返回 \`stage="exhausted"\` 则更换为更简洁构图重绘最多 1 次）；
    - 全部配图汇合完成后再次调用 \`list-section-images\` 确认 \`missing_asset_count === 0\`。`
-    : '3. **无图模式**：本次不安排新增配图，不调用配图生成工具（原方案已有原图按底稿原样保留）。';
+    : (hasRestored
+        ? '3. **无图模式**：本次不安排新增配图，不调用配图生成工具（底稿原有图片已由写作阶段直接复用保留）。'
+        : '3. **无图模式**：本次不安排配图，不调用配图生成工具。');
 
-  return `基础编排已生效并写入工作区 \`正文编排决策.json\`，现在进入【阶段 2：通用技术正文并发生成与配图】。${darkWritingClause}
+  return `基础编排已生效并写入工作区 \`正文编排决策.json\`，现在进入【阶段 2：通用技术正文并发生成与配图】。${darkWritingClause}${restorationClause}
 
 请严格按以下顺序在同一持久会话中完成：
 1. **阅读编排决策与规范**：直接用 \`read\` 完整阅读 \`规范/受限HTML生成规范.md\` 与根目录下的 \`正文编排决策.json\`（查看 \`targets\`、\`image_layout_quota\` 与各项要求，无需运行目录扫描命令；阶段 1 已读取过的全局事实与招标材料在同一会话上下文中直接复用，按需查阅 \`知识库/索引.json\` 摘录参考资料）。
@@ -224,7 +230,7 @@ function buildSingleSectionModifyPrompt(projectContext) {
   });
   const taskSubdir = `${TASK_DIR}/${SECTION_MODIFICATION_SUBDIR}`;
   const imageNote = kinds.length
-    ? `如需新增或替换配图，先保存 \`<figure>\` 结构，调用 \`list-section-images\`（传 \`{"section_ids":["${target.id}"]}\`）获取 \`image_id\`，写入 \`${taskFilePath('images', taskSubdir)}\` 调用 \`generate-section-images\`（替换已有图加 \`"regenerate": true\`，原方案图片始终保留不重生）。`
+    ? `如需新增或替换配图，先保存 \`<figure>\` 结构，调用 \`list-section-images\`（传 \`{"section_ids":["${target.id}"]}\`）获取 \`image_id\`，写入 \`${taskFilePath('images', taskSubdir)}\` 调用 \`generate-section-images\`（替换已有图加 \`"regenerate": true\`${target.hasRestoredDraft ? '，原方案图片始终保留不重生' : ''}）。`
     : '当前为无图模式，保留原有图片不变，不新增图片。';
   const darkNote = projectContext.isDarkBid
     ? '\n暗标约束：本项目为暗标，严禁写入任何投标人企业名称、徽标或彩色配图。'

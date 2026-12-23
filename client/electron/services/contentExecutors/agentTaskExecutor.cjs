@@ -69,6 +69,17 @@ function setupContentBodyProtection({ rules, projectContext, contentBodyDir, ses
   });
   let editableTargets = projectContext.targetNodes;
   const hasSavedSectionBaseline = reuseSession && baseline.files(BASELINE_GROUPS.sections).length > 0;
+  const hasSavedOriginalImageBaseline = reuseSession && baseline.files(BASELINE_GROUPS.originalImages).length > 0;
+
+  if (!hasSavedOriginalImageBaseline) {
+    const origImagesDir = path.join(contentBodyDir, '原图');
+    const origImageFiles = fs.existsSync(origImagesDir)
+      ? fs.readdirSync(origImagesDir, { withFileTypes: true })
+          .filter(entry => entry.isFile())
+          .map(entry => `原图/${entry.name}`)
+      : [];
+    baseline.setGroup(BASELINE_GROUPS.originalImages, origImageFiles);
+  }
 
   if (projectContext.mode === 'single-section' && projectContext.targetNodes[0]) {
     if (!hasSavedSectionBaseline) {

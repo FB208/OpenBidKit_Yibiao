@@ -433,6 +433,7 @@ module.exports = {
   restoredAssignmentContent,
   createOriginalSource,
   readOriginalRange,
+  splitNumberedView,
   buildOriginalRestorationFiles,
   assertOriginalRestorationSchema,
   validateOriginalRestoration,

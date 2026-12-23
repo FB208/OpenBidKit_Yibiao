@@ -10,7 +10,7 @@ const { countReadableWords } = require('../../utils/wordCount.cjs');
 const { TASK_FILE_WRITING, taskFilePath, readTaskFile, compactResults } = require('../contentGenerationTaskFiles.cjs');
 const { runAiBatch, requestWithFollowUp, topLevelNodes, spliceHtml, collectIds, uniqueId, writeHtml } = require('../contentGenerationAiBatch.cjs');
 const { countHtmlWords } = require('../contentGenerationWordTools.cjs');
-const { resolveImageKinds, imageGenerationList, imageKindNames } = require('../contentImageKinds.cjs');
+const { ORIGINAL_GENERATION, resolveImageKinds, imageGenerationList, imageKindNames } = require('../contentImageKinds.cjs');
 const { AI_IMAGE_STYLES } = require('../aiImageStyles.cjs');
 const { originalImageReferences } = require('./originalRangeRestorerTool.cjs');
 
@@ -62,6 +62,62 @@ function globalFactsInstructions(mode) {
   if (mode === 'omit') return '全局事实与招标原文未明确的事项直接略去，不编造具体姓名、设备编号或承诺数值，也不输出占位符。';
   if (mode === 'placeholder') return '全局事实与招标原文未明确但行文确需提及的关键事项，统一使用【待填写：具体事项】显式占位，不编造虚构信息。';
   return '全局事实未覆盖的工程常规技术参数与实施细节，结合项目实际给出合理、具体、可执行的工程表述，但不得与已确定的全局事实或招标要求冲突。';
+}
+
+// 按本节是否存在还原底稿及已确定的字数阈值，由程序定死单节写作任务模式。
+function resolveSectionWritingMode({ hasDraft, restoredWords, targetWords, existingTotalWords, maximumWords }) {
+  if (!hasDraft) return 'generate';
+  if ((targetWords > 0 && restoredWords >= targetWords) || (maximumWords > 0 && existingTotalWords >= maximumWords)) {
+    return 'organize_restored';
+  }
+  return 'expand_restored';
+}
+
+// 按程序已确定的单节任务模式（全新撰写 / 底稿只整理不扩写 / 底稿保留并扩写）拼装无条件分支的单节写作提示词。
+function buildSectionWritingPrompt(section, job, restoredText) {
+  const mode = section.writing_mode;
+  const plan = section.content_plan || {};
+  const targetWords = Number(plan.target_words || 0);
+  const tableNeeded = Boolean(plan.table?.needed);
+  const tablePurpose = String(plan.table?.purpose || '').trim();
+  const instructions = String(job.instructions || '').trim();
+  const references = String(job.references || '').trim() || '未提供';
+
+  const headerLines = [
+    `- 章节编号：${section.number}`,
+    `- 章节标题：${section.title}`,
+    `- 章节层级路径：${section.chapter_path || section.title}`,
+    `- 章节描述：${section.description || section.title}`,
+    `- 写作重点：${plan.writing_focus || section.description || section.title}`,
+  ].join('\n');
+
+  if (mode === 'generate') {
+    const taskLine = targetWords > 0
+      ? `全新撰写本节受限 HTML 正文，目标字数约 ${targetWords} 字（统计可读正文，不含 HTML 标签与 template 提示词）。`
+      : '全新撰写本节受限 HTML 正文，不设固定字数限制，围绕章节职责与写作重点充实展开。';
+    const tableLine = tableNeeded
+      ? `本节需包含数据表格（表格用途：${tablePurpose}）。`
+      : '本节不使用数据表格。';
+    const imageLine = instructions || '无新增配图安排，无额外补充要求（本节不输出任何 figure 配图块）。';
+    return `本节章节信息：\n${headerLines}\n\n本节执行指令：\n- 写作任务：${taskLine}\n- 表格要求：${tableLine}\n\n本节配图安排与补充要求：\n${imageLine}\n\n补充参考资料摘录：\n${references}`;
+  }
+
+  const restoredWords = Number(section.restored_content?.words || 0);
+  const restoredImages = section.restored_content?.images || [];
+  const taskLine = mode === 'organize_restored'
+    ? '将下方“本节已还原底稿”完整整理并转换为受限 HTML。完整保留底稿中的全部实质信息、技术参数、措施与承诺（与全局事实设定冲突处以全局事实设定为准），不得用重新撰写的内容替代底稿应保留的信息；本节只做格式与结构整理，不扩写新增篇幅，也严禁删减或压缩底稿实质内容。'
+    : (targetWords > 0
+        ? `完整保留下方“本节已还原底稿”中的全部实质信息、技术参数、措施与承诺（与全局事实设定冲突处以全局事实设定为准），不得用重新撰写的内容替代底稿应保留的信息；在此基础上结合项目背景与本节写作重点补充扩写并转换为受限 HTML，使整节可读正文总字数达到约 ${targetWords} 字（当前底稿 ${restoredWords} 字）。`
+        : '完整保留下方“本节已还原底稿”中的全部实质信息、技术参数、措施与承诺（与全局事实设定冲突处以全局事实设定为准），不得用重新撰写的内容替代底稿应保留的信息；在此基础上结合项目背景与本节写作重点适当补充扩写并转换为受限 HTML。');
+  const tableLine = tableNeeded
+    ? `完整保留底稿中所有原有表格的数据与含义并转为受限 HTML 表格；另可围绕“${tablePurpose}”按需补充数据表格。`
+    : '完整保留底稿中所有原有表格的数据与含义并转为受限 HTML 表格；除底稿原有表格外，不额外新增其他数据表格。';
+  const originalImagesBlock = restoredImages.length > 0
+    ? `\n- 原图保留要求：按底稿原有出现顺序完整保留以下 ${restoredImages.length} 张原方案图片（figure 填写 data-yb-generation="${ORIGINAL_GENERATION}"，template[data-yb-role="prompt"] 写“复用原方案图片，不重新生成”，img 的 data-yb-asset-ref 直接填写对应路径）：\n${restoredImages.map((img, idx) => `  ${idx + 1}. 底稿原引用 ${img.source_ref} -> data-yb-asset-ref="${img.asset_ref}"`).join('\n')}`
+    : '';
+  const imageLine = instructions || '无新增配图安排，无额外补充要求。';
+
+  return `本节章节信息：\n${headerLines}\n\n本节执行指令：\n- 写作任务：${taskLine}\n- 表格要求：${tableLine}${originalImagesBlock}\n\n本节新增配图安排与补充要求：\n${imageLine}\n\n补充参考资料摘录：\n${references}\n\n本节已还原底稿（完整内容）：\n${restoredText}`;
 }
 
 // 按全文目标字数与编排提议比例精确分配各节正整数目标字数。
@@ -137,6 +193,17 @@ async function buildAiDecisionsArtifacts({
   const checkTotalWords = projectContext.mode === 'normal' && projectContext.targetNodes.length === allAiLeafIds.length;
   const { drafts } = catalog.read('runtime.restored_drafts');
   const hasRestored = catalog.has('runtime.restored_drafts');
+  const existingTotalWords = hasRestored
+    ? allAiLeafIds.reduce((sum, id) => {
+        const htmlPath = path.join(contentBodyDir, `正文/${encodeURIComponent(id)}.html`);
+        if (fs.existsSync(htmlPath)) {
+          const html = fs.readFileSync(htmlPath, 'utf8').trim();
+          if (html) return sum + countHtmlWords(html);
+        }
+        const draft = drafts[id];
+        return sum + (draft ? (draft.words ?? countReadableWords(draft.content)) : 0);
+      }, 0)
+    : 0;
   const extraFiles = [];
 
   const sections = projectContext.targetNodes.map((node) => {
@@ -150,6 +217,14 @@ async function buildAiDecisionsArtifacts({
     };
     const draft = hasRestored ? drafts[node.id] : null;
     const restoredRel = draft ? `已还原底稿/${encodeURIComponent(node.id)}.md` : null;
+    const restoredWords = draft ? (draft.words ?? countReadableWords(draft.content)) : 0;
+    const writingMode = resolveSectionWritingMode({
+      hasDraft: Boolean(draft),
+      restoredWords,
+      targetWords: Number(plan.target_words || 0),
+      existingTotalWords,
+      maximumWords: Number(wordControl.maximumWords || 0),
+    });
     if (draft && restoredRel) {
       extraFiles.push({ path: restoredRel, content: draft.content });
     }
@@ -160,12 +235,13 @@ async function buildAiDecisionsArtifacts({
       description: node.description || node.title,
       chapter_path: node.chapterPath || node.title,
       content_mode: 'ai-generate',
+      writing_mode: writingMode,
       file: node.file,
       content_plan: plan,
       ...(draft ? {
         restored_content: {
           file: restoredRel,
-          words: draft.words ?? countReadableWords(draft.content),
+          words: restoredWords,
           images: draft.images || [...new Set(originalImageReferences(draft.content))].map(source_ref => ({
             source_ref,
             asset_ref: toRestoredImageAssetRef(source_ref),
@@ -191,10 +267,10 @@ async function buildAiDecisionsArtifacts({
     ? '\n暗标强制要求：本项目为暗标，所有新增配图必须为 100% 纯黑白灰阶（禁止任何彩色色值或企业名称徽标），正文文字禁止出现投标人实名信息。'
     : '';
   const imageRequirements = !imageKinds.length
-    ? '无图：不安排配图、不留图片占位、不调用配图工具。已有原图按对应关系复用。'
+    ? `无图：不安排新增配图、不留图片占位、不调用配图工具。${hasRestored ? '已有原图按对应关系直接复用。' : ''}`
     : `配图：按 image_layout_quota 分配本轮新增配图布局（可用方式：${imageKindNames(imageKinds)}）。${hasAi ? `AI 图片目标占比约 60%，可选画面形式：${Object.values(AI_IMAGE_STYLES).map(s => `${s.label}（${s.usage}）`).join('、')}。` : ''}${darkClause}`;
 
-  const wordRequirements = `全文最少字数：${wordControl.minimumWords || '不限制'}；全文最多字数：${wordControl.maximumWords || '不限制'}。每节按 content_plan.target_words 安排篇幅（0 表示不设目标），字数统计不含 HTML 标签及配图提示词。`;
+  const wordRequirements = `全文最少字数：${wordControl.minimumWords || '不限制'}；全文最多字数：${wordControl.maximumWords || '不限制'}。字数统计不含 HTML 标签及配图提示词。`;
 
   const decisions = {
     execution_summary: {
@@ -478,8 +554,12 @@ function createGenerateSectionsTool({
       });
       activity.pending += 1;
 
-      const system = `${writingInstructions(decisions.has_knowledge_base)}\n\n本次事实处理要求：\n${decisions.global_facts_requirements}\n\n${rules}\n\n配图类型对照表（据此确定新增图片的生成类型）：\n${imageTypes}\n\n本次配图要求：\n${decisions.image_requirements}\n\n写作执行要求：\n按本节 content_plan.target_words 的目标字数生成正文，0 表示不设目标；不能用全文上下限或其他小节字数代替本节目标。按本节 content_plan 执行：table.needed=false 时不新增数据表格；仅按本节配图安排与补充要求中主 Agent 分配的布局、组数、表达目的和生成方式新增图片，不自行改变生成方式；${hasAiImages ? 'AI 图片的 template 按分配的画面类型、主体、视角景别正向描述画面，并注明画面形式名称；' : ''}不自行分配全局名额${hasAiImages ? '或独立承担 AI 图片占比目标' : ''}；未分配布局时不新增配图；无图或 image_needed=false 时不留新增配图块，并发正文写作阶段只生成新增图片的受限 HTML 结构，填写生成类型、用途说明、替代文本及必要图注，暂不填写图片资源引用。主 Agent 生成图片后补入工具返回的 asset_ref；已有原图直接使用提供的资源引用。你没有文件检索或图片生成工具，仅核对本次请求提供的材料；规范中要求主 Agent 读取文件、生成图片及提交结果清单的操作不由你执行，只返回本节 HTML，不虚构图片路径。`;
-      const sharedInput = `项目概述：\n${overview}\n\n全局事实设定（完整内容）：\n${facts}\n\n字数要求：\n${decisions.word_requirements}\n\n受限 HTML 模板：\n${template}\n\n所选模板配置：\n${config}`;
+      const hasAnyRestoredImages = (decisions.targets || []).some(s => s.restored_content?.images?.length > 0);
+      const originalAssetNote = hasAnyRestoredImages
+        ? '本节执行指令列出的原方案图片直接填写给定的 asset_ref；'
+        : '';
+      const system = `${writingInstructions(decisions.has_knowledge_base)}\n\n本次事实处理要求：\n${decisions.global_facts_requirements}\n\n${rules}\n\n配图类型对照表（据此确定新增图片的生成类型）：\n${imageTypes}\n\n本次配图要求：\n${decisions.image_requirements}\n\n写作执行要求：\n严格执行单节消息中给出的“本节执行指令”（写作任务、字数与表格要求）。仅按“本节配图安排与补充要求”中主 Agent 分配的布局、组数、表达目的和生成方式新增图片，不自行改变生成方式；${hasAiImages ? 'AI 图片的 template 按分配的画面类型、主体、视角景别正向描述画面，并注明画面形式名称；' : ''}不自行分配全局名额${hasAiImages ? '或独立承担 AI 图片占比目标' : ''}；未分配新增配图布局时不输出新增配图块，并发正文写作阶段只生成新增图片的受限 HTML 结构，填写生成类型、用途说明、替代文本及必要图注，暂不填写新增图片资源引用（主 Agent 生成图片后补入工具返回的 asset_ref）。${originalAssetNote}你没有文件检索或图片生成工具，仅核对本次请求提供的材料；规范中要求主 Agent 读取文件、生成图片及提交结果清单的操作不由你执行，只返回本节 HTML，不虚构图片路径。`;
+      const sharedInput = `项目概述：\n${overview}\n\n全局事实设定（完整内容）：\n${facts}\n\n受限 HTML 模板：\n${template}\n\n所选模板配置：\n${config}`;
 
       const guard = createAiBatchGuard({ signal: combinedSignal });
       try {
@@ -503,14 +583,12 @@ function createGenerateSectionsTool({
                   path.join(bodyDir, section.restored_content.file),
                 ])
               : '';
-            const restoredContext = section.restored_content && restoredText
-              ? `\n\n本节还原处理要求（原表格、原图保留规则优先于新增限制）：\n${decisions.restoration_requirements || ''}\n\n本节已还原底稿（完整内容）：\n${restoredText}`
-              : '';
+            const sectionPrompt = buildSectionWritingPrompt(section, job, restoredText);
             const html = closeOpenTemplates(checkSectionHtml(extractAiSource(await aiService.chat({
               signal: guard.signal,
               logTitle: `Agent HTML正文-${section.number}-${section.title}`,
               reject_truncated_output: true,
-              messages: sharedPrefixMessages(system, sharedInput, `本节编排决策：\n${JSON.stringify(section, null, 2)}${restoredContext}\n\n本节配图安排与补充要求：\n${job.instructions.trim() || '无补充要求，未分配新增配图；已有原图按本节底稿要求保留。'}\n\n补充参考资料摘录：\n${job.references || '未提供'}`),
+              messages: sharedPrefixMessages(system, sharedInput, sectionPrompt),
             }), 'html'))).html;
             assertHtmlStructure(html, { checkSourceCompleteness: true });
             guard.signal.throwIfAborted();
@@ -563,6 +641,8 @@ module.exports = {
   TOOL_ID,
   CONTENT_PLAN_VERSION,
   ADDED_SECTION_TARGET_WORDS,
+  resolveSectionWritingMode,
+  buildSectionWritingPrompt,
   checkSectionHtml,
   writingInstructions,
   runAiBatch,

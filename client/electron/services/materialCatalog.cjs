@@ -20,6 +20,7 @@ const {
   buildOriginalRestorationFiles,
   createOriginalSource,
   originalImageReferences,
+  splitNumberedView,
 } = require('./contentTools/originalRangeRestorerTool.cjs');
 const {
   RULE_PAGE_TABLES_VERSION,
@@ -40,8 +41,6 @@ const {
 
 const RESOURCE_DIR = path.join(__dirname, '../resources/content-generation');
 const PROJECT_TYPE_LABELS = { service: '服务', goods: '货物', construction: '工程' };
-const NUMBERED_VIEW_PART_MAX_BYTES = 40 * 1024;
-const NUMBERED_VIEW_PART_PREFIX = 'original-plan-numbered-part-';
 
 const BUSINESS_ANALYSIS_REFERENCES = [
   { id: 'responseFileRequirements', label: '响应文件要求' },
@@ -264,35 +263,6 @@ function writeUtf8Atomic(targetPath, content) {
   fs.renameSync(tempPath, targetPath);
 }
 
-// 按 40KB 上限切分行号视图分片。
-function splitNumberedView(numberedView) {
-  const parts = [];
-  let lines = [];
-  let bytes = 0;
-  const flush = () => {
-    if (!lines.length) return;
-    const firstLine = Number(/^L(\d+)/u.exec(lines[0])?.[1] || 0);
-    const lastLine = Number(/^L(\d+)/u.exec(lines[lines.length - 1])?.[1] || 0);
-    parts.push({
-      path: `${NUMBERED_VIEW_PART_PREFIX}${String(parts.length + 1).padStart(3, '0')}.md`,
-      content: lines.join('\n'),
-      start_line: firstLine,
-      end_line: lastLine,
-    });
-    lines = [];
-    bytes = 0;
-  };
-  for (const line of String(numberedView || '').split('\n')) {
-    const lineBytes = Buffer.byteLength(line, 'utf8');
-    const sepBytes = lines.length ? 1 : 0;
-    if (lines.length && bytes + sepBytes + lineBytes > NUMBERED_VIEW_PART_MAX_BYTES) flush();
-    lines.push(line);
-    bytes += (lines.length > 1 ? 1 : 0) + lineBytes;
-  }
-  flush();
-  return parts;
-}
-
 // 生成原方案导入图片的确定性原图相对引用。
 function toRestoredImageAssetRef(sourceRef) {
   const ext = path.posix.extname(decodeURIComponent(new URL(sourceRef).pathname));
@@ -369,29 +339,40 @@ function createMaterialCatalog({
     return merged;
   }
 
-  // 读取已还原底稿索引及各节点还原文本。
+  // 读取与当前已上传原方案哈希匹配的已还原底稿索引及各节点还原文本。
   function readRestoredDraftsMap() {
+    const plan = workspaceStore.loadTechnicalPlan();
+    if (!plan?.originalPlanFile?.markdownPath) return { sourceHash: '', drafts: {} };
+    const markdown = textOf(workspaceStore.readOriginalPlanMarkdown?.());
+    if (!markdown) return { sourceHash: '', drafts: {} };
     const indexFile = path.join(getContentBodyDir(), '已还原底稿', 'index.json');
     if (!fs.existsSync(indexFile)) return { sourceHash: '', drafts: {} };
+    const currentHash = crypto.createHash('sha256').update(markdown, 'utf8').digest('hex');
     const parsed = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
+    const sourceHash = String(parsed.source_hash || '');
+    if (!sourceHash || sourceHash !== currentHash) return { sourceHash: '', drafts: {} };
     return {
-      sourceHash: String(parsed.source_hash || ''),
+      sourceHash,
       drafts: parsed.drafts && typeof parsed.drafts === 'object' ? parsed.drafts : {},
     };
   }
 
-  // 按配图开关渲染内置受限 HTML 生成规范、正文样张与配图类型对照表。
+  // 按配图开关与当前是否存在已还原底稿渲染内置受限 HTML 生成规范、正文样张与配图类型对照表。
   function buildRestrictedHtmlSpecs(plan, options = {}) {
     const imageKinds = Array.isArray(options.imageKinds)
       ? options.imageKinds
       : resolveImageKinds(plan?.contentGenerationOptions || {});
+    const hasRestored = typeof options.hasRestoredDrafts === 'boolean'
+      ? options.hasRestoredDrafts
+      : Boolean(readRestoredDraftsMap().sourceHash);
+    const ruleFlags = hasRestored ? [...imageKinds, 'original'] : imageKinds;
     const imageTypeTable = buildImageTypeTable(
       fs.readFileSync(path.join(RESOURCE_DIR, '配图类型对照表.md'), 'utf8'),
       imageKinds,
     );
     const rules = renderImageKindText(
       fs.readFileSync(path.join(RESOURCE_DIR, '受限HTML生成规范.md'), 'utf8'),
-      imageKinds,
+      ruleFlags,
     );
     const template = filterTemplateSample(
       fs.readFileSync(path.join(RESOURCE_DIR, '正文模板.html'), 'utf8')
@@ -674,7 +655,7 @@ function createMaterialCatalog({
           targetsText,
           contextText: `${analysis.bidKeyInfoText}\n\n全局事实变量标题：\n${factTitles}`,
           coveredRanges: [],
-        });
+        }).files;
       },
     },
     'uploads.priced_boq': {
@@ -802,15 +783,7 @@ function createMaterialCatalog({
       },
     },
     'runtime.restored_drafts': {
-      has: () => {
-        const plan = workspaceStore.loadTechnicalPlan();
-        if (!plan?.originalPlanFile?.markdownPath) return false;
-        const markdown = textOf(workspaceStore.readOriginalPlanMarkdown?.());
-        if (!markdown) return false;
-        const hash = crypto.createHash('sha256').update(markdown, 'utf8').digest('hex');
-        const stored = readRestoredDraftsMap();
-        return Boolean(stored.sourceHash && stored.sourceHash === hash);
-      },
+      has: () => Boolean(readRestoredDraftsMap().sourceHash),
       getPath: (subPath = '') => path.join(getContentBodyDir(), '已还原底稿', subPath),
       read: () => readRestoredDraftsMap(),
       collectFiles: () => {
