@@ -366,8 +366,8 @@ class PluginService {
 
       get(releaseUrl, (response) => {
         if (response.statusCode === 302 || response.statusCode === 301) {
-          // 处理重定向
-          response.resume();
+          // 处理重定向：不需要原响应体，直接关闭，避免之后写入失败时它仍在传输
+          response.destroy();
           get(response.headers.location, save);
         } else {
           save(response);

@@ -129,3 +129,37 @@ test('downloadPlugin: 响应头到达前写入失败时中止请求，并丢弃�
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('downloadPlugin: 跟随重定向时关闭原响应，不再继续接收其响应体', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'yibiao-plugin-test-'));
+  const realGet = https.get;
+  const responses = [];
+  https.get = (url, cb) => {
+    const req = new PassThrough();
+    process.nextTick(() => {
+      const res = new PassThrough();
+      responses.push(res);
+      if (responses.length === 1) {
+        res.statusCode = 302;
+        res.headers = { location: 'https://cdn.example.com/plugin.zip' };
+        cb(res);
+        // 不调用 end()：模拟重定向响应体仍在传输
+        res.write('redirecting');
+      } else {
+        res.statusCode = 200;
+        cb(res);
+        res.end('zip-bytes');
+      }
+    });
+    return req;
+  };
+  try {
+    pluginService.app = { getPath: () => tmp };
+    const zipPath = await pluginService.downloadPlugin('https://example.com/releases/plugin.zip');
+    assert.equal(fs.readFileSync(zipPath, 'utf8'), 'zip-bytes');
+    assert.equal(responses[0].destroyed, true);
+  } finally {
+    https.get = realGet;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
