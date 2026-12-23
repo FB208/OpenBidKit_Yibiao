@@ -1,36 +1,36 @@
 {
-  "version": "v2.36.1",
-  "name": "v2.36.1",
-  "body": "## 更新内容\n\n- 样式优化 (ea7e3bb5)\n- Update 开发说明.md (dd552c98)\n- 重构“正文生成”框架，彻底解耦 (62d5a9b6)\n- 专项指南+议标价工程量清单 (93573fcd)\n- chore: update star history [skip ci] (ab81a547)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.35.3...v2.36.1\n",
-  "released_at": "2026-12-22T19:33:24+08:00",
+  "version": "v2.36.2",
+  "name": "v2.36.2",
+  "body": "## 更新内容\n\n- 修复已有方案扩写必然失败的BUG (4cfa8549)\n- 装修readme (c66450e8)\n- 装修readme (5744bdf1)\n- 增加外部可访问的token消耗统计 (358cf29b)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.36.1...v2.36.2\n",
+  "released_at": "2026-12-23T15:03:31+08:00",
   "files": [
     {
-      "name": "Yibiao-2.36.1-mac-arm64.dmg",
-      "size": 315117443
+      "name": "Yibiao-2.36.2-mac-arm64.dmg",
+      "size": 315072021
     },
     {
-      "name": "Yibiao-2.36.1-mac-arm64.zip",
-      "size": 303892197
+      "name": "Yibiao-2.36.2-mac-arm64.zip",
+      "size": 303827456
     },
     {
-      "name": "Yibiao-2.36.1-mac-x64.dmg",
-      "size": 327706356
+      "name": "Yibiao-2.36.2-mac-x64.dmg",
+      "size": 327693066
     },
     {
-      "name": "Yibiao-2.36.1-mac-x64.zip",
-      "size": 316302730
+      "name": "Yibiao-2.36.2-mac-x64.zip",
+      "size": 316305373
     },
     {
-      "name": "Yibiao-2.36.1-win-x64.exe",
-      "size": 253388048
+      "name": "Yibiao-2.36.2-win-x64.exe",
+      "size": 253409371
     },
     {
-      "name": "Yibiao-2.36.1-win-x64.msi",
-      "size": 271773626
+      "name": "Yibiao-2.36.2-win-x64.msi",
+      "size": 271798202
     },
     {
-      "name": "Yibiao-2.36.1-win-x64.zip",
-      "size": 340791227
+      "name": "Yibiao-2.36.2-win-x64.zip",
+      "size": 340793956
     }
   ]
 }
