@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="212" height="28" viewBox="0 0 212 28" role="img" aria-label="简体中文 / English Version →">
+  <defs><style>text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif; }</style></defs>
+  <rect x="0.5" y="0.5" width="211" height="27" rx="14" fill="#f8fafc" stroke="#dbe4f0" stroke-width="1"/>
+  <g transform="translate(12, 7.5)" fill="none" stroke="#2563eb" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="6.5" cy="6.5" r="5.5"/><path d="M1 6.5h11M6.5 1c1.6 1.5 2.2 3.4 2.2 5.5S8.1 10.5 6.5 12C4.9 10.5 4.3 8.6 4.3 6.5S4.9 2.5 6.5 1z"/>
+  </g>
+  <text x="31" y="18" fill="#0f172a" font-size="12" font-weight="600">简体中文</text>
+  <line x1="89" y1="7.5" x2="89" y2="20.5" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="100" y="18" fill="#2563eb" font-size="12" font-weight="600">English Version →</text>
+</svg>

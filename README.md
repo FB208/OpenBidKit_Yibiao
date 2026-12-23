@@ -1,6 +1,14 @@
-<div align="center">
+<p align="right">
+  <a href="./README.en.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/badges/lang-to-en-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="./assets/readme/badges/lang-to-en-light.svg" />
+      <img src="./assets/readme/badges/lang-to-en-light.svg" height="28" alt="Switch to English README" />
+    </picture>
+  </a>
+</p>
 
-<p><strong>简体中文</strong> · <a href="./README.en.md">English</a></p>
+<div align="center">
 
 <h1>
   <a href="https://yibiao.pro">
