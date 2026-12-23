@@ -1800,6 +1800,7 @@
 .content-outline-stats-body {
   display: grid;
   gap: 8px;
+  min-width: 0;
 }
 
 .content-outline-stats-body p,
@@ -1808,6 +1809,7 @@
   color: var(--yb-text-muted);
   font-size: 12px;
   line-height: 1.55;
+  overflow-wrap: anywhere;
 }
 
 .content-outline-stats-body small {

@@ -326,9 +326,9 @@ function createLeafAllocationSchema() {
   };
 }
 
+// 规范化任务进度文案中的空白字符，保留完整提示与诊断信息。
 function formatProgressTitle(value) {
-  const title = String(value || '').replace(/\s+/g, ' ').trim();
-  return Array.from(title).slice(0, 20).join('');
+  return String(value || '').replace(/\s+/g, ' ').trim();
 }
 
 function normalizeWordControlOptions(value) {
