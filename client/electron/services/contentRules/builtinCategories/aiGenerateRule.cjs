@@ -158,6 +158,7 @@ function buildPlanningStagePrompt(projectContext) {
 工作区已挂载材料（直接按下方路径用 \`read\` 读取，无需运行目录扫描命令）：
 - 材料/投标文件目录.json：完整目录结构。
 - 材料/招标关键信息与评分要求.md（及 材料/招标文件原文.md）：项目背景与评分重点。
+- 材料/全局事实设定.md：本次投标已确定的全局事实口径。
 - 知识库/索引.json（若存在）：已选参考知识库轻量条目列表（含 id、标题、简介）。
 - 本次待编排目标节点共 ${targetCount} 个：
 ${projectContext.targetNodes.map(n => `  - id: "${n.id}" | ${n.number} ${n.title}`).join('\n')}

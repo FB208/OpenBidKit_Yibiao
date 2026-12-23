@@ -407,6 +407,7 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
           task_token: activeTask.task_token,
           task_id: activeTask.task_id,
           queue_scope_id: activeTask.queue_scope_id,
+          output_token_limit: activeTask.output_token_limit || 0,
           ai_request_activity: activeTask.ai_request_activity,
         } : null,
         verifyLoopback: true,
@@ -802,6 +803,7 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
       workspace_dir: workspaceDir,
       persistent_task_key: persistentConfig?.task_key || '',
       queue_scope_id: String(payload.queue_scope_id || payload.queueScopeId || '').trim(),
+      output_token_limit: Number(payload.output_token_limit) > 0 ? Math.floor(Number(payload.output_token_limit)) : 0,
       stage_index: Number(payload.initial_stage_index || persistentTask?.state.stage_index || 0),
       workflow_stage: payload.initial_stage || persistentTask?.state.phase || 'starting',
     };
@@ -899,6 +901,7 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
         proxyInfo,
         config: configStore.load(),
         timeoutMs: DEFAULT_PI_HTTP_IDLE_TIMEOUT_MS,
+        outputTokenLimit: Number(payload.output_token_limit) > 0 ? Math.floor(Number(payload.output_token_limit)) : 0,
         jsonValidationSchemas: payload.json_validation_schemas,
         summaryEnabled,
         isFinalToolCall: payload.is_final_tool_call,
@@ -993,6 +996,18 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
           agent_connection: 'running',
           session_file: created.sessionFile ? path.basename(created.sessionFile) : persistentTask.state.session_file || '',
         });
+      }
+      if (!persistentSessionFile && session.messages.length === 0 && Array.isArray(payload.prefix_prompts)) {
+        for (const prefixText of payload.prefix_prompts) {
+          if (!prefixText) continue;
+          const prefixMessage = {
+            role: 'user',
+            content: [{ type: 'text', text: String(prefixText) }],
+            timestamp: Date.now(),
+          };
+          session.sessionManager.appendMessage(prefixMessage);
+          session.agent.state.messages.push(prefixMessage);
+        }
       }
       unsubscribe = subscribeSession(session, taskToken, diffEntries, modelRetryStats);
       // 发送提示词前清零，压缩不清零；第 maxTurnsPerPrompt + 1 轮开始时中止本次任务。

@@ -124,7 +124,7 @@ function wrapBusinessToolWithDiagnosis(tool, onBusinessToolFailure) {
 }
 
 // 创建隔离的 Pi Session；持久任务可在后续完整执行中重新打开原 Session。
-async function createPiSession({ workspaceDir, sessionsDir, sessionFile, environment, proxyInfo, config, timeoutMs, jsonValidationSchemas, requestUserQuestion, requestTerminationDecision, reportTaskFailure, openXmlTool, createTools, activeTools, beforeToolCall, summaryEnabled = true, isFinalToolCall, fixedToolList = false, baseline, parallelSearch = false, workspaceInstructions = '', onBusinessToolFailure = null }) {
+async function createPiSession({ workspaceDir, sessionsDir, sessionFile, environment, proxyInfo, config, timeoutMs, outputTokenLimit = 0, jsonValidationSchemas, requestUserQuestion, requestTerminationDecision, reportTaskFailure, openXmlTool, createTools, activeTools, beforeToolCall, summaryEnabled = true, isFinalToolCall, fixedToolList = false, baseline, parallelSearch = false, workspaceInstructions = '', onBusinessToolFailure = null }) {
   const { codingAgent, piAi, typebox } = await loadPiModules();
   const credentials = new piAi.InMemoryCredentialStore();
   const modelsStore = new piAi.InMemoryModelsStore();
@@ -144,7 +144,7 @@ async function createPiSession({ workspaceDir, sessionsDir, sessionFile, environ
       reasoning: false,
       input: ['text'],
       contextWindow: normalizeContextLimit(config.context_length_limit),
-      maxTokens: normalizeOutputLimit(config.context_length_limit),
+      maxTokens: outputTokenLimit > 0 ? Math.floor(outputTokenLimit) : normalizeOutputLimit(config.context_length_limit),
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       compat: {
         supportsDeveloperRole: false,

@@ -100,16 +100,14 @@ function imageReferenceEdit(html, image, assetRef) {
   return { start: offset, end: offset, newText: ` ${text}` };
 }
 
-// 并发源码模型只处理当前图片；HTML 与 SVG 三子引擎均按正文画框固定设计尺寸出图，专项阶段可追加指南约束。
-function buildImageSourcePrompt(kind, frameSize, svgMode = 'diagram', imagePromptAppendix = '') {
+// 构造与具体画框尺寸无关的固定子引擎 system 提示词，使同一引擎不同比例的配图共享前缀缓存。
+function buildImageSourceSystemPrompt(kind, svgMode = 'diagram', imagePromptAppendix = '') {
   const withAppendix = text => (String(imagePromptAppendix || '').trim() ? `${text}\n\n${String(imagePromptAppendix).trim()}` : text);
-  const height = { square: 1240, wide: 827, tall: 1653, panorama: 698 }[frameSize];
-  if (!height) throw new Error(`${kind.toUpperCase()} 配图必须提供合法的 frame_size：square、wide、tall 或 panorama`);
   const common = '你负责生成投标文件中一张独立配图的源码。只返回源码，不输出 Markdown 围栏或解释。仅使用本次请求提供的内容和数据，不虚构具体数值、型号、品牌或承诺；你没有检索、文件写入或渲染工具，不负责正文编排、生成其他图片或回填正文。';
   if (kind === 'svg') {
     if (svgMode === 'infographic') {
       return withAppendix(`${common}
-生成纯 AntV Infographic 缩进 DSL 源码（严禁输出 HTML、SVG 标签、CSS 或 Markdown 代码围栏）。当前画框比例为 ${frameSize}（1240×${height}），程序由本地离线 AntV Infographic 引擎自动排版并按 2 倍像素输出。
+生成纯 AntV Infographic 缩进 DSL 源码（严禁输出 HTML、SVG 标签、CSS 或 Markdown 代码围栏）。按用户消息指定的画框比例与固定像素尺寸构图，程序由本地离线 AntV Infographic 引擎自动排版并按 2 倍像素输出。
 语法规则：
 1. 第一行必须为 "infographic <模板名>"，模板名严格从下方精选列表中任选一个最契合内容与画框比例的模板，严禁自造模板名。
 2. 统一使用 2 空格缩进，对象字段为 "键 值"，数组项以 "- " 开头；中文标签精炼（4～12 字），说明文字简短清晰（8～24 字），每个模块不超过 2 行要点，避免塞入大段文字。
@@ -148,7 +146,7 @@ data
     }
     if (svgMode === 'anatomy') {
       return withAppendix(`${common}
-生成一段纯 JavaScript 构图脚本函数体（严禁写 import/export、严禁 Markdown 围栏）。程序会将你的脚本包裹在 (function(kit, width, height) { ... }) 中本地执行，当前 width=1240、height=${height}（画框比例 ${frameSize}），你必须通过 return kit.bidFigureSvg(...) 返回完整亮色 3D 等轴测工程图 <svg> 字符串。
+生成一段纯 JavaScript 构图脚本函数体（严禁写 import/export、严禁 Markdown 围栏）。程序会将你的脚本包裹在 (function(kit, width, height) { ... }) 中本地执行（具体画框比例与 width、height 像素值见用户消息），你必须通过 return kit.bidFigureSvg(...) 返回完整亮色 3D 等轴测工程图 <svg> 字符串。
 
 可用 kit 核心 API（内置 3D 等轴测数学投影引擎，坐标系 x 向右前、y 向左前、z 向上）：
 - 投影适配：const proj = kit.fitProjection(samplePoints3D, width, height, { pad: 150, headroom: 105, azimuth: 45, elevation: 30 })（当左右放中文引出标注时 pad 至少 150～190，headroom 留 105 给顶部标题，底部为图例留出空间）
@@ -203,8 +201,8 @@ return kit.bidFigureSvg({
 });`);
     }
     return withAppendix(`${common}
-生成完整独立的出版级蓝图风纯 SVG 文档，根节点必须是 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 ${height}" width="1240" height="${height}">…</svg>；不输出 HTML/body 外壳，不使用 <script>、外部字体或网络图片。
-画布比例为 ${frameSize}，固定坐标系为 1240×${height}，四周留约 40px 安全边距（内容集中在 x: 40..1200、y: 40..${height - 40}），程序按 2 倍像素输出。有效图形应均衡铺满主体空间，避免底部或四周大片留白。
+生成完整独立的出版级蓝图风纯 SVG 文档，根节点必须是 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 H" width="1240" height="H">…</svg>（其中 H 为用户消息指定的画布像素高度）；不输出 HTML/body 外壳，不使用 <script>、外部字体或网络图片。
+按用户消息给定的画布比例与固定坐标系（1240×H）排布，四周留约 40px 安全边距（内容集中在 x: 40..1200、y: 40..(H-40)），程序按 2 倍像素输出。有效图形应均衡铺满主体空间，避免底部或四周大片留白。
 
 出版级专业设计规范（反廉价卡片、彻底杜绝穿框压线）：
 1. 视觉风格：干净纸白底（#ffffff），节点采用 1px～1.5px 精细描边与克制圆角（rx="8"），禁止厚重投影、花哨渐变和廉价仪表盘块。采用深石板灰文字（#0f172a 主字 / #475569 辅字）、单一商务主色（#1d4ed8，浅底 #eff6ff）+ 最多 1 个辅助语义色（#0f766e 或 #d97706）。
@@ -215,9 +213,28 @@ return kit.bidFigureSvg({
   }
   return withAppendix(`${common}
 生成完整独立 HTML 文档，用于排版类与数据统计图表类配图（如甘特图、时间轴图、界面原型图、热力图、散点图、瀑布图、箱线图、仪表图等），可用 HTML/CSS 与内嵌图表图形，不受正文受限 HTML 标签限制；不使用脚本、外部资源或网络依赖。
-画布比例为 ${frameSize}，固定设计尺寸为1240×${height}px，以 body 为画布，宽高包含程序统一设置的四周40px内边距，内部可用区域为1160×${height - 80}px；程序按2倍像素输出。保持 body 的 Flex/Grid 布局，不额外包一层画布或重复添加外层边距。
+按用户消息指定的画布比例与固定设计尺寸（1240×H px）排版，以 body 为画布，宽高包含程序统一设置的四周40px内边距，内部可用区域为 1160×(H-80) px；程序按2倍像素输出。保持 body 的 Flex/Grid 布局，不额外包一层画布或重复添加外层边距。
 采用正式简洁的配色、清晰层次、统一字体和线条，正文及节点文字不小于24px。标题和主体共同利用可用空间，主体用 Flex/Grid 分配剩余高度，卡片、节点及图形均衡分布，不在底部留下大块空白。
 内容不得侵入边距或超出画布，不通过无意义文字、拉伸图形、仅含标题的空卡片或整体缩小内容填满版面，不用隐藏溢出来掩盖裁切。`);
+}
+
+// 拼装当前配图的画框比例、像素尺寸约束与具体内容要求作为首条 user 消息。
+function buildImageFrameUserPrompt(kind, frameSize, svgMode = 'diagram', prompt = '') {
+  const height = { square: 1240, wide: 827, tall: 1653, panorama: 698 }[frameSize];
+  if (!height) throw new Error(`${kind.toUpperCase()} 配图必须提供合法的 frame_size：square、wide、tall 或 panorama`);
+  let frameInstruction;
+  if (kind === 'svg') {
+    if (svgMode === 'infographic') {
+      frameInstruction = `本次画框比例：${frameSize}（固定设计尺寸 1240×${height}）。`;
+    } else if (svgMode === 'anatomy') {
+      frameInstruction = `本次画框比例：${frameSize}（运行时传入 width=1240、height=${height}，标注纵向安全范围建议控制在 140..${height - 110}）。`;
+    } else {
+      frameInstruction = `本次画框比例：${frameSize}，固定画布尺寸 1240×${height}（根节点属性写 viewBox="0 0 1240 ${height}" width="1240" height="${height}"，安全内容区域 x: 40..1200、y: 40..${height - 40}）。`;
+    }
+  } else {
+    frameInstruction = `本次画框比例：${frameSize}，固定设计尺寸 1240×${height}px（含四周 40px 内边距，内部可用区域 1160×${height - 80}px）。`;
+  }
+  return `${frameInstruction}\n\n配图内容要求：\n${prompt}`;
 }
 
 // 图片与独立源码均保存在当前工作区；源码生成使用文本队列，转图复用本地 Coding 转图并发队列。
@@ -405,8 +422,9 @@ function createContentGenerationImageTools({
     const extractKind = kind === 'svg' ? svg_mode : kind;
     const ext = kind === 'html' ? '.html' : SVG_MODE_EXTENSIONS[svg_mode];
     const logKind = kind === 'svg' ? `svg-${svg_mode}` : kind;
-    const systemPrompt = buildImageSourcePrompt(kind, frame_size, svg_mode, promptAppendix);
-    let messages = [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }];
+    const systemPrompt = buildImageSourceSystemPrompt(kind, svg_mode, promptAppendix);
+    const userPrompt = buildImageFrameUserPrompt(kind, frame_size, svg_mode, prompt);
+    let messages = [{ role: 'system', content: systemPrompt }, { role: 'user', content: userPrompt }];
     let bestCandidate = null;
     let lastError = '';
 
@@ -430,7 +448,7 @@ function createContentGenerationImageTools({
         if (attempt < CODING_SOURCE_MAX_REPAIRS) {
           messages = [
             { role: 'system', content: systemPrompt },
-            { role: 'user', content: prompt },
+            { role: 'user', content: userPrompt },
             { role: 'assistant', content: response },
             { role: 'user', content: `上一版输出未能提取有效源码：${lastError}\n请在上一版内容基础上修正格式与完整性问题，只返回完整的纯源码，不要输出 Markdown 代码围栏或任何解释文字。` },
           ];
@@ -449,7 +467,7 @@ function createContentGenerationImageTools({
         if (attempt < CODING_SOURCE_MAX_REPAIRS) {
           messages = [
             { role: 'system', content: systemPrompt },
-            { role: 'user', content: prompt },
+            { role: 'user', content: userPrompt },
             { role: 'assistant', content: source },
             { role: 'user', content: `上一版源码本地转图渲染失败：${lastError}\n请在上一版源码基础上修正该报错，保持原有准确内容与画框尺寸不变，只返回修正后的完整源码，不要输出 Markdown 代码围栏或解释。` },
           ];
@@ -465,7 +483,7 @@ function createContentGenerationImageTools({
       if (attempt < CODING_SOURCE_MAX_REPAIRS) {
         messages = [
           { role: 'system', content: systemPrompt },
-          { role: 'user', content: prompt },
+          { role: 'user', content: userPrompt },
           { role: 'assistant', content: source },
           { role: 'user', content: `本地渲染版面体检发现以下排版问题：\n- ${issues.join('\n- ')}\n请在上一版源码基础上仅针对上述问题做最小必要修正（保持原有准确数据、主体结构与画框比例不变），只返回修正后的完整源码，不要输出 Markdown 代码围栏或解释。` },
         ];

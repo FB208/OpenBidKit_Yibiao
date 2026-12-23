@@ -359,15 +359,9 @@ async function executeAgentTask({
       filesForRun = [...mergedStaticMap.entries()].map(([relPath, content]) => ({ path: relPath, content }));
     }
 
-    const availableRelPaths = fs.existsSync(sessionWorkspaceDir)
-      ? fs.readdirSync(sessionWorkspaceDir, { recursive: true, withFileTypes: true })
-          .filter(entry => entry.isFile() && !entry.name.startsWith('.'))
-          .map(entry => path.relative(sessionWorkspaceDir, path.join(entry.parentPath || entry.path, entry.name)).replace(/\\/g, '/'))
-          .sort()
-      : [];
     const workspaceInstructions = [
       `共享正式产物目录（所有正式受限 HTML 正文/、配图 图片/ 及 专项数据/ 均存放在此目录）：${contentBodyDir}`,
-      `当前会话工作区已挂载文件（直接按相对路径用 read 读取，无需先运行目录列举命令）：${availableRelPaths.length ? availableRelPaths.join('、') : '（无静态挂载文件）'}`,
+      '当前会话工作区所需输入材料已按阶段提示词中的相对路径挂载就绪，请直接按相对路径用 read 读取，无需先运行目录列举命令。',
       '运行环境说明：当前系统为 Windows，bash 工具实际运行在 Windows PowerShell 5.1 下。读写、编辑和检索文件请优先直接使用原生 read、write、edit、grep 工具；确需执行命令时必须使用 PowerShell 语法，切勿使用 ls -la、2>/dev/null、wc、&& 等 POSIX Bash 语法。',
       `已挂载的业务工具均已自动绑定共享正式产物目录；若需使用 read / write / edit 直接读取或修改 正文/<ID>.html 或 专项数据/*.json，请访问路径：${contentBodyDir}。`,
     ].join('\n');

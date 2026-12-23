@@ -14,11 +14,17 @@ function sharedPrefixMessages(system, sharedInput, itemInput) {
 
 // 模型服务只在请求最后一条消息末尾写入缓存，后续请求仅在消息边界命中；
 // 多个请求共用的前缀先用只含该前缀的短请求写入，失败不影响后续请求。
-// 未传 signal 时由调用方的队列作用域负责取消。
-async function warmPromptPrefix({ aiService, messages, signal, onActivity, logTitle, label }) {
+// 未传 signal 时由调用方的队列作用域负责取消；JSON 模式请求须透传 responseFormat 对齐缓存键。
+async function warmPromptPrefix({ aiService, messages, responseFormat, signal, onActivity, logTitle, label }) {
   onActivity?.({ message: `正在预热${label}缓存` });
   try {
-    await aiService.chat({ signal, logTitle, output_token_limit: 1, messages });
+    await aiService.chat({
+      signal,
+      logTitle,
+      output_token_limit: 1,
+      messages,
+      ...(responseFormat ? { response_format: responseFormat } : {}),
+    });
     // 部分服务在请求结束后才异步构建前缀缓存，稍候再放开后续请求。
     await delay(PREFIX_WARMUP_SETTLE_MS, undefined, signal ? { signal } : undefined);
   } catch (error) {
@@ -27,4 +33,4 @@ async function warmPromptPrefix({ aiService, messages, signal, onActivity, logTi
   }
 }
 
-module.exports = { sharedPrefixMessages, warmPromptPrefix };
+module.exports = { PREFIX_WARMUP_SETTLE_MS, sharedPrefixMessages, warmPromptPrefix };

@@ -1029,6 +1029,7 @@ async function requestAgentChatCompletion({ app, aiService, runtimeMeta, openAiB
         body: openAiBody,
         signal: timeout.signal,
         queueScopeId: activityContext?.queue_scope_id || '',
+        output_token_limit: activityContext?.output_token_limit || 0,
         logTitle: runtimeMeta.displayName,
         onRequestStart(context) {
           stopQueueWaitingActivity();

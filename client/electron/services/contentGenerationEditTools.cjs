@@ -1,7 +1,9 @@
 const fs = require('node:fs');
+const { setTimeout: delay } = require('node:timers/promises');
 const { NATIVE_AGENT_TOOLS } = require('./agent/agentToolEnvironment.cjs');
 const path = require('node:path');
 const { load } = require('cheerio');
+const { PREFIX_WARMUP_SETTLE_MS } = require('../utils/promptPrefixCache.cjs');
 const { LIST_DIR, LIST_FILES, compactResults } = require('./contentGenerationTaskFiles.cjs');
 
 // 提交校验发现的小节问题由主 Agent 直接修改或经该工具并发修复。
@@ -154,51 +156,84 @@ async function editContentSections({ jobs, targets, workspaceDir, contentBodyDir
   // 本批以外且未在其他批次编辑的目标小节不应被子任务改动，结束后与派发前比对，被改的直接还原。
   const untouched = [...targets.values()].filter(section => !activity.editing.has(section.id))
     .map(section => ({ id: section.id, file: section.file, content: readFile(section.file) }));
+  // 整批共用的规则、规范与全局事实单独作为首条前置 user 消息，本节任务和 HTML 作为第二条 user 消息；
+  // 多小节并发编辑时先发仅含该公共前置消息的 1-Token 短请求在消息边界写入缓存，再全量并发启动全部子会话。
+  const factsText = preloadInput ? resolveFactsContent() : '';
+  const sharedInput = preloadInput
+    ? `\n\n受限 HTML 生成规范（完整内容）：\n${resolveRulesContent()}${factsText ? `\n\n全局事实设定（完整内容）：\n${factsText}` : ''}`
+    : '';
+  const sharedPrefixPrompt = `你负责编辑投标正文中的一个小节，执行${title}。具体小节、文件和本次要求见下一条消息“本次任务”。\n本项目事实缺失处理要求（仅适用于本任务允许补充的内容，不扩大本次编辑范围）：${factsRequirements}\n优先使用原生 edit 修改本次任务指定的小节文件，可按需使用 bash 处理工作区文件；不要改其他小节、输入资料或结果清单，程序会还原这些文件。已有图片块（含图注与提示词）、图片引用和顺序、图片表格布局不得删除、替换、复制、调序或修改；可以调整图文表格中的普通说明文字。编辑结束后程序检查本节结构、图片引用和图片块，问题交由主 Agent 统一处理。保留受限 HTML 结构并保持所有元素完整闭合，保留原有图片及引用、${preserveDataTables ? '原表格、' : '表格中的全部数据和含义、'}实质信息、事实参数和承诺。本次新增或改写的正文禁止使用 LaTeX 语法，包括 $...$、$$...$$、\\(...\\)、\\[...\\] 及 \\frac、\\text、\\circ 等命令。公式、参数和单位使用普通文字、Unicode 数学符号及受限 HTML 的 <sup>、<sub> 表达，例如 22 ℃ ± 2 ℃、40%～65%、≥30 m<sup>3</sup>/(h·人)。参考材料中的 LaTeX 在写入正文时也须转换为上述表达，保持数值、单位和含义不变。${instructions} ${factsText ? '事实冲突以预载的全局事实设定为准。' : '事实冲突以全局事实设定.md为准，按需读取。'}本次要求尚未完全达成时，保留真实正文并提交，由主 Agent 统一验收；只有无法继续执行的实际阻断才调用 report-failure。edit 返回文本未匹配等错误时，重新读取最新文件，依据实际原文修正编辑参数并重试。修改由当前子任务直接写入目标 HTML，不以返回补丁文本代替文件修改。完成本次编辑并核实真实结果后，在最后一次成功的 edit、bash 或 read 上标记 task_complete=true，不承担全文达标或修改其他小节的任务。${sharedInput}`;
+  const readingInstructions = preloadInput
+    ? '优先使用已提供的正文和规范直接修改，通常无需重复读取。需要核对最新内容、定位编辑位置或补充上下文时，可使用 grep、read 或 bash；修改后以最新文件为准。'
+    : '阅读受限 HTML 规范，并根据本次任务读取目标正文；需要全文自查时分段覆盖，需要局部修改时先定位再读取相关上下文。优先使用 edit 保存修改，必要时可使用其他可用工具辅助处理。';
+
+  // 运行单个小节编辑子会话并在交付后检查结构与图片基线。
+  const runSectionJob = async (job) => {
+    const section = targets.get(job.section_id);
+    try {
+      combinedSignal.throwIfAborted();
+      const recorded = expectedImages ? expectedImages(section) : captureImages(contentBodyDir, [section.file])[section.file] || null;
+      const sectionInput = preloadInput
+        ? `\n\n本小节启动时的完整 HTML（${section.file}）：\n${fs.readFileSync(path.join(contentBodyDir, section.file), 'utf8')}`
+        : '';
+      await agentService.runTask({
+        title: `${title}-${section.number}-${section.title}`, primary_session: false,
+        failure_handled_by_parent: true,
+        workspace_dir: contentBodyDir, active_tools: SECTION_EDIT_CHILD_TOOLS,
+        before_tool_call: context => {
+          onActivity?.({ message: `${title}：${section.number} ${section.title}，${['edit', 'write', 'bash'].includes(context.toolCall.name) ? '正在修改' : '正在读取核对'}` });
+        },
+        output_file: section.file, summary_enabled: false, signal: combinedSignal,
+        max_retries: 1, timeout_ms: 30 * 60 * 1000,
+        prefix_prompts: [sharedPrefixPrompt],
+        prompt: `本次任务：\n你负责编辑小节 ${section.number} ${section.title}，文件为 ${section.file}。${readingInstructions}再按以下要求${title}：\n${job.instructions}${sectionInput}`,
+        // 子任务只续接执行异常；产物检查与修复决策交由父阶段处理。
+        buildRetryPrompt: (request, meta) => `上一轮小节编辑执行中断：${String(request.error?.message || request.error).slice(0, 12000)}\n在当前会话中继续处理 ${section.file}，保留已经完成的修改；完成本次编辑后标记 task_complete=true。这是第 ${meta.attempt}/${meta.max_retries} 次执行续接。`,
+        onActivity,
+      });
+      combinedSignal.throwIfAborted();
+      // 子任务交付后只检查一次当前产物，不在子会话内启动提交修复循环。
+      const inspected = inspectSection(section, { recordedImages: recorded, checkStructure: true });
+      const result = { section_id: section.id, status: inspected.issues.length ? 'error' : 'success', facts: inspected.facts,
+        ...(inspected.issues.length ? { issues: inspected.issues, error: inspected.issues.map(issue => issue.message).join('\n') } : {}) };
+      report([{ id: section.id, status: result.status }]);
+      onResult(result);
+      return result;
+    } catch (error) {
+      report([{ id: section.id, status: combinedSignal.aborted ? 'cancelled' : 'error' }]);
+      return { section_id: section.id, status: 'error', error: error.message };
+    }
+  };
+
   try {
-    const results = await Promise.all(jobs.map(async job => {
-      const section = targets.get(job.section_id);
+    if (jobs.length > 1) {
+      onActivity?.({ message: `正在预热${title}公共材料缓存` });
       try {
-        combinedSignal.throwIfAborted();
-        const recorded = expectedImages ? expectedImages(section) : captureImages(contentBodyDir, [section.file])[section.file] || null;
-        // 每次派发都读取当前文件；只给启用的任务提供完整材料，不复用旧快照。
-        // 同批共用的规则和规范在前，本节任务和正文在最后，便于并发子会话复用请求前缀缓存。
-        const factsText = preloadInput ? resolveFactsContent() : '';
-        const sharedInput = preloadInput
-          ? `\n\n受限 HTML 生成规范（完整内容）：\n${resolveRulesContent()}${factsText ? `\n\n全局事实设定（完整内容）：\n${factsText}` : ''}`
-          : '';
-        const sectionInput = preloadInput
-          ? `\n\n本小节启动时的完整 HTML（${section.file}）：\n${fs.readFileSync(path.join(contentBodyDir, section.file), 'utf8')}`
-          : '';
-        const readingInstructions = preloadInput
-          ? '优先使用已提供的正文和规范直接修改，通常无需重复读取。需要核对最新内容、定位编辑位置或补充上下文时，可使用 grep、read 或 bash；修改后以最新文件为准。'
-          : '阅读受限 HTML 规范，并根据本次任务读取目标正文；需要全文自查时分段覆盖，需要局部修改时先定位再读取相关上下文。优先使用 edit 保存修改，必要时可使用其他可用工具辅助处理。';
         await agentService.runTask({
-          title: `${title}-${section.number}-${section.title}`, primary_session: false,
+          title: `${title}-公共前缀预热`,
+          primary_session: false,
           failure_handled_by_parent: true,
-          workspace_dir: contentBodyDir, active_tools: SECTION_EDIT_CHILD_TOOLS,
-          before_tool_call: context => {
-            onActivity?.({ message: `${title}：${section.number} ${section.title}，${['edit', 'write', 'bash'].includes(context.toolCall.name) ? '正在修改' : '正在读取核对'}` });
+          delegate_diagnosis_to_parent: true,
+          workspace_dir: contentBodyDir,
+          active_tools: SECTION_EDIT_CHILD_TOOLS,
+          before_tool_call: () => {
+            throw new Error('缓存预热会话禁止执行任何工具');
           },
-          output_file: section.file, summary_enabled: false, signal: combinedSignal,
-          max_retries: 1, timeout_ms: 30 * 60 * 1000,
-          prompt: `你负责编辑投标正文中的一个小节，执行${title}。具体小节、文件和本次要求见末尾“本次任务”。\n本项目事实缺失处理要求（仅适用于本任务允许补充的内容，不扩大本次编辑范围）：${factsRequirements}\n优先使用原生 edit 修改本次任务指定的小节文件，可按需使用 bash 处理工作区文件；不要改其他小节、输入资料或结果清单，程序会还原这些文件。已有图片块（含图注与提示词）、图片引用和顺序、图片表格布局不得删除、替换、复制、调序或修改；可以调整图文表格中的普通说明文字。编辑结束后程序检查本节结构、图片引用和图片块，问题交由主 Agent 统一处理。保留受限 HTML 结构并保持所有元素完整闭合，保留原有图片及引用、${preserveDataTables ? '原表格、' : '表格中的全部数据和含义、'}实质信息、事实参数和承诺。本次新增或改写的正文禁止使用 LaTeX 语法，包括 $...$、$$...$$、\\(...\\)、\\[...\\] 及 \\frac、\\text、\\circ 等命令。公式、参数和单位使用普通文字、Unicode 数学符号及受限 HTML 的 <sup>、<sub> 表达，例如 22 ℃ ± 2 ℃、40%～65%、≥30 m<sup>3</sup>/(h·人)。参考材料中的 LaTeX 在写入正文时也须转换为上述表达，保持数值、单位和含义不变。${instructions} ${factsText ? '事实冲突以文末预载的全局事实设定为准。' : '事实冲突以全局事实设定.md为准，按需读取。'}本次要求尚未完全达成时，保留真实正文并提交，由主 Agent 统一验收；只有无法继续执行的实际阻断才调用 report-failure。edit 返回文本未匹配等错误时，重新读取最新文件，依据实际原文修正编辑参数并重试。修改由当前子任务直接写入目标 HTML，不以返回补丁文本代替文件修改。完成本次编辑并核实真实结果后，在最后一次成功的 edit、bash 或 read 上标记 task_complete=true，不承担全文达标或修改其他小节的任务。${sharedInput}\n\n本次任务：\n你负责编辑小节 ${section.number} ${section.title}，文件为 ${section.file}。${readingInstructions}再按以下要求${title}：\n${job.instructions}${sectionInput}`,
-          // 子任务只续接执行异常；产物检查与修复决策交由父阶段处理。
-          buildRetryPrompt: (request, meta) => `上一轮小节编辑执行中断：${String(request.error?.message || request.error).slice(0, 12000)}\n在当前会话中继续处理 ${section.file}，保留已经完成的修改；完成本次编辑后标记 task_complete=true。这是第 ${meta.attempt}/${meta.max_retries} 次执行续接。`,
-          onActivity,
+          summary_enabled: false,
+          output_token_limit: 1,
+          max_turns_per_prompt: 1,
+          max_retries: 0,
+          timeout_ms: 5 * 60 * 1000,
+          signal: combinedSignal,
+          prompt: sharedPrefixPrompt,
         });
-        combinedSignal.throwIfAborted();
-        // 子任务交付后只检查一次当前产物，不在子会话内启动提交修复循环。
-        const inspected = inspectSection(section, { recordedImages: recorded, checkStructure: true });
-        const result = { section_id: section.id, status: inspected.issues.length ? 'error' : 'success', facts: inspected.facts,
-          ...(inspected.issues.length ? { issues: inspected.issues, error: inspected.issues.map(issue => issue.message).join('\n') } : {}) };
-        report([{ id: section.id, status: result.status }]);
-        onResult(result);
-        return result;
+        await delay(PREFIX_WARMUP_SETTLE_MS, undefined, { signal: combinedSignal });
       } catch (error) {
-        report([{ id: section.id, status: combinedSignal.aborted ? 'cancelled' : 'error' }]);
-        return { section_id: section.id, status: 'error', error: error.message };
+        combinedSignal.throwIfAborted();
+        onActivity?.({ message: `${title}公共材料缓存预热失败，直接继续：${error.message}` });
       }
-    }));
+    }
+    const results = await Promise.all(jobs.map(job => runSectionJob(job)));
     combinedSignal.throwIfAborted();
     const restored = [];
     for (const { id, file, content } of untouched) {

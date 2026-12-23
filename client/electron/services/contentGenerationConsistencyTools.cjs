@@ -206,7 +206,17 @@ async function checkLedgerSections({ aiService, workspaceDir, contentBodyDir = w
   const system = buildExtractionSystem();
   const sharedInput = `全局事实设定（完整内容）：\n${factsPath ? fs.readFileSync(factsPath, 'utf8') : '未设定全局事实。'}`;
   ledger.failures ||= {};
-  if (pending.length > 1) await warmPromptPrefix({ aiService, messages: sharedPrefixMessages(system, sharedInput), signal: guard.signal, onActivity, logTitle: '一致性核对-公共前缀预热', label: '一致性核对公共材料' });
+  if (pending.length > 1) {
+    await warmPromptPrefix({
+      aiService,
+      messages: sharedPrefixMessages(system, sharedInput),
+      responseFormat: { type: 'json_object' },
+      signal: guard.signal,
+      onActivity,
+      logTitle: '一致性核对-公共前缀预热',
+      label: '一致性核对公共材料',
+    });
+  }
   const results = await Promise.allSettled(pending.map(async section => {
     try {
       guard.signal.throwIfAborted();

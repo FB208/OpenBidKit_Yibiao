@@ -1168,8 +1168,8 @@ function createChatRequestBody(config, request, options = {}) {
   return applyOutputTokenLimit(body, config, request.output_token_limit);
 }
 
-// 保留 Pi 工具调用协议字段，并统一应用当前文本模型配置。
-function createAgentChatRequestBody(config, sourceBody) {
+// 保留 Pi 工具调用协议字段，并统一应用当前文本模型配置（显式指定请求级输出上限时优先采用）。
+function createAgentChatRequestBody(config, sourceBody, requestOutputTokenLimit = 0) {
   const source = sourceBody && typeof sourceBody === 'object' ? sourceBody : {};
   const messages = Array.isArray(source.messages) ? source.messages : [];
   if (!messages.length) {
@@ -1194,7 +1194,7 @@ function createAgentChatRequestBody(config, sourceBody) {
     delete body.reasoning_effort;
   }
 
-  return applyOutputTokenLimit(body, config);
+  return applyOutputTokenLimit(body, config, requestOutputTokenLimit);
 }
 
 // 统一发送文本请求，并在解析前旁路记录上游原始响应。
@@ -1834,7 +1834,7 @@ async function runAgentChatCompletionWithConfig(app, config, request) {
   }
 
   const requestId = createRequestId();
-  const requestBody = createAgentChatRequestBody(config, request.body);
+  const requestBody = createAgentChatRequestBody(config, request.body, request.output_token_limit);
   ensureMultimodalEnabled(config, requestBody.messages);
   const requestMode = requestBody.stream ? 'stream' : 'normal';
   const logTitle = resolveAiLogTitle(request, 'Pi Agent');
