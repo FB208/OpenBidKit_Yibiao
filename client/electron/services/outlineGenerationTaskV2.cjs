@@ -811,9 +811,17 @@ function readJson(content, label) {
   }
 }
 
-// 所有阶段共用同一份必需文件清单，保持提示词与程序读取位置一致。
+// 生成各阶段目标产物文件要求：区分首次新建的空目标文件与基于已确认目录修改的文件，避免模型先调 ls/read 探查空文件。
 function createOutputFileRequirements(stage) {
-  return `本阶段必需文件：${STAGE_OUTPUT_FILES[stage].join('、')}。程序已在当前工作目录根目录准备好这些文件，你只负责填入或修改内容，不要自行创建其他位置的副本、改名或删除文件。已有目录必须保留用户确认的内容和节点 ID。所有必需文件都必须包含完整、有效且符合 Schema 的纯 JSON；空文件不算完成，只在回复中输出 JSON 不算写入。全部文件写入并通过校验后才能结束本阶段。`;
+  const files = STAGE_OUTPUT_FILES[stage];
+  const baseRule = '不要自行创建其他位置的副本、改名或删除文件；所有必需文件都必须包含完整、有效且符合 Schema 的纯 JSON（空文件或只在回复中输出 JSON 均不算完成），全部写入并通过校验后才能结束本阶段。';
+  if (stage === 'initial-outline' || stage === 'score-planning' || stage === 'leaf_allocation') {
+    return `本阶段必需输出文件：${files.join('、')}。程序已在当前工作目录根目录预建了空白目标文件，请直接用 write 写入完整 JSON，无需先调用 ls 或 read 读取这些空目标文件。${stage === 'score-planning' ? '已锁定的目录须保留用户确认的内容和节点 ID。' : ''}${baseRule}`;
+  }
+  if (stage === 'outline_review') {
+    return `本阶段必需文件：${files.join('、')}（其中 ${OUTLINE_REVIEW_FILE} 当前为空白目标文件，直接用 write 写入审核结果，无需先 read；${OUTLINE_OUTPUT_FILE} 已在下文提供完整内容，保留已确认节点 ID，无问题时不重写）。${baseRule}`;
+  }
+  return `本阶段必需文件：${files.join('、')}（下文已附上最新内容时直接在此基础上用 write 或 edit 写回，超长未附上时先用 read 读取工作区文件；保留已有确认目录的内容和节点 ID，无需先调用 ls 探路）。${baseRule}`;
 }
 
 // 在字符预算内将本阶段必读材料直接附在提示词末尾，省去模型先逐轮调用 ls/read 分段读取。
@@ -832,10 +840,12 @@ function appendInlineInputFiles(prompt, requiredFiles, optionalFiles = [], maxTo
   return `${prompt}\n\n以下文件完整内容已直接附上，请直接阅读使用，无需再用 ls、read 或 bash 重复读取这些已附上的文件：\n${blocks}`;
 }
 
-// 仅将产物校验失败交回当前 Session 修复，不重跑用户确认和阶段交接。
+// 仅将产物校验失败交回当前 Session 修复，按当前工作区已有草稿定点修正，不套用阶段开场的空文件或内联材料文案。
 function createOutputRepairPrompt(request, meta) {
   if (request.kind === 'execution') return null;
-  return `${createOutputFileRequirements(meta.workflow_stage)}\n沿用已有材料和用户确认结果，只修复本次提交报告中的问题；已通过的文件保留，不要重复询问已确认事项。`;
+  const files = STAGE_OUTPUT_FILES[meta.workflow_stage];
+  const preserveIds = meta.workflow_stage === 'initial-outline' ? '' : '保留已确认目录的内容和节点 ID；';
+  return `本阶段必需文件：${files.join('、')}。请沿用当前工作区已有草稿、材料和用户确认结果，只用 edit 或 write 修复本次提交报告中的问题；${preserveIds}已通过校验的文件保持原样，不要创建副本、改名或删除文件，也不要重复询问已确认事项。所有必需文件都必须包含完整、有效且符合 Schema 的纯 JSON，修复并通过校验后结束本阶段。`;
 }
 
 function normalizeReferenceDocumentIds(storedPlan) {
@@ -920,7 +930,7 @@ function createLeafAllocationPrompt() {
 ${createOutputFileRequirements('leaf_allocation')}
 
 要求：
-1. 阅读 ${OUTLINE_OUTPUT_FILE}、${TECHNICAL_SCORE_GROUPS_FILE}、${SCORE_DIRECTORY_PLAN_FILE} 和 ${LEAF_ALLOCATION_CONTEXT_FILE}。
+1. 直接依据下文已附上的 ${OUTLINE_OUTPUT_FILE}、${TECHNICAL_SCORE_GROUPS_FILE}、${SCORE_DIRECTORY_PLAN_FILE} 和 ${LEAF_ALLOCATION_CONTEXT_FILE}（未附上时再用 read 读取）。
 2. 综合各挂载节点负责的评分项数量、评分细项数量、内容复杂度以及已读取的参考资料，合理分配 allocatable_ai_leaf_count。
 3. allocations 必须恰好覆盖 context 中 technical_branches 的全部 node_id，每个 node_id 只出现一次。每个挂载节点至少分配 1 个，优先分配 2 个以上；分配 1 个表示该分支只保留一个“AI生成”叶子。node_id 是不会因目录重新编号而变化的内部稳定标识。
 4. 所有 leaf_count 之和必须等于 allocatable_ai_leaf_count。
@@ -945,7 +955,7 @@ function createScorePlanningPrompt({ standaloneTechnical = false } = {}) {
 ${createOutputFileRequirements('score-planning')}
 
 请完成技术评分项结构化和目录规划：
-1. 阅读 ${OUTLINE_OUTPUT_FILE}、技术评分信息.md，以及存在的原方案.md 和参考知识库目录。
+1. 直接依据下文已附上的 ${OUTLINE_OUTPUT_FILE}、技术评分信息.md 等材料（工作区若存在未附上的原方案.md 或参考知识库目录时，再按需用 read 读取）。
 2. 程序已确认本任务存在技术评分项。只从技术评分信息.md 的“技术评分项”中提取适合在技术方案中一一响应、展开编写的评分大项。“技术评分要求”只能作为评分标准、扣分规则和编写约束，不得提取为评分项。
 3. 将评分大项写入 ${TECHNICAL_SCORE_GROUPS_FILE}，完整结构为 {"groups":[{"requirement_id":"R1","title":"评分大项","description":"关注内容","detail_points":["关键评分细项"]}]}。根对象只能包含 groups；保持原顺序、专业术语和关键评分细项，requirement_id 使用连续的 R1、R2 格式。
 ${placementInstruction}
@@ -1716,14 +1726,20 @@ async function runOutlineGenerationTaskV2({ agentService, ordinaryAgentService, 
           word_adjustment_attempts: wordAdjustmentAttempts,
         },
       });
+      const adjustmentFiles = [
+        { path: OUTLINE_OUTPUT_FILE, content: JSON.stringify(finalOutline, null, 2) },
+        ...(!noTechnicalScoreMode ? [{ path: SCORE_DIRECTORY_PLAN_FILE, content: JSON.stringify(scoreDirectoryPlan, null, 2) }] : []),
+      ];
       return {
         stage: 'leaf_adjustment',
         message: 'Agent 正在询问如何处理小节数量差异',
-        prompt: createLeafAdjustmentPrompt(targetLeafCount, actualLeafCount, { noTechnicalScoreMode, originalOnly }),
-        files: [
-          { path: OUTLINE_OUTPUT_FILE, content: JSON.stringify(finalOutline, null, 2) },
-          ...(!noTechnicalScoreMode ? [{ path: SCORE_DIRECTORY_PLAN_FILE, content: JSON.stringify(scoreDirectoryPlan, null, 2) }] : []),
-        ],
+        prompt: appendInlineInputFiles(
+          createLeafAdjustmentPrompt(targetLeafCount, actualLeafCount, { noTechnicalScoreMode, originalOnly }),
+          adjustmentFiles,
+          [],
+          INLINE_STAGE_FILES_MAX_CHARS,
+        ),
+        files: adjustmentFiles,
       };
     },
   }) : Promise.resolve({ output_content: JSON.stringify({ outline: confirmedOutline }) });
@@ -1939,5 +1955,9 @@ module.exports = {
   createNoTechnicalScoreReviewPrompt,
   createScorePlanningPrompt,
   createChildrenPrompt,
+  createLeafAdjustmentPrompt,
+  createOutputFileRequirements,
+  createOutputRepairPrompt,
+  appendInlineInputFiles,
   enforceMinimumLeafTarget,
 };

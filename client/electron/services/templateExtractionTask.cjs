@@ -22,6 +22,7 @@ const {
 const { NATIVE_AGENT_TOOLS } = require('./agent/agentToolEnvironment.cjs');
 const { CREDENTIAL_IMAGE_FIELD_KEYS, CREDENTIAL_IMAGE_FIELD_LABELS } = require('./credentialLibraryService.cjs');
 const { STALL_DIAGNOSIS_LIMIT, shouldSkipDiagnosis } = require('./pi/piStallDiagnosis.cjs');
+const { runWithAiRequestActivity } = require('../utils/aiRequestActivity.cjs');
 const { copyFileToWorkspaceSync } = require('../utils/workspaceFile.cjs');
 
 const TEMPLATE_FIELDS_OUTPUT_FILE = 'bid-template-fields.json';
@@ -33,11 +34,14 @@ const RESPONSE_REQUIREMENTS_FILE = '响应文件要求.md';
 const PROJECT_OVERVIEW_FILE = '项目概述.md';
 const LOCATE_NOTE_FILE = '抽章说明.md';
 const GROUP_OUTPUT_DIR = 'bid-template-groups';
-// 每组的目标候选数：按目录顺序把相邻章节装进一组，一章不拆；组数不超过文本模型并发上限。
-const GROUP_CANDIDATE_TARGET = 35;
+// 按章节基础审阅成本与去重后的候选复杂度分组：按目录顺序把相邻章节装进一组，一章不拆；组数不超过文本模型并发上限。
+const CHAPTER_BASE_WEIGHT = 5;
+const TABLE_REPEAT_ROW_WEIGHT = 0.1;
+const GROUP_WORKLOAD_TARGET = 35;
 const TEMPLATE_STEP_TOTAL = 3;
 const GROUP_SHARED_REQUIREMENTS_MAX_CHARS = 20000;
 const MAX_FIELD_CONTEXTS = 6;
+const NAMING_HEARTBEAT_INTERVAL_MS = 3000;
 // 原生工具由公共层统一开放；业务工具只开放 openxml 和报告失败。
 const TEMPLATE_AGENT_TOOLS = [...NATIVE_AGENT_TOOLS, 'openxml', 'report-failure'];
 const ajv = new Ajv({ allErrors: true, strict: true });
@@ -45,6 +49,7 @@ const validateClassification = ajv.compile(TEMPLATE_FIELD_CLASSIFICATION_SCHEMA)
 
 const CREDENTIAL_IMAGE_OWNER_LABELS = { profile: '企业资料', certificate: '资质证书', employee: '员工', project: '业绩', other: '其他资料' };
 const WORK_RULE = '请只在当前工作目录内工作。已有材料足以判断时自主执行，不要调用 ask-user。';
+const COMMON_ENTITY_NAMING_RULE = '常见跨章公共实体的默认称谓（原文无特殊区分时统一采用）：本招标项目 subject 写“本项目”，名称用“项目名称”“项目编号”“项目包号”；投标单位 subject 写“投标人”，名称用“投标人名称”“投标人地址”等（制造商等第三方企业写其具体主体）；法定代表人与授权委托代表 subject 分别写“法定代表人”“投标人代表”，名称统一用“法定代表人…”“投标人代表…”；各表单通用投标签署/落款日期统一用“投标日期”（subject 写“投标人”，第三方证明出具日期等独立日期按实际主体区分）。';
 
 // 附件可推荐范围取自资信库实际支持的图片栏目，不在提示词中写死。
 function formatCredentialImageCategories() {
@@ -108,10 +113,10 @@ function createClassificationRules(first) {
 ${n(1)}. fields 每项是一个字段，填写 name、subject、fill_by 和 candidate_ids（该字段全部位置的候选或补充位置 id），以及确有必要时的 instruction 和附件的 parts；同一字段只写一项，字段名在分类文件中唯一：
    - 命名标准：每个字段名称必须能脱离原文单独使用，只看名称，结合资信库和招标文件就能确定唯一应填写的信息。名称由“主体 + 属性”构成，属性是要填写的具体信息。
    - subject 写该位置所描述对象（某个单位、人员、项目或文件等）的完整称谓，name 必须体现该主体。主体按就近优先判断：候选所在句子的主语和前文称谓、context 中【▢】前后的文字、group_title、table_title、chapter_name；同一表单内可沿用上文已确定的主体。suggested_name 只有属性、没有主体时不得直接采用。
-   - 同一主体的同一属性全文使用同一个字段；属性相同但主体不同时，name 必须能够区分；不同语义不得仅因标签相似而合并。
+   - 同一主体的同一属性全文使用同一个字段；属性相同但主体不同时，name 必须能够区分；不同语义不得仅因标签相似而合并。${COMMON_ENTITY_NAMING_RULE}
    - 一个位置要求填写多项信息时，name 写明全部属性，instruction 按原文的顺序和分隔方式规定填写格式。
-   - 可重复行的清单表：同一列各行是同一个字段，name 用列名，不加行号，subject 写每行记录代表的对象，程序按 table_id 和行号区分各行；键值型表格按单元格标签结合主体命名。repeats 标出的条目同样处理：各条中同一属性是同一个字段，不加序号，subject 写每条代表的对象，程序按条区分。
-   - 勾选项和择一按所选的事项命名，附件按材料命名，同样适用主体规则。
+   - 可重复行的清单表：同一列各行是同一个字段，name 用“主体（或表名）+ 列名”，不加行号，subject 写每行记录代表的对象，程序按 table_id 和行号区分各行；键值型表格按单元格标签结合主体命名。repeats 标出的条目同样处理：各条中同一属性是同一个字段，name 用“主体 + 属性”，不加序号，subject 写每条代表的对象，程序按条区分。
+   - 勾选项和择一按所选的事项命名，同样适用主体规则（如封面顶部要求在“正本（副本）”等备选中择一标注时用 op=choose、fill_by=ai）；附件按材料命名，同样适用主体规则。
    - 日期的年、月、日分成几个空位时（如“____年__月__日”），整个日期作为一个字段：这几个候选放入 ignored_candidate_ids，用 span 补充一个位置，text 从年份前的空位起、到“日”字止（含中间的“年”“月”字样，如“␣年␣月␣日”或“_年_月_日”）。按日期本身命名，不加“（年）”等后缀；同一落款日期与其他位置同名。
    - 填写处前后紧接、属于所填内容本身的原文（如项目名称空位后的“项目”、单位名称空位后的“公司”），与填写处一起作为字段，使同一项信息在各处都填写完整内容、读起来通顺，不出现“项目项目”一类重复：有空位候选的，把候选放入 ignored_candidate_ids，用 span 补充一个位置，text 从空位起到这段文字止（如“␣项目”“_公司”）；没有空位的，用 span 覆盖这段文字，不要用 insert 插在它前面。
    - fill_by 只能是 ai、manual 或 rule。签字、签名、签章、手印、仅需盖章的位置使用 manual；可由资信库或招标文件提供的内容使用 ai，即使旁边标有盖章提示。
@@ -223,28 +228,29 @@ ${candidateJson}`;
 
 /**
  * 统稿清单：各组看不到彼此的命名，由模型按命名标准给出跨章合并和改名的清单，程序据此修改分类并写入 Word。
- * 各组已审阅本组章节的补充位置、去掉的原文、标题段和条目，统稿只处理字段命名。
+ * 各组已审阅本组章节的补充位置、去掉的原文、标题段和条目，统稿只处理需跨章共享取值的 ai 与 manual 字段命名。
  */
 function createNamingPrompt({ groupCount, chapterCount, fieldListJson, conflicts, templateText }) {
   const hasConflicts = conflicts.length > 0;
   const conflictText = hasConflicts
     ? `\n以下字段名在不同分组中的类型、主体、填写方式、说明或附件拆分不同，程序已把后出现的改名为“原名〔第N组〕”。每个带“〔第N组〕”的字段都必须写进统稿清单，处理后不得保留组号：与原名字段是同一信息的，改回原名（程序会把同名字段合成一个），需要统一主体或说明时一并写出；不是同一信息的，改用能区分的名称。结合模版正文的原句判断，仍拿不准就不合成，改用能区分的名称：\n${conflicts.map((item) => `- ${item.name}：${item.renamed.join('、')}`).join('\n')}\n`
     : '';
-  return `任务：统一投标模版字段的跨章命名。模版共 ${chapterCount} 章，已按章节分成 ${groupCount} 组分别分类，各组看不到彼此的命名。下面是程序合并后的字段清单，每行一个字段，含名称、主体、填写方式、说明、类型、所在章节、位置数和原句。你只输出一份统稿清单，由程序据此修改分类并写入 Word；不生成任何字段值。
+  return `任务：统一投标模版字段的跨章命名。模版共 ${chapterCount} 章，已按章节分成 ${groupCount} 组分别分类，各组看不到彼此的命名。下面是程序合并后的字段清单（仅含 ai 与 manual 字段，规则表字段已由程序独立处理），每行一个字段，含名称、主体、填写方式、说明、类型、所在章节、位置数和原句。你只输出一份统稿清单，由程序据此修改分类并写入 Word；不生成任何字段值。
 
-字段用途：后续由程序从企业资信库和招标文件信息自动填写 fill_by=ai 的字段；fill_by=manual 只用于签字、签名、手印、仅需盖章的位置和资信库中没有的附件材料；fill_by=rule 是规则和页码章节中按招标文件逐条编制的表格。
+字段用途：后续由程序从企业资信库和招标文件信息自动填写 fill_by=ai 的字段；fill_by=manual 只用于签字、签名、手印、仅需盖章的位置和资信库中没有的附件材料。
 
 字段命名标准（与各组相同）：
    - 每个字段名称必须能脱离原文单独使用，只看名称，结合资信库和招标文件就能确定唯一应填写的信息。名称由“主体 + 属性”构成，subject 写所描述对象的完整称谓，name 必须体现该主体。
-   - 同一主体的同一属性全文使用同一个字段；属性相同但主体不同时，name 必须能够区分；不同语义不得仅因标签相似而合并。
+   - 同一主体的同一属性全文使用同一个字段；属性相同但主体不同时，name 必须能够区分；不同语义不得仅因标签相似而合并。${COMMON_ENTITY_NAMING_RULE}
+   - 不同表格的可重复行清单列（或不同章节的可重复条目属性）各自代表对应表格的行记录，按表保持独立名称（表名或行主体 + 列名），不跨表合并；无冲突且已带表名或主体的单表多行清单列已由程序锁定保留，不在下方清单中。
    - 同一字段各位置的类型（文本、勾选项、择一、附件）必须一致；同一落款日期全文同名。
 ${conflictText}
-要做的：按命名标准找出跨章的不一致——同一主体同一属性却用了不同名称或不同主体称谓（如同一投标人一处叫“投标人”一处叫“供应商”）、不同信息却合成了一个字段${hasConflicts ? '，以及上面列出的冲突' : ''}。${hasConflicts ? '其他字段' : ''}拿不准是不是同一信息时，结合末尾模版正文中的原句判断，仍拿不准就保持原样、不写进清单${hasConflicts ? '；上面列出的冲突不能保持原样' : ''}。
+要做的：只聚焦两类问题——${hasConflicts ? '（1）上面列出的〔第N组〕冲突（必须全部处理）；（2）' : ''}跨章或跨组指向同一实体同一属性却用了不同名称或不同主体称谓（如项目名称/编号/包号、投标人/供应商、法定代表人、投标人代表/授权代表、总价合计、通用落款日期），或不同信息却合成了一个字段。单章内主体与属性已明确且无跨章同义项的专有字段直接跳过，无需在思考中逐条编号复述或草拟无关字段。${hasConflicts ? '除上述冲突外，其他字段' : ''}拿不准是不是同一信息时，结合末尾模版正文中的原句判断，仍拿不准就保持原样、不写进清单${hasConflicts ? '；上面列出的冲突不能保持原样' : ''}。
 
 输出：只输出一个 JSON 对象，不要其他文字：
 {"changes":[{"from":["清单中的字段名"],"name":"处理后的名称","subject":"处理后的主体","fill_by":"ai","instruction":"处理后的说明"}]}
    - 每项把 from 中的字段合成一个字段；from 只有一个名称时就是改名或改主体、填写方式、说明。from 照抄清单中的字段名，每个字段名最多出现在一项中。
-   - name 必填；subject、fill_by、instruction 省略时沿用原字段的写法（合成时取第一个有值的），需要改时写出处理后的取值。
+   - name 必填；subject、fill_by、instruction 省略时沿用原字段的写法（合成时取第一个有值的），需要改时写出处理后的取值。将待改字段的 name 改为清单中已有字段名时，程序自动合并两处位置，且本项写明的 subject、fill_by、instruction 会直接覆盖合并后字段的对应属性，无需为了统一属性把原同名主字段也放入 from（一并放入也合法）。
    - 不需要改的字段不要写。处理后同名的字段由程序合成为一个字段，所以只有同一信息才能用同一名称，不同信息的名称必须能区分；填写方式不同的字段要合成时，写在同一项的 from 中并写明 fill_by。
    - 类型不同的字段不要合成，也不要改成同一名称；属于同一处附件拆分（part_of 相同）的不同部分不得合并为同一名称。
 
@@ -258,7 +264,7 @@ ${templateText}`;
 /** 条目缺原文位置或分类发现边界错误时，由 Agent 按原文结构定位并抽章。 */
 function createLocatePrompt({ issues, files }) {
   const issueText = issues.length
-    ? `\n上次抽取后，分类时发现以下章节的边界有误：\n${issues.map((item) => `- ${item.chapter_id}：${item.problem}`).join('\n')}\n请在原文结构中核对这些章节及其相邻受波及章节的真实起止块号（章节标题前紧邻独立成段的附件号、格式编号或表单编号属于该章节开头，应计入该章节的 startBlock，不得留在上一章末尾）：受影响章节必须填写核对后的真实 startBlock 和 endBlock，不得照搬 ${TEMPLATE_OUTLINE_INPUT_FILE} 中原有的 source；其余未受波及的章节沿用原来的位置。\n`
+    ? `\n上次抽取后，分类时发现以下章节的边界有误：\n${issues.map((item) => `- ${item.chapter_id}：${item.problem}`).join('\n')}\n请在原文结构中核对这些章节及其相邻受波及章节的真实起止块号（章节标题前紧邻独立成段的附件号、格式编号、表单编号或封面顶部的正副本/编号标注属于该章节开头，应计入该章节的 startBlock，不得留在上一章末尾）：受影响章节必须填写核对后的真实 startBlock 和 endBlock，不得照搬 ${TEMPLATE_OUTLINE_INPUT_FILE} 中原有的 source；其余未受波及的章节沿用原来的位置。\n`
     : '';
   const sourceRule = issues.length
     ? `未受上述边界问题波及且目录带 source 时，沿用 source.start 作为 startBlock、source.end 作为 endBlock（不包含在本章内），有 source.source 时填入该章的 source。需要修正边界的章节（含相邻受波及章节）以及没有 source 的目录，必须在原文结构中找到真实章节位置和完整边界`
@@ -271,7 +277,7 @@ ${issueText}
 - ${TEMPLATE_OUTLINE_INPUT_FILE}：需要抽进投标模版的全部目录（path 是从一级目录到本目录的标题链），本任务必须只以该文件作为抽取范围依据，每个目录都要抽取，不得遗漏或增加。
 - ${AGENT_BLOCKS_FILE}：程序生成的招标原文结构，每行一个非空原文块，格式为“块号 [标记] 文本”；[标题N] 表示可用 sourceTitle 定位的原文标题，空块已省略但块号保持原值。按块号用 read 定点读取需要核对的部分；只有该文件缺失时才调用一次 openxml，action=${LIST_BLOCKS_ACTION} 重新生成。
 ${files.some((item) => item.path === RESPONSE_REQUIREMENTS_FILE) ? `- ${RESPONSE_REQUIREMENTS_FILE}：招标文件对响应文件的要求。\n` : ''}
-调用一次 openxml，action=${EXTRACT_CHAPTERS_ACTION}，每个目录抽取一章，按 items 顺序排列，id 填该目录的 id，title 使用目录标题；程序会按 id 核对是否齐全并标记是否自动填写。${sourceRule}：带 [标题N] 标记且标题前无独立附件号段落的原文标题可提供 sourceTitle；其余情况必须提供章节起始块 startBlock（含标题前紧邻的独立附件号段落）和下一同级章节或附件开始位置 endBlock，endBlock 不包含在本章内；不得把两个已选目录之间的其他表单，或最后一个已选目录之后的文档尾部一并抽入；多份原件时填写 source。抽章成功后程序自动结束任务。`;
+调用一次 openxml，action=${EXTRACT_CHAPTERS_ACTION}，每个目录抽取一章，按 items 顺序排列，id 填该目录的 id，title 使用目录标题；程序会按 id 核对是否齐全并标记是否自动填写。${sourceRule}：带 [标题N] 标记且标题前无独立附件号或版头标注段落的原文标题可提供 sourceTitle；其余情况必须提供章节起始块 startBlock（含标题前紧邻的独立附件号或版头标注段落）和下一同级章节或附件开始位置 endBlock，endBlock 不包含在本章内；不得把两个已选目录之间的其他表单，或最后一个已选目录之后的文档尾部一并抽入；多份原件时填写 source。抽章成功后程序自动结束任务。`;
 }
 
 // ---------------------------------------------------------------------------
@@ -294,16 +300,25 @@ function chaptersFromItems(items) {
 }
 
 /**
- * 按目录顺序把相邻章节装进分组，一章不拆：组数取候选总数按目标数折算、章节数和并发上限中的最小值，
- * 每章至少按 1 计（没有候选的章节也要审阅标题段），装到接近平均负载时另起一组。
+ * 按目录顺序把相邻章节装进分组，一章不拆：每章计基础审阅权重 CHAPTER_BASE_WEIGHT，非表格候选与各表格各列首个候选各计 1，
+ * 同表同列重复数据行候选按 TABLE_REPEAT_ROW_WEIGHT 折算，使散文表单与多行清单表负载均衡。
  */
 function splitTemplateGroups(items, candidates, maxGroups) {
-  const weights = new Map(items.map((item) => [item.id, 1]));
+  const weights = new Map(items.map((item) => [item.id, CHAPTER_BASE_WEIGHT]));
+  const seenTableCols = new Set();
   for (const candidate of candidates) {
-    if (weights.has(candidate.chapter_id)) weights.set(candidate.chapter_id, weights.get(candidate.chapter_id) + 1);
+    if (!weights.has(candidate.chapter_id)) continue;
+    if (candidate.table_id) {
+      const colKey = `${candidate.chapter_id}\u0000${candidate.table_id}\u0000${candidate.column_number || 0}\u0000${candidate.kind || ''}`;
+      const increment = seenTableCols.has(colKey) ? TABLE_REPEAT_ROW_WEIGHT : 1;
+      seenTableCols.add(colKey);
+      weights.set(candidate.chapter_id, weights.get(candidate.chapter_id) + increment);
+    } else {
+      weights.set(candidate.chapter_id, weights.get(candidate.chapter_id) + 1);
+    }
   }
   const total = [...weights.values()].reduce((sum, value) => sum + value, 0);
-  const groupCount = Math.max(1, Math.min(Math.floor(maxGroups) || 1, items.length, Math.ceil(total / GROUP_CANDIDATE_TARGET)));
+  const groupCount = Math.max(1, Math.min(Math.floor(maxGroups) || 1, items.length, Math.ceil(total / GROUP_WORKLOAD_TARGET)));
   if (groupCount === 1) return [items];
   const target = total / groupCount;
   const groups = [];
@@ -410,9 +425,9 @@ function buildCompactPart(field, attrs) {
   return next;
 }
 
-/** 保证带 parts 的外层容器名不与普通字段或其他容器重名，避免分类展开时报顶层名冲突。 */
+/** 保证带 parts 的外层容器名不与非规则普通字段或其他容器重名，避免分类展开时报顶层名冲突。 */
 function disambiguateSplitContainerNames(fields) {
-  const taken = new Set(fields.filter((item) => !Array.isArray(item.parts)).map((item) => item.name));
+  const taken = new Set(fields.filter((item) => !Array.isArray(item.parts) && item.fill_by !== 'rule').map((item) => item.name));
   for (const item of fields) {
     if (!Array.isArray(item.parts)) continue;
     let candidate = item.name;
@@ -425,15 +440,50 @@ function disambiguateSplitContainerNames(fields) {
 }
 
 /**
- * 合并各组分类：补充位置 id 加组前缀；按最终落盘的字段（普通字段及附件拆分子项）比对一致性，
- * 同名且类型、主体、填写方式、说明都相同时合并或复用同名，不同时把后出现的改名为“原名〔第N组〕”
- * 并列为冲突，由统稿处理；改名保证合并后同名最终字段属性一致、顶层字段名不重复。
+ * 确保 fill_by=rule 的规则表字段名互不冲突、且不与任何 ai/manual 字段（含附件容器与拆分子项）重名；
+ * 发生重名时按表格标题、章节标题或主体确定性补前缀消歧，不生成〔第N组〕冲突项。
  */
-function mergeGroupClassifications(fragments, candidateData) {
+function disambiguateRuleFieldNames(fields, resolvePrefix = (field) => field.subject) {
+  const taken = new Set();
+  const ruleNameCounts = new Map();
+  for (const field of fields) {
+    if (!Array.isArray(field.parts) && field.fill_by === 'rule') {
+      ruleNameCounts.set(field.name, (ruleNameCounts.get(field.name) || 0) + 1);
+      continue;
+    }
+    taken.add(field.name);
+    if (Array.isArray(field.parts)) {
+      for (const part of field.parts) taken.add(part.name);
+    }
+  }
+  for (const field of fields) {
+    if (Array.isArray(field.parts) || field.fill_by !== 'rule') continue;
+    const baseName = field.name;
+    let candidate = baseName;
+    if (taken.has(candidate) || ruleNameCounts.get(baseName) > 1) {
+      const prefix = String(resolvePrefix(field) || field.subject || '').trim();
+      const prefixed = prefix && !baseName.includes(prefix) ? `${prefix}${baseName}` : `${baseName}（规则表）`;
+      candidate = prefixed;
+      for (let n = 2; taken.has(candidate); n += 1) {
+        candidate = `${prefixed}（${n}）`;
+      }
+    }
+    field.name = candidate;
+    taken.add(candidate);
+  }
+}
+
+/**
+ * 合并各组分类：补充位置 id 加组前缀；ai/manual 字段（含附件拆分子项）按一致性签名比对，
+ * 同名同属性合并或复用同名，不同时改名为“原名〔第N组〕”并列为冲突交给统稿；
+ * fill_by=rule 字段不跨章共享取值，独立合并且按表格/章节/主体确定性消歧，不进入统稿冲突。
+ */
+function mergeGroupClassifications(fragments, candidateData, textParts = null, items = []) {
   const candidates = new Map(candidateData.candidates.map((item) => [item.candidate_id, item]));
   const fields = [];
   const leafVariants = new Map();
   const takenLeafNames = new Set();
+  const ruleBuckets = new Map();
   const splitContainers = new Map();
   const conflicts = new Map();
   const merged = { fields, ignored_candidate_ids: [], positions: [], removals: [], headings: [], repeats: [] };
@@ -471,6 +521,18 @@ function mergeGroupClassifications(fragments, candidateData) {
       const kind = locationKind(candidates.get(firstId), groupPositions.get(firstId));
       if (!Array.isArray(field.parts)) {
         const identity = leafFieldIdentity(kind, next.subject, next.fill_by, next.instruction || '');
+        if (next.fill_by === 'rule') {
+          const ruleKey = `${field.name}\u0000${identity}`;
+          const existingRule = ruleBuckets.get(ruleKey);
+          if (existingRule) {
+            existingRule.candidate_ids.push(...next.candidate_ids);
+            continue;
+          }
+          const ruleEntry = { ...next, name: field.name };
+          ruleBuckets.set(ruleKey, ruleEntry);
+          fields.push(ruleEntry);
+          continue;
+        }
         const allocated = allocateLeafVariant(field.name, identity, index);
         if (allocated.same?.topField) {
           allocated.same.topField.candidate_ids.push(...next.candidate_ids);
@@ -501,6 +563,18 @@ function mergeGroupClassifications(fragments, candidateData) {
     }
   }
   disambiguateSplitContainerNames(fields);
+  const structureContexts = new Map((candidateData.contexts || []).map((item) => [item.context_id, item]));
+  const mergedPositions = new Map(merged.positions.map((item) => [item.id, item]));
+  const chapterTitles = new Map(items.map((item) => [item.id, item.title]));
+  disambiguateRuleFieldNames(fields, (field) => {
+    const [firstId] = field.candidate_ids;
+    const cand = candidates.get(firstId);
+    const ctx = cand?.context_id ? structureContexts.get(cand.context_id) : null;
+    if (ctx?.table_title) return ctx.table_title;
+    const pos = mergedPositions.get(firstId);
+    const chapterId = cand?.chapter_id || (pos && textParts ? textParts.locatorChapters.get(pos.at) : '');
+    return (chapterId ? chapterTitles.get(chapterId) : '') || field.subject;
+  });
   return {
     classification: merged,
     conflicts: [...conflicts.entries()].map(([name, renamed]) => ({ name, renamed })),
@@ -532,12 +606,45 @@ function formatCandidateContext(candidate, structureContexts, chapterLabel) {
   return rawContext ? `[${pathParts.join(' / ')}] ${rawContext}` : `[${pathParts.join(' / ')}]`;
 }
 
-/** 统稿用的紧凑字段清单：按最终落盘字段各列一项，带类型、所在章节、位置数和优先按不同章节覆盖的代表原句。 */
-function buildFieldList(classification, candidateData, textParts, items) {
+/** 判断顶层普通字段是否为无冲突且已带表名/主体的单表多行清单列（此类列按表独立，不参与跨章合并，无需进入统稿）。 */
+function isLockedSingleTableListField(field, candidates, structureContexts, positions, conflictBaseNames) {
+  if (Array.isArray(field.parts) || field.fill_by === 'rule') return false;
+  if (field.candidate_ids.length < 2) return false;
+  if (conflictBaseNames.has(field.name) || /〔第\d+组(之\d+)?〕$/.test(field.name)) return false;
+  let tableId = null;
+  const rows = new Set();
+  const columnHeaders = new Set();
+  for (const id of field.candidate_ids) {
+    const candidate = candidates.get(id);
+    const position = positions.get(id);
+    let locTableId = null;
+    let locRow = 0;
+    if (candidate?.table_id && Number.isInteger(candidate.row_number)) {
+      locTableId = candidate.table_id;
+      locRow = candidate.row_number;
+      const header = candidate.context_id ? String(structureContexts.get(candidate.context_id)?.column_header || '').trim() : '';
+      if (header) columnHeaders.add(header);
+    } else if (position?.at) {
+      const matched = position.at.match(/^(b\d+(?:\.[sxn]\d+)*)\.r(\d+)\./);
+      if (matched) {
+        locTableId = matched[1];
+        locRow = Number(matched[2]);
+      }
+    }
+    if (!locTableId || !locRow || (tableId !== null && tableId !== locTableId)) return false;
+    tableId = locTableId;
+    rows.add(locRow);
+  }
+  return rows.size >= 2 && columnHeaders.size > 0 && !columnHeaders.has(field.name.trim());
+}
+
+/** 统稿用的紧凑字段清单：按最终落盘字段各列一项（跳过规则表与已锁定的无冲突单表多行清单列），带类型、所在章节、位置数和代表原句。 */
+function buildFieldList(classification, candidateData, textParts, items, conflicts = []) {
   const candidates = new Map(candidateData.candidates.map((item) => [item.candidate_id, item]));
   const structureContexts = new Map((candidateData.contexts || []).map((item) => [item.context_id, item]));
   const positions = new Map(classification.positions.map((item) => [item.id, item]));
   const titles = new Map(items.map((item) => [item.id, item.title]));
+  const conflictBaseNames = new Set(conflicts.map((item) => item.name));
   const byLeafName = new Map();
 
   const appendLeaf = (leafName, attrs, kinds, chapters, count, contextItems, partOfTitle) => {
@@ -564,6 +671,8 @@ function buildFieldList(classification, candidateData, textParts, items) {
   };
 
   for (const field of classification.fields) {
+    if (!Array.isArray(field.parts) && field.fill_by === 'rule') continue;
+    if (isLockedSingleTableListField(field, candidates, structureContexts, positions, conflictBaseNames)) continue;
     const kinds = new Set();
     const chapters = new Set();
     const contextItems = [];
@@ -618,13 +727,20 @@ function buildFieldList(classification, candidateData, textParts, items) {
 }
 
 /**
- * 按版式结构裁剪统稿参考模版正文：跳过无选用字段章节；有字段章节保留标题行、开篇前 3 段、字段前后各 2 段、
- * 含字段表格前后各 3 段及表格全部非字段行（表头/分组/表注），连续同结构的数据行仅保留前 2 行，其余静态长文与重复行标记省略。
+ * 按版式结构裁剪统稿参考模版正文：跳过无待统稿字段的章节与纯清单/规则大表；有待统稿字段的章节保留标题行、开篇前 3 段、
+ * 字段前后各 2 段、含待统稿字段表格前后各 3 段及表格全部非字段行（表头/分组/表注），连续同结构的数据行仅保留前 2 行。
  */
-function compactTemplateTextForNaming(textParts, classification) {
+function compactTemplateTextForNaming(textParts, classification, activeFieldNames = null) {
   const positions = new Map((classification.positions || []).map((item) => [item.id, item]));
   const activeLocators = new Set();
   for (const field of classification.fields || []) {
+    if (!Array.isArray(field.parts) && field.fill_by === 'rule') continue;
+    if (activeFieldNames) {
+      const hasActive = Array.isArray(field.parts)
+        ? (activeFieldNames.has(field.name) || field.parts.some((part) => activeFieldNames.has(part.name)))
+        : activeFieldNames.has(field.name);
+      if (!hasActive) continue;
+    }
     for (const id of field.candidate_ids || []) {
       const loc = textParts.candidateLocators?.get(id) || positions.get(id)?.at;
       if (loc) activeLocators.add(loc);
@@ -882,6 +998,7 @@ function applyNamingPlan(classification, plan, fieldList) {
   const unitsByName = new Map();
   const splitRecords = [];
   const allUnits = [];
+  const lockedListNames = new Set();
   const registerUnit = (unit) => {
     allUnits.push(unit);
     if (!unitsByName.has(unit.name)) unitsByName.set(unit.name, []);
@@ -890,6 +1007,11 @@ function applyNamingPlan(classification, plan, fieldList) {
 
   for (const field of fields) {
     if (!Array.isArray(field.parts)) {
+      if (field.fill_by === 'rule') continue;
+      if (!kinds.has(field.name)) {
+        lockedListNames.add(field.name);
+        continue;
+      }
       registerUnit({
         type: 'field',
         field,
@@ -1042,6 +1164,12 @@ function applyNamingPlan(classification, plan, fieldList) {
     }
   }
 
+  for (const [finalName] of byFinalName) {
+    if (lockedListNames.has(finalName)) {
+      errors.push(`处理后的字段名“${finalName}”已被清单表列字段占用，请改用能区分的名称`);
+    }
+  }
+
   // 将对齐后的最终属性写回普通字段和有变动的附件拆分子项。
   for (const { primary, units } of byFinalName.values()) {
     for (const unit of units) {
@@ -1073,6 +1201,7 @@ function applyNamingPlan(classification, plan, fieldList) {
 
   const next = fields.filter((item) => !removedFields.has(item));
   if (splitRecords.length) disambiguateSplitContainerNames(next);
+  disambiguateRuleFieldNames(next);
 
   const activeNames = [
     ...next.filter((item) => !Array.isArray(item.parts)).map((item) => item.name),
@@ -1274,9 +1403,9 @@ async function runGroupAgent({ agentService, workspaceStore, openXmlHelperServic
 
 /**
  * 多组时的统稿：一次请求得到统稿清单，程序按清单修改合并后的分类；清单不能执行时把错误交回模型修正一次，
- * 仍不能执行时重新请求一轮（同样带一次修正）。
+ * 仍不能执行时重新请求一轮（同样带一次修正）。流式接收思考或输出分片期间按固定间隔刷新步骤心跳。
  */
-async function runNamingStep({ aiService, classification, fieldList, conflicts, groupCount, chapterCount, templateText, signal }) {
+async function runNamingStep({ aiService, classification, fieldList, conflicts, groupCount, chapterCount, templateText, signal, onHeartbeat }) {
   const prompt = createNamingPrompt({
     groupCount,
     chapterCount,
@@ -1285,7 +1414,16 @@ async function runNamingStep({ aiService, classification, fieldList, conflicts, 
     templateText,
   });
   let applied = null;
-  await aiService.collectJsonResponse({
+  let lastHeartbeatAt = 0;
+  const activity = onHeartbeat ? {
+    onResponse() {
+      const now = Date.now();
+      if (now - lastHeartbeatAt < NAMING_HEARTBEAT_INTERVAL_MS) return;
+      lastHeartbeatAt = now;
+      onHeartbeat();
+    },
+  } : null;
+  await runWithAiRequestActivity(activity, () => aiService.collectJsonResponse({
     messages: [{ role: 'user', content: prompt }],
     response_format: { type: 'json_object' },
     logTitle: '投标模版统稿',
@@ -1303,7 +1441,7 @@ async function runNamingStep({ aiService, classification, fieldList, conflicts, 
       { role: 'assistant', content: String(invalidContent || '') },
       { role: 'user', content: `上面的统稿清单不能执行：\n${issues.join('\n')}\n请修正后重新输出完整的统稿清单 JSON，不要其他文字。` },
     ],
-  });
+  }));
   return applied;
 }
 
@@ -1744,19 +1882,22 @@ async function runTemplateExtractionTask({
       if (issues.length) onActivity?.({ message: `修正边界后仍有章节边界问题，按当前抽章继续：${issues.map((item) => item.problem).join('；')}` });
 
       step(3, '统一跨章字段命名');
-      const { classification, conflicts } = mergeGroupClassifications(fragments, candidateData);
-      const fieldList = buildFieldList(classification, candidateData, textParts, items);
-      const compactTemplateText = compactTemplateTextForNaming(textParts, classification);
-      const finalClassification = await runNamingStep({
-        aiService,
-        classification,
-        fieldList,
-        conflicts,
-        groupCount: fragments.length,
-        chapterCount: items.length,
-        templateText: compactTemplateText,
-        signal,
-      });
+      const { classification, conflicts } = mergeGroupClassifications(fragments, candidateData, textParts, items);
+      const fieldList = buildFieldList(classification, candidateData, textParts, items, conflicts);
+      const activeFieldNames = new Set(fieldList.map((item) => item.name));
+      const finalClassification = fieldList.length > 1 || conflicts.length > 0
+        ? await runNamingStep({
+          aiService,
+          classification,
+          fieldList,
+          conflicts,
+          groupCount: fragments.length,
+          chapterCount: items.length,
+          templateText: compactTemplateTextForNaming(textParts, classification, activeFieldNames),
+          signal,
+          onHeartbeat: () => step(3, '统一跨章字段命名'),
+        })
+        : classification;
       step(3, '写入投标模版');
       fs.mkdirSync(templateDir, { recursive: true });
       fs.writeFileSync(finalClassificationPath, `${JSON.stringify(finalClassification, null, 2)}\n`, 'utf8');

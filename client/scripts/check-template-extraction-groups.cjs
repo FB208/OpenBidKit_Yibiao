@@ -62,16 +62,42 @@ test('分类按字段写：展开为逐候选结构，同名同属性的多项�
   }), /字段名重复且主体、填写方式、说明或附件拆分不同：项目名称/);
 });
 
-test('分组：候选少时只分一组；按目录顺序装相邻章节，一章不拆，组数不超过并发上限和章节数', () => {
-  assert.equal(splitTemplateGroups(ITEMS, candidatesFor({ a: 5, b: 5, c: 5, d: 5 }), 10).length, 1);
+test('分组：工作量少时只分一组；按目录顺序装相邻章节并折算同表重复行，一章不拆，组数不超过并发上限和章节数', () => {
+  assert.equal(splitTemplateGroups(ITEMS, candidatesFor({ a: 3, b: 3, c: 3, d: 3 }), 10).length, 1);
   const groups = splitTemplateGroups(ITEMS, candidatesFor({ a: 40, b: 30, c: 5, d: 30 }), 10);
-  // 负载 41/31/6/31（每章另加 1），按 4 组均分约 27；c 加入 b 组会超出更多，放到下一组与 d 同组。
+  // 负载 45/35/10/35（每章基础权重 5），按 4 组均分约 31.25；c 加入 b 组会超出更多，放到下一组与 d 同组。
   assert.deepEqual(groups.map((group) => group.map((item) => item.id)), [['a'], ['b'], ['c', 'd']]);
   assert.equal(splitTemplateGroups(ITEMS, candidatesFor({ a: 40, b: 30, c: 5, d: 30 }), 2).length, 2);
   assert.deepEqual(splitTemplateGroups(ITEMS, candidatesFor({ a: 400 }), 10).map((group) => group.map((item) => item.id)), [['a'], ['b', 'c', 'd']], '一章不拆');
   assert.equal(splitTemplateGroups(ITEMS, candidatesFor({ a: 100, b: 100, c: 100, d: 100 }), 10).length, 4, '组数不超过章节数');
   assert.equal(splitTemplateGroups(ITEMS, candidatesFor({ a: 400 }), 0).length, 1, '并发上限无效时只分一组');
   assert.deepEqual(splitTemplateGroups(ITEMS, candidatesFor({ a: 40, b: 30, c: 5, d: 30 }), 10).flat().map((item) => item.id), ['a', 'b', 'c', 'd']);
+
+  // 多章散文表单 + 单张 10 行×8 列大表（80 个重复行候选）：大表重复行折算后不挤占槽位，前 3 章散文表单被拆开不扎堆。
+  const mixedItems = [
+    { id: 'p1', title: '封面' },
+    { id: 'p2', title: '检索表' },
+    { id: 'p3', title: '投标书' },
+    { id: 't1', title: '开标一览表' },
+  ];
+  const tableCandidates = Array.from({ length: 10 }, (_, row) => Array.from({ length: 8 }, (__, col) => ({
+    candidate_id: `c_t_${row}_${col}`,
+    kind: 'empty-table-cell',
+    chapter_id: 't1',
+    table_id: 'b20',
+    row_number: row + 2,
+    column_number: col + 1,
+  }))).flat();
+  const mixedGroups = splitTemplateGroups(
+    mixedItems,
+    [...candidatesFor({ p1: 15, p2: 0, p3: 25 }), ...tableCandidates],
+    3,
+  );
+  assert.deepEqual(
+    mixedGroups.map((group) => group.map((item) => item.id)),
+    [['p1', 'p2'], ['p3'], ['t1']],
+    '大表 80 格重复行去重折算后，封面与投标书自动拆到不同分组',
+  );
 });
 
 test('切分：模版正文按章节标题行切分并保留开头说明；候选和上下文按章节切分', () => {
@@ -617,4 +643,299 @@ test('边界修正按章增量复用：拆分单章快照、识别相对指纹�
   assert.deepEqual(remappedC.repeats[0].entries, [{ from: 'b10' }, { from: 'b11' }]);
   const combined = combineChapterClassifications([remappedC]);
   assert.equal(combined.fields.length, 2);
+});
+
+test('规则表字段（fill_by=rule）隔离：合并时不抢占 ai 原名也不生成〔第N组〕冲突，不进入统稿清单与规则大表正文，统稿改名撞上时自动避让', () => {
+  const ruleItems = [
+    { id: 'r1', title: '评分因素页码检索表' },
+    { id: 'a1', title: '开标一览表' },
+    { id: 'r2', title: '商务要求点对点应答表' },
+    { id: 'a2', title: '开标分项一览表' },
+  ];
+  const fullText = [
+    '投标模版正文：说明',
+    '【章节 r1：评分因素页码检索表】默认标题段：b0 评分因素页码检索表',
+    'b0  评分因素页码检索表',
+    'b1.r1.c1.p1  序号',
+    'b1.r2.c1.p1  （空）〔c_1000aaaa〕',
+    '【章节 a1：开标一览表】默认标题段：b10 开标一览表',
+    'b10  开标一览表',
+    'b11.r1.c1.p1  序号',
+    'b11.r2.c1.p1  （空）〔c_2000aaaa〕',
+    '【章节 r2：商务要求点对点应答表】默认标题段：b20 商务要求点对点应答表',
+    'b20  商务要求点对点应答表',
+    'b21.r1.c1.p1  序号',
+    'b21.r1.c2.p1  招标要求',
+    'b21.r2.c1.p1  （空）〔c_3000aaaa〕',
+    'b21.r2.c2.p1  （空）〔c_3100aaaa〕',
+    'b22  投标人代表签字：〔c_3200aaaa：____〕',
+    '【章节 a2：开标分项一览表】默认标题段：b30 开标分项一览表',
+    'b30  开标分项一览表',
+    'b31.r1.c1.p1  序号',
+    'b31.r2.c1.p1  （空）〔c_4000aaaa〕',
+  ].join('\n');
+  const textParts = splitTemplateText(fullText);
+  const candidateData = {
+    contexts: [
+      { context_id: 'ctx_r2', table_title: '商务应答总表', column_header: '序号' },
+    ],
+    candidates: [
+      { candidate_id: 'c_1000aaaa', kind: 'empty-table-cell', chapter_id: 'r1', context: '【▢第1列】' },
+      { candidate_id: 'c_2000aaaa', kind: 'empty-table-cell', chapter_id: 'a1', context: '【▢第1列】' },
+      { candidate_id: 'c_3000aaaa', kind: 'empty-table-cell', chapter_id: 'r2', context_id: 'ctx_r2', context: '【▢第1列】' },
+      { candidate_id: 'c_3100aaaa', kind: 'empty-table-cell', chapter_id: 'r2', context: '【▢第2列】' },
+      { candidate_id: 'c_3200aaaa', kind: 'underlined-space', chapter_id: 'r2', context: '投标人代表签字：【▢】' },
+      { candidate_id: 'c_4000aaaa', kind: 'empty-table-cell', chapter_id: 'a2', context: '【▢第1列】' },
+    ],
+  };
+
+  // 第 1 组先出现 rule“序号”，第 2 组出现 ai“序号”，第 3 组出现 rule“序号”+“招标要求”+ manual 签字，第 4 组出现不同主体的 ai“序号”。
+  const { classification, conflicts } = mergeGroupClassifications([
+    {
+      index: 1,
+      classification: {
+        fields: [{ name: '序号', subject: '检索条目', fill_by: 'rule', candidate_ids: ['c_1000aaaa'] }],
+      },
+    },
+    {
+      index: 2,
+      classification: {
+        fields: [{ name: '序号', subject: '投标货物', fill_by: 'ai', candidate_ids: ['c_2000aaaa'] }],
+      },
+    },
+    {
+      index: 3,
+      classification: {
+        fields: [
+          { name: '序号', subject: '商务应答条目', fill_by: 'rule', candidate_ids: ['c_3000aaaa'] },
+          { name: '招标要求', subject: '商务应答条目', fill_by: 'rule', candidate_ids: ['c_3100aaaa'] },
+          { name: '投标人代表签字', subject: '投标人代表', fill_by: 'manual', candidate_ids: ['c_3200aaaa'] },
+        ],
+      },
+    },
+    {
+      index: 4,
+      classification: {
+        fields: [{ name: '序号', subject: '分项货物', fill_by: 'ai', candidate_ids: ['c_4000aaaa'] }],
+      },
+    },
+  ], candidateData, textParts, ruleItems);
+
+  // rule 字段不抢占第 2 组 ai“序号”的原名，也不产生 rule 的〔第N组〕冲突；冲突只包含第 2、4 组两个 ai“序号”。
+  assert.deepEqual(conflicts, [{ name: '序号', renamed: ['序号〔第4组〕'] }]);
+  assert.deepEqual(classification.fields.map((item) => [item.name, item.fill_by]), [
+    ['评分因素页码检索表序号', 'rule'],
+    ['序号', 'ai'],
+    ['商务应答总表序号', 'rule'],
+    ['招标要求', 'rule'],
+    ['投标人代表签字', 'manual'],
+    ['序号〔第4组〕', 'ai'],
+  ]);
+  assert.equal(expandClassification(classification).fields.length, 6, '合并后直接展开无任何同名冲突');
+
+  // 统稿字段清单不出现任何 fill_by=rule 字段。
+  const fieldList = buildFieldList(classification, candidateData, textParts, ruleItems);
+  assert.deepEqual(fieldList.map((item) => [item.name, item.fill_by]), [
+    ['序号', 'ai'],
+    ['投标人代表签字', 'manual'],
+    ['序号〔第4组〕', 'ai'],
+  ]);
+
+  // 统稿正文裁剪：纯 rule 章节 r1 整章跳过；混合章节 r2 保留表尾签字段落但跳过整张 rule 大表。
+  const compactText = compactTemplateTextForNaming(textParts, classification);
+  assert.ok(!compactText.includes('【章节 r1：评分因素页码检索表】'), '纯规则表章节整章不进入统稿正文');
+  assert.ok(compactText.includes('【章节 r2：商务要求点对点应答表】') && compactText.includes('b22  投标人代表签字'), '混合章节保留表尾人工签字上下文');
+  assert.ok(!compactText.includes('b21.r1.c2.p1  招标要求') && !compactText.includes('c_3100aaaa'), '混合章节中的纯规则表不进入统稿正文');
+
+  // 统稿改名：即使模型把某个 ai 字段改名到恰好与未进清单的 rule 字段（“招标要求”）同名，rule 字段也会自动避让消歧。
+  const applied = applyNamingPlan(classification, {
+    changes: [
+      { from: ['序号'], name: '开标一览表货物序号' },
+      { from: ['序号〔第4组〕'], name: '招标要求', subject: '分项货物' },
+    ],
+  }, fieldList);
+  assert.deepEqual(applied.errors, []);
+  assert.deepEqual(applied.classification.fields.map((item) => [item.name, item.fill_by]), [
+    ['评分因素页码检索表序号', 'rule'],
+    ['开标一览表货物序号', 'ai'],
+    ['商务应答总表序号', 'rule'],
+    ['商务应答条目招标要求', 'rule'],
+    ['投标人代表签字', 'manual'],
+    ['招标要求', 'ai'],
+  ]);
+  assert.equal(expandClassification(applied.classification).fields.length, 6, '统稿避让后展开无同名冲突');
+});
+
+test('单表多行清单列二次瘦身：无冲突且已带表名修饰的清单列不进统稿清单与参考正文，裸列名或冲突列仍保留，改名撞上锁定清单列报错', () => {
+  const listItems = [
+    { id: 'k1', title: '开标一览表' },
+    { id: 'k2', title: '投标产品配置清单' },
+  ];
+  const fullText = [
+    '说明',
+    '【章节 k1：开标一览表】默认标题段：b0 开标一览表',
+    'b0  开标一览表',
+    'b1  项目名称：〔c_1001aaaa：____〕',
+    'b2.r1.c1.p1  货物名称',
+    'b2.r1.c2.p1  备注',
+    'b2.r2.c1.p1  （空）〔c_1002aaaa〕',
+    'b2.r2.c2.p1  （空）〔c_1003aaaa〕',
+    'b2.r3.c1.p1  （空）〔c_1004aaaa〕',
+    'b2.r3.c2.p1  （空）〔c_1005aaaa〕',
+    '【章节 k2：投标产品配置清单】默认标题段：b10 投标产品配置清单',
+    'b10  投标产品配置清单',
+    'b11  本项目名称：〔c_2001aaaa：____〕',
+    'b12.r1.c1.p1  设备名称',
+    'b12.r2.c1.p1  （空）〔c_2002aaaa〕',
+    'b12.r3.c1.p1  （空）〔c_2003aaaa〕',
+  ].join('\n');
+  const textParts = splitTemplateText(fullText);
+  const candidateData = {
+    contexts: [
+      { context_id: 'ctx_k1_name', table_title: '开标一览表', column_header: '货物名称' },
+      { context_id: 'ctx_k1_note', table_title: '开标一览表', column_header: '备注' },
+      { context_id: 'ctx_k2_dev', table_title: '投标产品配置清单', column_header: '设备名称' },
+    ],
+    candidates: [
+      { candidate_id: 'c_1001aaaa', kind: 'underlined-space', chapter_id: 'k1', context: '项目名称：【▢】' },
+      { candidate_id: 'c_1002aaaa', kind: 'empty-table-cell', chapter_id: 'k1', table_id: 'b2', row_number: 2, column_number: 1, context_id: 'ctx_k1_name', context: '【▢第1列】' },
+      { candidate_id: 'c_1003aaaa', kind: 'empty-table-cell', chapter_id: 'k1', table_id: 'b2', row_number: 2, column_number: 2, context_id: 'ctx_k1_note', context: '【▢第2列】' },
+      { candidate_id: 'c_1004aaaa', kind: 'empty-table-cell', chapter_id: 'k1', table_id: 'b2', row_number: 3, column_number: 1, context_id: 'ctx_k1_name', context: '【▢第1列】' },
+      { candidate_id: 'c_1005aaaa', kind: 'empty-table-cell', chapter_id: 'k1', table_id: 'b2', row_number: 3, column_number: 2, context_id: 'ctx_k1_note', context: '【▢第2列】' },
+      { candidate_id: 'c_2001aaaa', kind: 'underlined-space', chapter_id: 'k2', context: '本项目名称：【▢】' },
+      { candidate_id: 'c_2002aaaa', kind: 'empty-table-cell', chapter_id: 'k2', table_id: 'b12', row_number: 2, column_number: 1, context_id: 'ctx_k2_dev', context: '【▢第1列】' },
+      { candidate_id: 'c_2003aaaa', kind: 'empty-table-cell', chapter_id: 'k2', table_id: 'b12', row_number: 3, column_number: 1, context_id: 'ctx_k2_dev', context: '【▢第1列】' },
+    ],
+  };
+
+  const { classification, conflicts } = mergeGroupClassifications([
+    {
+      index: 1,
+      classification: {
+        fields: [
+          { name: '项目名称', subject: '本项目', fill_by: 'ai', candidate_ids: ['c_1001aaaa'] },
+          { name: '开标一览表货物名称', subject: '投标货物', fill_by: 'ai', candidate_ids: ['c_1002aaaa', 'c_1004aaaa'] },
+          { name: '备注', subject: '投标货物', fill_by: 'ai', candidate_ids: ['c_1003aaaa', 'c_1005aaaa'] },
+        ],
+      },
+    },
+    {
+      index: 2,
+      classification: {
+        fields: [
+          { name: '本项目名称', subject: '本项目', fill_by: 'ai', candidate_ids: ['c_2001aaaa'] },
+          { name: '配置清单设备名称', subject: '配置产品', fill_by: 'ai', candidate_ids: ['c_2002aaaa', 'c_2003aaaa'] },
+        ],
+      },
+    },
+  ], candidateData, textParts, listItems);
+
+  const fieldList = buildFieldList(classification, candidateData, textParts, listItems, conflicts);
+  // “开标一览表货物名称”和“配置清单设备名称”均为无冲突单表多行且已带修饰，排除出统稿清单；裸列名“备注”仍保留。
+  assert.deepEqual(fieldList.map((item) => item.name), ['项目名称', '备注', '本项目名称']);
+
+  const activeNames = new Set(fieldList.map((item) => item.name));
+  const compact = compactTemplateTextForNaming(textParts, classification, activeNames);
+  assert.ok(!compact.includes('b12.r1.c1.p1  设备名称') && !compact.includes('c_2002aaaa'), '全部列均已锁定的清单大表整表不进统稿正文');
+  assert.ok(compact.includes('b11  本项目名称'), '同章标量字段段落正常保留');
+  assert.ok(compact.includes('b2.r1.c2.p1  备注'), '含裸列名的表格仍保留供统稿核对');
+
+  // 统稿不能引用已锁定的清单列，也不能把其他字段改名到与锁定清单列重名。
+  assert.match(
+    applyNamingPlan(classification, { changes: [{ from: ['开标一览表货物名称'], name: '货物名称' }] }, fieldList).errors.join('\n'),
+    /清单中没有字段“开标一览表货物名称”/,
+  );
+  assert.match(
+    applyNamingPlan(classification, { changes: [{ from: ['本项目名称'], name: '配置清单设备名称' }] }, fieldList).errors.join('\n'),
+    /已被清单表列字段占用/,
+  );
+
+  const ok = applyNamingPlan(classification, {
+    changes: [
+      { from: ['本项目名称'], name: '项目名称' },
+      { from: ['备注'], name: '开标一览表备注' },
+    ],
+  }, fieldList);
+  assert.deepEqual(ok.errors, []);
+  assert.deepEqual(ok.classification.fields.map((item) => item.name), [
+    '项目名称',
+    '开标一览表货物名称',
+    '开标一览表备注',
+    '配置清单设备名称',
+  ]);
+  assert.equal(expandClassification(ok.classification).fields.length, 8);
+});
+
+test('目录阶段提示词一致性与多行版头封面标题核对：leaf_adjustment 内联最新目录、修复提示不含空文件或下文误导、封面第 6 非空块标题核对通过', () => {
+  const {
+    createLeafAdjustmentPrompt,
+    createOutputFileRequirements,
+    createOutputRepairPrompt,
+    appendInlineInputFiles,
+  } = require('../electron/services/outlineGenerationTaskV2.cjs');
+  const {
+    FORMAT_TEMPLATE_BASIS,
+    validateFormatOutline,
+  } = require('../electron/services/outlineFormatExtraction.cjs');
+
+  // 1. leaf_adjustment 内联最新 outline.json（含刚分配的正式节点 UUID），且超长未内联时文案不自相矛盾。
+  const assignedId = '11111111-2222-4333-8444-555555555555';
+  const latestFiles = [
+    { path: 'outline.json', content: JSON.stringify({ outline: [{ id: assignedId, title: '总体实施方案', content_mode: 'ai-generate' }] }) },
+    { path: 'score-directory-plan.json', content: JSON.stringify({ allow_root_changes: false, branches: [], extra_titles: [] }) },
+  ];
+  const baseLeafPrompt = createLeafAdjustmentPrompt(20, 15, { noTechnicalScoreMode: false, originalOnly: false });
+  const inlinedLeafPrompt = appendInlineInputFiles(baseLeafPrompt, latestFiles);
+  assert.ok(inlinedLeafPrompt.includes('【文件开始：outline.json】') && inlinedLeafPrompt.includes(assignedId), '内联附上带正式节点 ID 的最新目录');
+  assert.match(createOutputFileRequirements('leaf_adjustment'), /超长未附上时先用 read 读取工作区文件/);
+
+  // 2. 校验失败修复提示词在全部阶段均贴合工作区已有草稿现场，不声称“空白目标文件”或“下文”。
+  for (const stage of ['initial-outline', 'score-planning', 'leaf_allocation', 'children_generation', 'leaf_adjustment', 'outline_review']) {
+    const repair = createOutputRepairPrompt({ kind: 'validation' }, { workflow_stage: stage });
+    assert.ok(!repair.includes('空白目标文件') && !repair.includes('下文'), `${stage} 修复提示不得包含阶段开场误导词`);
+    assert.match(repair, /已通过校验的文件保持原样/);
+  }
+  assert.equal(createOutputRepairPrompt({ kind: 'execution' }, { workflow_stage: 'initial-outline' }), null);
+
+  // 3. 封面从顶部“格式1 / 正本（副本） / 项目编号 / 包号 / 某某项目”起算，第 6 个非空块为“投 标 文 件”时核对通过；错位区间仍拦截。
+  const structure = {
+    multipleSources: false,
+    units: new Map([
+      ['tender.docx', {
+        kind: 'blocks',
+        min: 0,
+        end: 30,
+        entries: [
+          { position: 1, text: '格式一' },
+          { position: 2, text: '正本（副本）' },
+          { position: 4, text: '项目编号：ZB-2026-001' },
+          { position: 5, text: '包号：第一包' },
+          { position: 7, text: '西青区消防物联网系统新增联网单位项目' },
+          { position: 10, text: '投  标  文  件' },
+          { position: 15, text: '投标人名称：________' },
+          { position: 20, text: '附件2  投标书' },
+          { position: 22, text: '致：采购人' },
+        ],
+      }],
+    ]),
+  };
+  const validIssues = validateFormatOutline({
+    basis: FORMAT_TEMPLATE_BASIS,
+    format_scope: [{ start: 1, end: 25 }],
+    outline: [
+      { id: null, title: '投标文件', description: '封面', content_mode: 'template-fill', source: { start: 1, end: 20 } },
+      { id: null, title: '投标书', description: '响应函', content_mode: 'template-fill', source: { start: 20, end: 25 } },
+    ],
+  }, structure, 'outline.json');
+  assert.deepEqual(validIssues, []);
+
+  const wrongRangeIssues = validateFormatOutline({
+    basis: FORMAT_TEMPLATE_BASIS,
+    format_scope: [{ start: 1, end: 25 }],
+    outline: [
+      { id: null, title: '法定代表人授权书', description: '错位标题', content_mode: 'template-fill', source: { start: 1, end: 20 } },
+    ],
+  }, structure, 'outline.json');
+  assert.equal(wrongRangeIssues.length, 1);
+  assert.match(wrongRangeIssues[0].message, /与位置 1 起的原文不符/);
 });
