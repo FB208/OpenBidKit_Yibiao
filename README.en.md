@@ -1,402 +1,376 @@
-# Yibiao Bid Toolbox - AI Bid Proposal Writing Assistant
+<div align="center">
 
-<p align="center">
-  <a href="./README.md">简体中文</a> | <strong>English</strong>
-</p>
+<p><a href="./README.md">简体中文</a> · <strong>English</strong></p>
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Electron-41+-47848f.svg" alt="Electron">
-  <img src="https://img.shields.io/badge/React-19+-61dafb.svg" alt="React">
-  <img src="https://img.shields.io/badge/TypeScript-5.9+-3178c6.svg" alt="TypeScript">
-  <img src="https://img.shields.io/badge/Vite-7+-646cff.svg" alt="Vite">
-  <a href="https://deepwiki.com/FB208/OpenBidKit_Yibiao"><img src="https://deepwiki.com/badge.svg" alt="Ask DeepWiki"></a>
-   <a href="https://linux.do/" rel="nofollow">
-  <img src="https://camo.githubusercontent.com/1c3b7d159a0bd69f89a8147a3d875d8d6431c97c172e52bac05fda35ae7370c3/68747470733a2f2f696d672e736869656c64732e696f2f62616467652f4c494e55582d2d444f2d436f6d6d756e6974792d626c75652e7376673f6c6f676f3d64617461253341696d616765253246737667253242786d6c25334262617365363425324350484e325a79423361575230614430694d5449774969426f5a576c6e61485139496a45794d434967646d6c6c64304a76654430694d434177494445794d4341784d6a4169494868746247357a50534a6f644852774f693876643364334c6e637a4c6d39795a7938794d4441774c334e325a794925324250474e73615842515958526f49476c6b50534a68496a343859326c795932786c49474e34505349324d43496759336b39496a597749694279505349304e794976506a7776593278706346426864476725324250474e70636d4e735a53426d615778735053496a5a6a426d4d4759774969426a654430694e6a416949474e35505349324d434967636a30694e5441694c7a3438636d566a6443426d615778735053496a4d574d78597a466c4969426a62476c774c58426864476739496e56796243676a59536b6949486739496a457749694235505349784d43496764326c6b64476739496a45774d434967614756705a3268305053497a4d434976506a78795a574e3049475a706247773949694e6d4d4759775a6a416949474e7361584174634746306144306964584a734b434e684b534967654430694d54416949486b39496a51774969423361575230614430694d5441774969426f5a576c6e61485139496a517749693825324250484a6c593351675a6d6c736244306949325a6d596a41774d79496759327870634331775958526f50534a31636d776f4932457049694234505349784d434967655430694f444169494864705a48526f505349784d4441694947686c6157646f644430694d7a41694c7a34384c334e325a7a34253344267374796c653d666c6174" alt="友链 linux.do" data-canonical-src="https://img.shields.io/badge/LINUX--DO-Community-blue.svg?logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB3aWR0aD0iMTIwIiBoZWlnaHQ9IjEyMCIgdmlld0JveD0iMCAwIDEyMCAxMjAiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI%2BPGNsaXBQYXRoIGlkPSJhIj48Y2lyY2xlIGN4PSI2MCIgY3k9IjYwIiByPSI0NyIvPjwvY2xpcFBhdGg%2BPGNpcmNsZSBmaWxsPSIjZjBmMGYwIiBjeD0iNjAiIGN5PSI2MCIgcj0iNTAiLz48cmVjdCBmaWxsPSIjMWMxYzFlIiBjbGlwLXBhdGg9InVybCgjYSkiIHg9IjEwIiB5PSIxMCIgd2lkdGg9IjEwMCIgaGVpZ2h0PSIzMCIvPjxyZWN0IGZpbGw9IiNmMGYwZjAiIGNsaXAtcGF0aD0idXJsKCNhKSIgeD0iMTAiIHk9IjQwIiB3aWR0aD0iMTAwIiBoZWlnaHQ9IjQwIi8%2BPHJlY3QgZmlsbD0iI2ZmYjAwMyIgY2xpcC1wYXRoPSJ1cmwoI2EpIiB4PSIxMCIgeT0iODAiIHdpZHRoPSIxMDAiIGhlaWdodD0iMzAiLz48L3N2Zz4%3D&amp;style=flat" style="max-width: 100%;">
+<h1>
+  <a href="https://yibiao.pro">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/en/hero-dark.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="./assets/readme/en/hero-light.webp" />
+      <img src="./assets/readme/en/hero-light.webp" width="880" alt="OpenBidKit (Yibiao Bid Toolbox) — Open-Source AI Bid Proposal Writing & Compliance Desktop Suite" />
+    </picture>
   </a>
-  <a href="https://afdian.com/a/markup" rel="nofollow">
-    <img src="https://img.shields.io/badge/Afdian-Support%20the%20Project-F96854.svg" alt="Support the project on Afdian">
-  </a>
+</h1>
+
+<p>
+  <a href="https://trendshift.io/repositories/45446?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-45446" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/45446" alt="FB208/OpenBidKit_Yibiao | Trendshift" width="250" height="55" /></a>
+  <a href="https://trendshift.io/repositories/45446?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-45446" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/45446/daily?language=JavaScript&amp;v=20260720" alt="FB208/OpenBidKit_Yibiao | Trendshift Daily" width="250" height="55" /></a>
+  <a href="https://atomgit.com/FB208/OpenBidKit_Yibiao" target="_blank" rel="noopener noreferrer"><img src="https://atomgit.com/FB208/OpenBidKit_Yibiao/star/new_badge.svg" alt="AtomGit G-Star" width="250" height="54" /></a>
 </p>
 
-<p align="center">
-  <a href="https://trendshift.io/repositories/45446?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-45446" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/45446" alt="FB208%2FOpenBidKit_Yibiao | Trendshift" width="250" height="55"></a>
-  <a href="https://trendshift.io/repositories/45446?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-45446" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/45446/daily?language=JavaScript&amp;v=20260720" alt="FB208%2FOpenBidKit_Yibiao | Trendshift" width="250" height="55"></a>
-    <a href="https://atomgit.com/FB208/OpenBidKit_Yibiao"><img alt="AtomGit G-Star" src="https://atomgit.com/FB208/OpenBidKit_Yibiao/star/new_badge.svg"></a>
+<p>
+  <img src="./assets/readme/badges/electron.svg" height="22" alt="Electron 41+" />
+  <img src="./assets/readme/badges/react.svg" height="22" alt="React 19+" />
+  <img src="./assets/readme/badges/typescript.svg" height="22" alt="TypeScript 5.9+" />
+  <img src="./assets/readme/badges/vite.svg" height="22" alt="Vite 7+" />
+  <a href="https://deepwiki.com/FB208/OpenBidKit_Yibiao"><img src="./assets/readme/badges/deepwiki.svg" height="22" alt="Ask DeepWiki" /></a>
+  <a href="https://linux.do/" rel="nofollow"><img src="./assets/readme/badges/linuxdo.svg" height="22" alt="LINUX DO Community" /></a>
+  <a href="https://afdian.com/a/markup" rel="nofollow"><img src="./assets/readme/badges/afdian-en.svg" height="22" alt="Support on Afdian" /></a>
 </p>
 
-<p align="left">
-  <strong>🚀 Out-of-the-box, open-source, and free AI bid proposal writing tool</strong>
-  <br>
-  Yibiao Bid Toolbox is an intelligent bid document creation tool for tendering and bidding scenarios. It is fully open source and includes AI-generated technical proposals, image-and-text generation, commercial bid support, enterprise knowledge base management, duplicate checking, rejection-risk checks, tender information, and more features under development.
-  <br>
-  It supports all OpenAI-compatible AI APIs, as well as local models through Ollama, LM Studio, and similar tools.
-  <br>
-  <br>
-  <strong>❓ What problem does it solve?</strong>
-  <br>
-  There are many paid AI bid-writing tools today, but they are extremely expensive. A single proposal can cost tens of yuan, and unless a company reimburses it, small businesses can hardly afford them. Free tools often have very poor quality. OpenBidKit aims to become the OpenClaw of the bidding field by providing an out-of-the-box, high-quality proposal writing tool.
+</div>
 
-  In a test with gpt-5.6-terra, generating a 110,000-word bid proposal consumed 2,187,250 tokens and cost only CNY 1.03, excluding illustrations.
+<br />
+
+<p>
+  <strong>🚀 Out-of-the-Box · Open-Source &amp; Free AI Bid Proposal Writing Tool</strong><br />
+  OpenBidKit (Yibiao Bid Toolbox) is an open-source, free desktop AI suite built for tendering, bid proposal authoring, and compliance checking across Windows and macOS.<br />
+  It works with any OpenAI-compatible AI API and the official channel, as well as local models via Ollama, LM Studio, and more.
 </p>
 
-## 🌐 Official Website
-
-**Online Experience**: [https://yibiao.pro](https://yibiao.pro)  [Get more product information, online demos, and technical support.]
-
-## 🙏 Sponsors
-
-| Sponsors | Description |
-| --- | --- |
-| [![PackyCode](./screenshots/PackyCode.png)](https://s.markup.com.cn/packycode) | Access leading AI models through PackyCode with one API endpoint and one API key. Enjoy fast, reliable access with automatic failover and dedicated high-speed routes for Codex and Claude Code.  Get started with $1 in free credits, a discount on your first top-up, and savings of up to 80% on eligible routes. Pay in RMB with no currency conversion markups or extra top-up fees.  [Sign up through the link](https://s.markup.com.cn/packycode) and start building today. |
-| [![CrazyToken](./screenshots/CrazyToken_en.png)](https://s.markup.com.cn/ctapi) | [CrazyToken](https://s.markup.com.cn/ctapi) provides APIs for leading models including Claude, GPT, Gemini, Kimi, GLM, DeepSeek, Qwen, and Grok. Connect it to OpenBidKit to write, expand, and polish bid proposals with ease.<br/>💰**As low as 0.05×**: Save up to 99%, with transparent token-level billing.<br/>✨**Official native routes**: Undiluted access, no mixed models, and no long-context compression, so the model keeps its native output quality.<br/>⚡**Fast, stable, and high-concurrency with no rate limits**: Makes technical proposal drafting, section expansion, and multi-task processing smoother.<br/>🎁**$20 in credits for new sign-ups**: Register through this [exclusive link](https://s.markup.com.cn/ctapi) to claim trial credits, with extra bonus credits on top-up. **One-on-one live remote setup** is available to help you connect the model API. |
-| <div align="center"><br><a href="https://www.qiniu.com/"><img src="https://dn-mars-assets.qbox.me/qiniulogo/img-horizontal-blue-en.png" alt="Qiniu Cloud" width="220"></a><br><br></div> | Qiniu Cloud is a service sponsor of OpenBidKit and provides cloud resources through its [AI Open Source Support Program](https://www.qiniu.com/ai-open-source-support#project-examples). [Visit Qiniu Cloud](https://www.qiniu.com/) |
-| [![ProdClub](./screenshots/prodclub.webp)](https://s.markup.com.cn/prodclub) | ProdClub specializes in ChatGPT subscription top-ups directly to your own account, handling orders directly and processing a thousand orders daily with reliable service. It offers Plus, Pro 5X, and Pro 20X plans, with automatic activation on your own account after payment via QR code. It also offers refunds for the price difference when upgrading from Plus to Pro, 24/7 online customer support before and after purchase, and invoices for proof of purchase and service accountability. ChatGPT/Codex SMS verification services are also available. [Visit ProdClub](https://s.markup.com.cn/prodclub) and use promo code SP7CGN for a discount. Final prices are shown on the order page. |
-| [![SJBG](./screenshots/sjbg.webp)](https://s.markup.com.cn/sjbg) | Sichuan Lixiang Accounting Firm Co., Ltd., established Jan. 25, 1995. Services: audit reports; mergers, divisions and liquidations; final accounts and nonprofit audits; annual filings; capital verification; performance evaluation; tenure and exit audits; accounting advisory; forensic accounting; accounting, tax and management consulting; accounting training; tech project acceptance; and investment feasibility studies. Nationwide service! Tel/WeChat: 18782234757. Email: 18782234757@163.com. Website: [https://bidpower.cc.cd](https://s.markup.com.cn/sjbg) |
-| ![DianBiaoCha](./screenshots/dianbiaocha.webp) | DianBiaoCha is a permanently free WeChat mini program for searching State Grid tender information. Tender notices and contract award information are continuously updated and searchable by region, date, and keyword. View companies' awarded projects, number of lots won, award amounts, and rankings. Follow regions or companies to see new updates in your subscription feed. Companies can also share their contract award records with a single tap, making it easy for customers and partners to learn more. Scan the QR code with WeChat to get started. |
-
-## 💌 Friendly Links
-
-[Yibiao Web Version (provided by a third party)](https://github.com/jdcome/OpenBidKit-Yibiao-Web)
-
-<img src="./screenshots/banner2.webp" alt="Yibiao usage demo video" width="100%">
-
-<h2 align="center">✨ Features & Advantages</h2>
-
-<p align="center">
-  <strong>AI Proposal Writing · Bid AI · AI Bid Generation · Technical Proposal Drafting · Tender Response Generation</strong><br>
-  <sub>More than proposal draft generation: open-source control, local workspace, reusable knowledge, visual expression, and recoverable workflows.</sub>
+<p>
+  <strong>❓ What Problem Does It Solve?</strong><br />
+  There are many paid AI bid-writing tools today, but they are extremely expensive — a single proposal can cost tens of yuan, which small teams can hardly afford without corporate reimbursement. Free tools, on the other hand, often deliver poor quality. OpenBidKit aims to become the OpenClaw of the bidding field by providing an out-of-the-box, high-quality proposal writing tool.<br />
+  In a real-world benchmark, generating a 100,000-character text-only technical proposal using a 50%-off DeepSeek route via a recommended relay during off-peak hours cost only <strong>CNY 2.11</strong>.
 </p>
+
+<div align="center">
+  <p>
+    <img src="./assets/readme/workspace-preview.webp" width="860" alt="OpenBidKit local desktop workspace: end-to-end tender parsing, AI bid writing, rich Word live preview, full-document consistency audit, and compliance checking" />
+  </p>
+</div>
+
+<br />
+
+## Sponsors
 
 <table>
   <tr>
-    <td width="33%" valign="top">
-      <strong>🧩 Open Source & Controllable</strong><br>
-      An open-source AI bid proposal project that can be self-hosted, customized, and adapted to team workflows.
+    <td width="320" align="center" valign="middle">
+      <a href="https://s.markup.com.cn/packycode" target="_blank">
+        <img src="./assets/readme/sponsors/packycode.webp" width="300" alt="PackyCode" />
+      </a>
     </td>
-    <td width="33%" valign="top">
-      <strong>💻 Local Desktop Workspace</strong><br>
-      Configurations, caches, and generated results are stored locally, suitable for Windows bid-document workflows.
-    </td>
-    <td width="33%" valign="top">
-      <strong>📄 Multiple Parsing Options</strong><br>
-      Supports local parsing and MinerU parser configuration for both regular documents and more complex files.
+    <td valign="middle">
+      Access leading AI models through PackyCode with one API endpoint and one API key. Enjoy fast, reliable access with automatic failover and dedicated high-speed routes for Codex and Claude Code. Get started with $1 in free credits, a discount on your first top-up, and savings of up to 80% on eligible routes. Pay in RMB with no currency conversion markups or extra top-up fees. <a href="https://s.markup.com.cn/packycode">Sign up through the link</a> and start building today.
     </td>
   </tr>
   <tr>
-    <td width="33%" valign="top">
-      <strong>📚 Knowledge Base Reuse</strong><br>
-      Store company materials, historical cases, and proposal assets so bid AI output better matches your business context.
+    <td width="320" align="center" valign="middle">
+      <a href="https://s.markup.com.cn/ctapi" target="_blank">
+        <img src="./assets/readme/sponsors/crazytoken-en.webp" width="300" alt="CrazyToken" />
+      </a>
     </td>
-    <td width="33%" valign="top">
-      <strong>🧩 Images & Diagrams</strong><br>
-      Supports Mermaid preview, generated illustrations, and diagram conversion for Word export.
-    </td>
-    <td width="33%" valign="top">
-      <strong>🔄 Background Task Recovery</strong><br>
-      Long-running parsing and generation tasks are persisted, so progress can be restored after switching pages.
+    <td valign="middle">
+      <a href="https://s.markup.com.cn/ctapi">CrazyToken</a> provides APIs for leading models including Claude, GPT, Gemini, Kimi, GLM, DeepSeek, Qwen, and Grok. Connect it to OpenBidKit to write, expand, and polish bid proposals with ease.<br />
+      💰<strong>As low as 0.05×</strong>: Save up to 99%, with transparent token-level billing.<br />
+      ✨<strong>Official native routes</strong>: Undiluted access, no mixed models, and no long-context compression, so the model keeps its native output quality.<br />
+      ⚡<strong>Fast, stable, and high-concurrency with no rate limits</strong>: Makes technical proposal drafting, section expansion, and multi-task processing smoother.<br />
+      🎁<strong>$20 in credits for new sign-ups</strong>: Register through this <a href="https://s.markup.com.cn/ctapi">exclusive link</a> to claim trial credits, with extra bonus credits on top-up. <strong>One-on-one live remote setup</strong> is available to help you connect the model API.
     </td>
   </tr>
   <tr>
-    <td width="33%" valign="top">
-      <strong>🛡️ Risk Check Workspaces</strong><br>
-      Duplicate-check and rejection-risk checklist workspaces are reserved for repeated wording and response-completeness checks.
+    <td width="320" align="center" valign="middle">
+      <a href="https://www.qiniu.com/" target="_blank">
+        <img src="./assets/readme/sponsors/qiniu-en.webp" width="300" alt="Qiniu Cloud" />
+      </a>
     </td>
-    <td width="33%" valign="top">
-      <strong>⚙️ Custom AI Configuration</strong><br>
-      Configure text models, image models, and file parsing providers, with Pi Agent handling all agent tasks.
+    <td valign="middle">
+      Qiniu Cloud is a service sponsor of OpenBidKit and provides cloud resources through its <a href="https://www.qiniu.com/ai-open-source-support#project-examples">AI Open Source Support Program</a>. <a href="https://www.qiniu.com/">Visit Qiniu Cloud</a>
     </td>
-    <td width="33%" valign="top">
-      <strong>✏️ Editable Workflow</strong><br>
-      Outlines, generated content, and expansion results remain editable for human review and final polishing.
+  </tr>
+  <tr>
+    <td width="320" align="center" valign="middle">
+      <a href="https://s.markup.com.cn/prodclub" target="_blank">
+        <img src="./assets/readme/sponsors/prodclub.webp" width="300" alt="ProdClub" />
+      </a>
+    </td>
+    <td valign="middle">
+      ProdClub specializes in ChatGPT subscription top-ups directly to your own account, handling orders directly and processing a thousand orders daily with reliable service. It offers Plus, Pro 5X, and Pro 20X plans, with automatic activation on your own account after payment via QR code. It also offers refunds for the price difference when upgrading from Plus to Pro, 24/7 online customer support before and after purchase, and invoices for proof of purchase and service accountability. ChatGPT/Codex SMS verification services are also available. <a href="https://s.markup.com.cn/prodclub">Visit ProdClub</a> and use promo code SP7CGN for a discount. Final prices are shown on the order page.
+    </td>
+  </tr>
+  <tr>
+    <td width="320" align="center" valign="middle">
+      <a href="https://s.markup.com.cn/sjbg" target="_blank">
+        <img src="./assets/readme/sponsors/sjbg.webp" width="300" alt="Sichuan Lixiang Accounting Firm Co., Ltd." />
+      </a>
+    </td>
+    <td valign="middle">
+      Sichuan Lixiang Accounting Firm Co., Ltd., established Jan. 25, 1995. Services: audit reports; mergers, divisions and liquidations; final accounts and nonprofit audits; annual filings; capital verification; performance evaluation; tenure and exit audits; accounting advisory; forensic accounting; accounting, tax and management consulting; accounting training; tech project acceptance; and investment feasibility studies. Nationwide service! Tel/WeChat: 18782234757. Email: 18782234757@163.com. Website: <a href="https://s.markup.com.cn/sjbg">https://bidpower.cc.cd</a>
     </td>
   </tr>
 </table>
 
-## Completed Features
+<br />
 
-<table>
-  <tr>
-    <td width="33%" valign="top">
-    <ul>
-      <li>Tender document parsing (18 extracted items)</li>
-      <li>Existing proposal expansion</li>
-      <li>Multi-lot support</li>
-      <li>Multi-stage bidding support</li>
-      <li>Export format settings with preset templates</li>
-      <li>AI-generated images</li>
-      <li>Mermaid rendering</li>
-      <li>HTML drawing</li>
-      <li>No word-count limit</li>
-      <li>Global facts</li>
-    </ul>
-    </td>
-    <td width="33%" valign="top">
-    <ul>
-      <li>Full-document consistency checks</li>
-      <li>Local knowledge base</li>
-      <li>Duplicate checking across multiple bid documents</li>
-      <li>Rejection-risk checks</li>
-      <li>Typo checking</li>
-      <li>Logical fallacy analysis</li>
-      <li>Semantic editing of generated content</li>
-      <li>Plugin system</li>
-      <li>Open API</li>
-      <li>Bid resource downloads</li>
-    </ul>
-    </td>
-    <td width="33%" valign="top">
-    </td>
-  </tr>
-</table>
-
-## 📦 Download & Usage
-
-### ⬇️ Download
-
-Download the latest release from [GitHub Releases](https://github.com/yibiaoai/yibiao-simple/releases), then run the installer or executable file.
-
-### 🎬 Usage Demo
-
-<a href="https://www.bilibili.com/video/BV1sC5i6SE74">
-  <img src="./screenshots/home_2.png" alt="Yibiao usage demo video" width="100%">
-</a>
-
-[Watch the usage demo on Bilibili](https://www.bilibili.com/video/BV1sC5i6SE74)
-
-### Faster Access in Mainland China
-
-The primary users are from Chinese Mainland. If recommending this project to users, in addition to sharing the [GitHub open-source repository link](https://github.com/FB208/OpenBidKit_Yibiao), you should also provide users with the [official website address](https://yibiao.pro/) and [accelerated download link](https://atomgit.com/FB208/OpenBidKit_Yibiao/releases) that can be directly accessed from Chinese Mainland
-
-## 🧑‍💻 Local Development
-
-The desktop client lives under `client/`. Node.js 22 is recommended. The .NET 10 SDK is also required to debug Open XML features or build local packages.
-
-The first `npm run dev` or local packaging run downloads and builds `mutool` for tender PDF-to-Word conversion. This requires Git and an internet connection. Subsequent runs reuse the local build for each architecture. On Windows x64, install the Visual Studio 2022 Desktop development with C++ workload, including the v143 toolset and Windows SDK. On macOS, install the Xcode Command Line Tools.
-
-### Install and Run
-
-```powershell
-cd client
-npm ci
-npm run dev
-```
-
-The Pi Agent SDK and its required command-line tools are bundled with the project and do not need to be installed separately.
-
-### Build and Package
-
-```powershell
-cd client
-npm run build       # TypeScript checks and Vite build
-npm run dist:win    # Windows x64 installer and ZIP
-npm run dist:mac    # macOS Intel / Apple Silicon DMG and ZIP
-```
-
-Packaging artifacts are written to `client/release/`.
-
-## 🛠️ Technical Architecture
-
-- **Desktop**: Electron Main / Preload provides local capabilities, which the Renderer accesses through `window.yibiao`.
-- **UI**: Vite + React + TypeScript with global CSS and Radix UI.
-- **Data and Tasks**: Configuration is stored in local files and business state in SQLite. Long-running tasks execute in the Main process and can be resumed.
-- **AI and Agent**: AI Service manages model requests, while Pi Agent runs agent tasks in independent Runtime / Session instances.
-- **Documents and Online Services**: Supports local or MinerU parsing, Open XML, and local image rendering. Cloudflare Worker provides notices, resources, plugins, model information, licensing, and analytics services.
-
-### 🏗️ Project Structure
-
-```
-Yibiao Bid Toolbox/
-├── client/                    # Electron desktop client
-│   ├── electron/              # Main, Preload, IPC, and local services
-│   ├── src/                   # Renderer application source
-│   │   ├── app/               # Routing, menus, and global providers
-│   │   ├── components/        # Application shell components
-│   │   ├── features/          # Business feature modules
-│   │   ├── shared/            # Shared types, UI, and utilities
-│   │   └── styles/            # Global styles and design tokens
-│   ├── scripts/               # Build, resource preparation, and verification scripts
-│   ├── vendor/agent-tools/    # Pi Agent command-line tools for each platform
-│   ├── assets/                # Client icons and static assets
-│   └── package.json           # Client dependencies and packaging configuration
-├── openxmlhelper/             # .NET 10 Word / Open XML helper
-│   └── src/OpenXmlHelper/     # Helper source code
-├── analytics/                 # Cloudflare online services
-│   ├── worker/                # APIs, aggregation jobs, and storage logic
-│   └── dashboard/             # Administration dashboard
-├── sql/
-│   └── workspace_schema.sql   # Target workspace SQLite schema
-├── .github/workflows/         # CI and client release workflows
-├── screenshots/               # README image assets
-└── README.md                  # Chinese project README
-```
-
-## 🙏 Apology
-
-Yibiao AI has never instructed or encouraged anyone to promote it in other vendors' customer groups. These actions were taken by individual users, and we sincerely apologize to the vendors affected.<br>
-We have explicitly prohibited this behavior.<br>
-AI bid writing is still in its early stages, with ample room for growth. By working together, vendors can grow the industry for everyone's benefit.<br>
-Yibiao strives to learn from industry leaders, and we once again apologize to the vendors affected.
-
-<table>
-<tr>
-<td>
-
-![](https://oss.agnet.top/keep/2026/09/29/20260929191738985.png)
-</td>
-<td>
-
-![](https://oss.agnet.top/keep/2026/09/29/20260929174208277.png)
-</td>
-</tr>
-</table>
-
-## 🍉 Acknowledgements
-
-- Thanks to all users for your support and trust.
-- Special thanks to friends from <a href="https://linux.do/" rel="nofollow">linuxdo</a> for your support and encouragement.
-- Thanks to open-source projects: [antvis/Infographic](https://github.com/antvis/Infographic), [wheresryan22/anatomy](https://github.com/wheresryan22/anatomy), and [cathrynlavery/diagram-design](https://github.com/cathrynlavery/diagram-design).
-- We use `mutool` from [ArtifexSoftware/mupdf](https://github.com/ArtifexSoftware/mupdf) to convert tender PDFs to Word documents.
-
-### 🦞 Non-Developer Contributions
-
-People who provide requirement analysis, technical support, test files, useful feedback, free promotion, and other help for this open-source project may not automatically appear in contributors, but they still deserve to be recorded.
-
-<table>
-  <tr>
-    <td width="20%" valign="top">
-
-![](https://oss.agnet.top/keep/2026/06/23/20260623104254982.png)
-<p align="center">云峰</p>
-    </td>
-    <td width="20%" valign="top">
-
-![](https://oss.agnet.top/keep/2026/06/23/20260623104442168.png)
-<p align="center">Engineer X</p>
-    </td>
-    <td width="20%" valign="top">
-
-![](https://oss.agnet.top/keep/2026/06/23/20260623104455361.png)
-<p align="center">专业标书</p>
-    </td>
-    <td width="20%" valign="top">
-
-![](https://oss.agnet.top/keep/2026/06/23/20260623104521954.png)
-<p align="center">Mr.Erick</p>
-    </td>
-    <td width="20%" valign="top">
-
-![](https://oss.agnet.top/keep/2026/06/23/20260623104533722.png)
-<p align="center">小麦浪的夏天</p>
-    </td>
-  </tr>
-  <tr>
-    <td width="20%" valign="top">
-
-![](https://oss.agnet.top/keep/2026/06/23/20260623105024436.png)
-<p align="center">韩枫（石化安装培训）</p>
-    </td>
-    <td width="20%" valign="top">
-    
-![](https://oss.agnet.top/keep/2026/07/07/20260707150136733.png)
-<p align="center">﹏陌路°天涯</p>
-    </td>
-    <td width="20%" valign="top">
-    
-![](https://oss.agnet.top/keep/2026/07/08/20260708171203734.png)
-<p align="center">刘梦</p>
-    </td>
-    <td width="20%" valign="top">
-    
-![](https://oss.agnet.top/keep/2026/07/23/20260723095939267.png)
-<p align="center">cc</p>
-    </td>
-    <td width="20%" valign="top">
-
-![](https://oss.agnet.top/keep/2026/08/24/20260824134144411.png)
-<p align="center">Giants</p>
-    </td>
-  </tr>
-  <tr>
-    <td width="20%" valign="top">
-
-![](https://oss.agnet.top/keep/2026/08/24/20260824134333132.png)
-<p align="center">Anna (AI Study Club)</p>
-    </td>
-    <td width="20%" valign="top">
-
-![](https://oss.agnet.top/keep/2026/09/17/20260917160922350.png)
-<p align="center">李小鱼</p>
-    </td>
-    <td width="20%" valign="top">
-
-![](https://oss.agnet.top/keep/2026/09/17/20260917160857555.png)
-<p align="center">绅士</p>
-    </td>
-    <td width="20%" valign="top">
-    </td>
-    <td width="20%" valign="top">
-    </td>
-  </tr>
-</table>
-
-### 🤝 Contributing
-
-Contributions are welcome.
-
-1. **🐛 Bug Reports**: Report bugs in [Issues](https://github.com/yibiaoai/yibiao-simple/issues).
-2. **💡 Feature Requests**: Suggest new features and improvements.
-3. **🔧 Code Contributions**: Fork the repository and submit a pull request.
-4. **📖 Documentation**: Help improve documentation and usage guides.
-
-## 💖 Support the Project
-
-If this project helps you, you can support ongoing maintenance and open-source development on [Afdian](https://afdian.com/a/markup).
-
-## 📄 License
-
-This project is released under the [GNU Affero General Public License v3.0](LICENSE).
-
-You may use, modify, distribute, and commercialize this project, but modified versions, redistributed copies, and network-accessible services must comply with the AGPL-3.0 source-sharing obligations and preserve the [NOTICE](NOTICE) attribution notice, original repository link, and author information.
-
-## 🙋‍♂️ Contact
+## Why OpenBidKit
 
 <table>
   <tr>
     <td width="50%" valign="top">
-
-- **Official Website**: [https://yibiao.pro](https://yibiao.pro)
-- **Feedback**: [GitHub Issues](https://github.com/yibiaoai/yibiao-simple/issues)
-- **Email**: support@yibiao.pro
-- **Telegram**: [https://t.me/OpenBidKit](https://t.me/OpenBidKit)
-- **X**: [https://x.com/markup668](https://x.com/markup668)
-
+      <p><strong>End-to-End Proposal Authoring with Full Cost &amp; Length Control</strong></p>
+      <p>Covers 18-item deep tender parsing, standalone technical proposals, full bid packages, and lossless expansion of existing drafts. Features automatic multi-lot detection, global facts, cross-section consistency auditing, and prompt prefix caching to slash token costs on long bids.</p>
     </td>
-    <td width="33%" valign="top">
-      <p>
-        <img src="./screenshots/企业微信.png" alt="WeCom QR code" width="180">
-      </p>
+    <td width="50%" valign="top">
+      <p><strong>Commercial Bid Automation &amp; Live Page-Ref Linking</strong></p>
+      <p>Converts tender PDFs to Word automatically to extract commercial templates, fills forms with AI, links bid totals to uppercase Chinese currency amounts, compiles point-by-point response and scoring page-index tables, and handles engineering appendices and priced BOQs.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <p><strong>Triple-Engine Visual Diagrams (AI + SVG + HTML)</strong></p>
+      <p>Fully replaces basic Mermaid with AI image generation, HTML Gantt/dashboard rendering, and three SVG engines (AntV Infographics, publication-grade engineering blueprints, and 3D isometric diagrams) rendered locally offline with flexible multi-image Word layouts.</p>
+    </td>
+    <td width="50%" valign="top">
+      <p><strong>Deduplication, Rejection-Risk &amp; Blind-Bid Compliance</strong></p>
+      <p>Checks duplicate content across multiple bid files (metadata, TOC, text, and images), flags disqualifying clauses, typos, and logical fallacies, detects bright/blind bids automatically, and provides one-click blind-bid compliance fixes.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <p><strong>Knowledge Base, Credential Library &amp; Utility Suite</strong></p>
+      <p>Reuse historical cases precisely from a local document knowledge base and centralize company qualifications, staff, track records, and certificates in the Credential Library. Includes Feasibility Study Reports (Beta), batch Word-to-Dual-Layer PDF (offline OCR), and plugins.</p>
+    </td>
+    <td width="50%" valign="top">
+      <p><strong>Local Workspace, Live Word Layout &amp; Resumable Tasks</strong></p>
+      <p>All configs, API keys, and SQLite workspace state stay strictly on your machine. Includes preset Word layout &amp; color themes with live read-only preview, persistent background tasks that resume after interruptions, and self-healing Word export repair.</p>
     </td>
   </tr>
 </table>
 
+<p align="center">
+  <img src="./assets/readme/en/image-engines-showcase.webp" width="860" alt="OpenBidKit triple-engine proposal diagrams: AI system architecture, SVG engineering site layout, and HTML Gantt chart" />
+</p>
+<p align="center"><sub>Real triple-engine diagram outputs: semantically routed architecture visuals, vector site blueprints, and Gantt schedules embedded cleanly into Word.</sub></p>
+
+<details>
+<summary>View Full List of Completed Features</summary>
+
+| Category | Implemented Capabilities |
+| :--- | :--- |
+| **Tender Parsing & Authoring** | 18-item tender parsing, standalone technical / full bid / standalone commercial modes, auto multi-lot detection, multi-stage bidding, verbatim restoration & expansion of existing drafts, unlimited & target word-count control, global facts, cross-section consistency auditing |
+| **Commercial & Specialized** | Tender PDF-to-Word conversion (`mutool`), grouped commercial template extraction, AI form filling, bid total & uppercase amount linking, point-by-point deviation & scoring page-index tables, engineering appendices & priced BOQs |
+| **Visuals & Word Formatting** | AI / HTML / triple-engine SVG offline rendering, single / image-text / 3-column / 2×2 figure layouts, preset Word templates & color themes, live read-only Word preview, semantic AI document adjustment & export self-repair |
+| **Checks & Efficiency Tools** | Multi-bid deduplication (metadata / TOC / text / images), rejection-risk / typo / logic checks, auto bright/blind bid detection & one-click blind-bid fixes, local document knowledge base, enterprise credential library, feasibility study reports (Beta), batch Word to dual-layer PDF (offline OCR) & page images, plugin system, curated bid resources |
+
+</details>
+
+<br />
+
+## Live Usage Trends
+
+<div align="center">
+  <p>
+    <a href="https://yibiao.pro">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="https://analytics.agnet.top/public/model-trend.svg?days=30&theme=dark&lang=en" />
+        <source media="(prefers-color-scheme: light)" srcset="https://analytics.agnet.top/public/model-trend.svg?days=30&theme=light&lang=en" />
+        <img src="https://analytics.agnet.top/public/model-trend.svg?days=30&theme=light&lang=en" width="860" alt="OpenBidKit live daily global text token usage trend chart" />
+      </picture>
+    </a>
+  </p>
+  <p><sub>Anonymized global daily text token volume over the last 30 completed calendar days, rendered live and updated automatically every day.</sub></p>
+</div>
+
+<br />
+
+<a id="download"></a>
+
+## Download & Installation
+
+Native desktop builds are available for **Windows (x64 Installer / ZIP)** and **macOS (Apple Silicon / Intel DMG & ZIP)** — ready to run out of the box:
+
+| Channel | Notes | Link |
+| :--- | :--- | :--- |
+| **AtomGit Mirror (China Accelerated)** | Direct high-speed access in Mainland China | [Download from AtomGit Releases](https://atomgit.com/FB208/OpenBidKit_Yibiao/releases) |
+| **Official Website** | Direct access in Mainland China for docs, releases, and support | [https://yibiao.pro](https://yibiao.pro) |
+| **GitHub Releases** | Global CDN for the latest official installers | [Download from GitHub Releases](https://github.com/FB208/OpenBidKit_Yibiao/releases) |
+
+> **Demo Video & Mainland China Access**: New users can start with the [Bilibili usage demo video](https://www.bilibili.com/video/BV1sC5i6SE74). Since many users are located in Mainland China, when recommending this project, please share the direct-access [official website](https://yibiao.pro/) and [AtomGit accelerated download link](https://atomgit.com/FB208/OpenBidKit_Yibiao/releases) alongside the [GitHub repository](https://github.com/FB208/OpenBidKit_Yibiao).
+
+<br />
+
+<a id="faq"></a>
+
+## FAQ
+
+<details>
+<summary><strong>Is OpenBidKit truly open source and free? How much does a proposal cost to generate?</strong></summary>
+<p>Yes. The software is fully open source under AGPL-3.0 with zero per-proposal fees. You connect your own model API (or the official API / local Ollama models) and pay only for actual token usage. With built-in prompt prefix caching, generating a 100,000-character technical proposal typically costs only a few yuan in text tokens.</p>
+</details>
+
+<details>
+<summary><strong>Which AI models and document parsers are supported? Can it run offline?</strong></summary>
+<p>It supports all OpenAI-compatible cloud models (DeepSeek, GPT, Claude, Gemini, Qwen, GLM, Kimi, etc.) and the official API channel, plus local models via <strong>Ollama and LM Studio</strong>. Tender document parsing supports both local offline parsing and MinerU for complex documents.</p>
+</details>
+
+<details>
+<summary><strong>Are tender documents or company credentials uploaded to third-party servers?</strong></summary>
+<p>No. OpenBidKit is a local desktop application. Your API keys, tender files, enterprise credentials, knowledge base, and exported Word proposals remain stored locally in your SQLite workspace and folders; the project maintainers never collect your document content, prompts, or keys.</p>
+</details>
+
+<details>
+<summary><strong>Besides technical proposals, does it support commercial bids, blind-bid checks, and deduplication?</strong></summary>
+<p>Yes. It supports full bid packages and commercial bids (PDF-to-Word template extraction, AI form filling, currency linking, and scoring page-index tables), multi-file deduplication, rejection-risk/typo/logic audits, and automatic bright/blind bid detection with one-click blind-bid compliance fixes.</p>
+</details>
+
+<details>
+<summary><strong>GitHub is slow in Mainland China — how can I download and update faster?</strong></summary>
+<p>Download installers directly from the <a href="https://yibiao.pro">official website (yibiao.pro)</a> or the <a href="https://atomgit.com/FB208/OpenBidKit_Yibiao/releases">AtomGit Releases mirror</a>. The desktop client also includes built-in release notes and update checks.</p>
+</details>
+
+<br />
+
+## Local Development
+
+```powershell
+cd client
+npm ci              # Install dependencies and rebuild Electron native modules
+npm run dev         # Start Vite (127.0.0.1:5173) and launch Electron
+npm run build       # TypeScript type-check and Vite production build
+npm run dist:win    # Build Windows x64 installer & ZIP (use npm run dist:mac on macOS)
+```
+
+<details>
+<summary>Build Prerequisites, Architecture &amp; Project Structure</summary>
+
+**Prerequisites**
+- Client source lives in `client/`. **Node.js 22** is recommended; **.NET 10 SDK** is required for Open XML helper debugging or local packaging.
+- The first `npm run dev` or packaging run fetches and builds `mutool` for tender PDF-to-Word conversion (cached per architecture afterward): Windows x64 requires Visual Studio 2022 "Desktop development with C++" (v143 + Windows SDK); macOS requires Xcode Command Line Tools. Pi Agent tools are bundled in the repo.
+
+**Architecture Overview**
+- **Desktop Client**: Electron (Main / Preload isolation) + Vite + React 19 + TypeScript 5.9 + Radix UI; local JSON config and SQLite (`better-sqlite3`) state store with persistent Main-process background tasks.
+- **Agent & Document Engines**: Unified AI Service (queues/retries/prefix caching) + Pi Agent persistent sessions + .NET 10 Open XML helper + `mutool` + local offline HTML/SVG image renderer + on-demand offline OCR runtime.
+- **Online Services**: Cloudflare Worker serving announcements, changelogs, curated resources, plugins, model metadata, licensing, and aggregated analytics.
+
+```text
+OpenBidKit_Yibiao/
+├── client/                # Electron desktop client (electron/ Main + src/ Renderer)
+├── openxmlhelper/         # .NET 10 Word / Open XML formatting & blind-bid helper
+├── analytics/             # Cloudflare Worker online services & dashboard
+├── sql/                   # Target workspace SQLite schema
+├── assets/                # README visual assets & Star History charts
+└── screenshots/           # Partner QR & media assets
+```
+
+</details>
+
+<br />
+
+## Friendly Links
+
+<table>
+  <tr>
+    <td width="240" align="center" valign="middle">
+      <a href="https://github.com/jdcome/OpenBidKit-Yibiao-Web"><strong>Yibiao Web Version</strong></a><br />
+      <sub>Community Third-Party</sub>
+    </td>
+    <td>
+      A browser-based web edition of OpenBidKit maintained by community contributors for lightweight online deployment. <a href="https://github.com/jdcome/OpenBidKit-Yibiao-Web">View repository</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="240" align="center" valign="middle">
+      <img src="./screenshots/dianbiaocha.webp" width="220" alt="DianBiaoCha WeChat Mini Program QR Code" />
+    </td>
+    <td>
+      <strong>DianBiaoCha</strong> is a permanently free WeChat mini program for searching State Grid tender information. Tender notices and contract award information are continuously updated and searchable by region, date, and keyword. View companies' awarded projects, number of lots won, award amounts, and rankings. Follow regions or companies to see new updates in your subscription feed, and share contract award records with a single tap. Scan the QR code with WeChat to get started.
+    </td>
+  </tr>
+</table>
+
+<br />
+
+## Acknowledgements & Community
+
+- Thanks to all users for your support and feedback, and special thanks to friends in the <a href="https://linux.do/" rel="nofollow">LINUX DO</a> community for your encouragement and promotion.
+- Built with great open-source projects: [antvis/Infographic](https://github.com/antvis/Infographic), [wheresryan22/anatomy](https://github.com/wheresryan22/anatomy), [cathrynlavery/diagram-design](https://github.com/cathrynlavery/diagram-design), and [ArtifexSoftware/mupdf](https://github.com/ArtifexSoftware/mupdf) (`mutool`).
+- Report bugs or suggest features via [GitHub Issues](https://github.com/FB208/OpenBidKit_Yibiao/issues), contribute via Pull Requests, or support continued open-source maintenance on [Afdian](https://afdian.com/a/markup).
+
+<details>
+<summary>Non-Developer Contributors (13)</summary>
+
+<p>Many thanks to community members who contributed requirements, test samples, actionable feedback, and organic promotion:</p>
+
+<table>
+  <tr>
+    <td width="20%" align="center" valign="top"><img src="https://oss.agnet.top/keep/2026/06/23/20260623104254982.png" alt="云峰" width="72" /><br /><sub>云峰</sub></td>
+    <td width="20%" align="center" valign="top"><img src="https://oss.agnet.top/keep/2026/06/23/20260623104442168.png" alt="Engineer X" width="72" /><br /><sub>Engineer X</sub></td>
+    <td width="20%" align="center" valign="top"><img src="https://oss.agnet.top/keep/2026/06/23/20260623104455361.png" alt="专业标书" width="72" /><br /><sub>专业标书</sub></td>
+    <td width="20%" align="center" valign="top"><img src="https://oss.agnet.top/keep/2026/06/23/20260623104521954.png" alt="Mr.Erick" width="72" /><br /><sub>Mr.Erick</sub></td>
+    <td width="20%" align="center" valign="top"><img src="https://oss.agnet.top/keep/2026/06/23/20260623104533722.png" alt="小麦浪的夏天" width="72" /><br /><sub>小麦浪的夏天</sub></td>
+  </tr>
+  <tr>
+    <td width="20%" align="center" valign="top"><img src="https://oss.agnet.top/keep/2026/06/23/20260623105024436.png" alt="韩枫（石化安装培训）" width="72" /><br /><sub>韩枫（石化安装培训）</sub></td>
+    <td width="20%" align="center" valign="top"><img src="https://oss.agnet.top/keep/2026/07/07/20260707150136733.png" alt="﹏陌路°天涯" width="72" /><br /><sub>﹏陌路°天涯</sub></td>
+    <td width="20%" align="center" valign="top"><img src="https://oss.agnet.top/keep/2026/07/08/20260708171203734.png" alt="刘梦" width="72" /><br /><sub>刘梦</sub></td>
+    <td width="20%" align="center" valign="top"><img src="https://oss.agnet.top/keep/2026/07/23/20260723095939267.png" alt="cc" width="72" /><br /><sub>cc</sub></td>
+    <td width="20%" align="center" valign="top"><img src="https://oss.agnet.top/keep/2026/08/24/20260824134144411.png" alt="Giants" width="72" /><br /><sub>Giants</sub></td>
+  </tr>
+  <tr>
+    <td width="20%" align="center" valign="top"><img src="https://oss.agnet.top/keep/2026/08/24/20260824134333132.png" alt="Anna (AI Study Club)" width="72" /><br /><sub>Anna (AI Study Club)</sub></td>
+    <td width="20%" align="center" valign="top"><img src="https://oss.agnet.top/keep/2026/09/17/20260917160922350.png" alt="李小鱼" width="72" /><br /><sub>李小鱼</sub></td>
+    <td width="20%" align="center" valign="top"><img src="https://oss.agnet.top/keep/2026/09/17/20260917160857555.png" alt="绅士" width="72" /><br /><sub>绅士</sub></td>
+    <td width="20%"></td>
+    <td width="20%"></td>
+  </tr>
+</table>
+
+</details>
+
+<br />
+
+<a id="contact"></a>
+
+## Contact & License
+
+<table>
+  <tr>
+    <td width="60%" valign="middle">
+      <p>
+        <strong>Official Website</strong>: <a href="https://yibiao.pro">https://yibiao.pro</a><br />
+        <strong>China Mirror</strong>: <a href="https://atomgit.com/FB208/OpenBidKit_Yibiao">AtomGit / OpenBidKit_Yibiao</a><br />
+        <strong>Feedback</strong>: <a href="https://github.com/FB208/OpenBidKit_Yibiao/issues">GitHub Issues</a><br />
+        <strong>Email</strong>: <code>support@yibiao.pro</code><br />
+        <strong>Social</strong>: <a href="https://t.me/OpenBidKit">Telegram</a> · <a href="https://x.com/markup668">X (Twitter)</a>
+      </p>
+      <p>
+        <sub>Released under <a href="./LICENSE">GNU AGPL-3.0</a>. You may use, modify, distribute, and commercialize this project; modified, redistributed, and network-served versions must comply with AGPL-3.0 obligations and retain <a href="./NOTICE">NOTICE</a>.</sub>
+      </p>
+    </td>
+    <td width="40%" align="center" valign="middle">
+      <img src="./assets/readme/wechat-group-qr.webp" width="156" alt="OpenBidKit Official WeCom Community QR Code" /><br />
+      <sub>Scan with WeChat to join the community</sub>
+    </td>
+  </tr>
+</table>
+
+<br />
+
 ## Star History
 
-<a href="https://www.star-history.com/?repos=FB208%2FOpenBidKit_Yibiao&type=timeline&legend=top-left">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="assets/star-history/star-history-dark.svg" />
-   <source media="(prefers-color-scheme: light)" srcset="assets/star-history/star-history-light.svg" />
-   <img alt="Star History Chart" src="assets/star-history/star-history-light.svg" />
- </picture>
-</a>
-
----
-
 <p align="center">
-  ⭐ If this project helps you, please give it a Star.
+  <a href="https://www.star-history.com/?repos=FB208%2FOpenBidKit_Yibiao&type=timeline&legend=top-left">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./assets/star-history/star-history-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="./assets/star-history/star-history-light.svg" />
+      <img src="./assets/star-history/star-history-light.svg" width="760" alt="OpenBidKit_Yibiao Star History Chart" />
+    </picture>
+  </a>
 </p>
 
-<p align="center">
-  ⭐ This project has been open sourced and self-recommended in the LINUX DO community. We welcome your supervision, feedback, and contributions.
-</p>
+<br />
 
-`AI Proposal Writing` `Bid AI` `AI Bid Generation` `Free Bid Proposal Tool`
+<p align="center">
+  <sub>If OpenBidKit helps you, please give it a Star to support ongoing open-source development · Featured on <a href="https://linux.do/" rel="nofollow">LINUX DO</a></sub>
+</p>

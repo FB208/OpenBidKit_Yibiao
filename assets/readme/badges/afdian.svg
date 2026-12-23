@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="123" height="22" viewBox="0 0 123 22" role="img" aria-label="爱发电: 支持项目">
+  <defs>
+    <clipPath id="bClip"><rect width="123" height="22" rx="5"/></clipPath>
+    <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.06"/>
+    </linearGradient>
+    <style>text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif; }</style>
+  </defs>
+  <g clip-path="url(#bClip)">
+    <rect width="64" height="22" fill="#334155"/>
+    <rect x="64" width="59" height="22" fill="#e85a4f"/>
+    <rect width="123" height="22" fill="url(#gloss)"/>
+  </g>
+  <g transform="translate(6.5, 4.5)" fill="#fde047"><path d="M6.8 0.5 1.5 7.2h3.7L4.4 12.5 10.5 5.4H6.7L6.8 0.5z"/></g>
+  <g fill="#ffffff" font-size="11" font-weight="600" text-anchor="middle">
+    <text x="40.0" y="14.8">爱发电</text>
+    <text x="93.5" y="14.8">支持项目</text>
+  </g>
+</svg>

@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="155" height="22" viewBox="0 0 155 22" role="img" aria-label="LINUX DO: Community">
+  <defs>
+    <clipPath id="bClip"><rect width="155" height="22" rx="5"/></clipPath>
+    <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.06"/>
+    </linearGradient>
+    <style>text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif; }</style>
+  </defs>
+  <g clip-path="url(#bClip)">
+    <rect width="82" height="22" fill="#334155"/>
+    <rect x="82" width="73" height="22" fill="#0969da"/>
+    <rect width="155" height="22" fill="url(#gloss)"/>
+  </g>
+  <g transform="translate(6, 4)"><clipPath id="ld"><circle cx="7" cy="7" r="6.1"/></clipPath><circle cx="7" cy="7" r="6.7" fill="#f8fafc"/><rect x="0" y="0" width="14" height="4.6" fill="#1c1c1e" clip-path="url(#ld)"/><rect x="0" y="4.6" width="14" height="4.8" fill="#f0f0f0" clip-path="url(#ld)"/><rect x="0" y="9.4" width="14" height="4.6" fill="#ffb003" clip-path="url(#ld)"/></g>
+  <g fill="#ffffff" font-size="11" font-weight="600" text-anchor="middle">
+    <text x="49.0" y="14.8">LINUX DO</text>
+    <text x="118.5" y="14.8">Community</text>
+  </g>
+</svg>

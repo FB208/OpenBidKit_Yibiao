@@ -54,13 +54,20 @@ const THEMES = {
   },
 };
 
-// 格式化 Token 数值为简洁中文单位（万 / 亿 / 万亿）。
-function formatTokensZh(value) {
+// 格式化 Token 数值为简洁英文或中文单位。
+function formatTokens(value, lang = 'zh') {
   const num = Number(value) || 0;
   const fixed = (ratio) => {
     const text = ratio >= 100 ? ratio.toFixed(0) : ratio.toFixed(1);
     return text.replace(/\.0$/, '');
   };
+  if (lang === 'en') {
+    if (num >= 1e12) return `${fixed(num / 1e12)}T`;
+    if (num >= 1e9) return `${fixed(num / 1e9)}B`;
+    if (num >= 1e6) return `${fixed(num / 1e6)}M`;
+    if (num >= 1e3) return `${fixed(num / 1e3)}K`;
+    return String(Math.round(num));
+  }
   if (num >= 1e12) return `${fixed(num / 1e12)}万亿`;
   if (num >= 1e8) return `${fixed(num / 1e8)}亿`;
   if (num >= 1e4) return `${fixed(num / 1e4)}万`;
@@ -85,9 +92,10 @@ function escapeXml(value) {
     .replaceAll('"', '&quot;');
 }
 
-// 将每日文本 Token 总量数据渲染为跨平台兼容的纯内联 SVG 折线图。
-export function renderDailyTokenTrendSvg(trend, themeName = 'light') {
+// 将每日文本 Token 总量数据渲染为跨平台兼容的纯内联 SVG 折线图（支持 zh / en）。
+export function renderDailyTokenTrendSvg(trend, themeName = 'light', lang = 'zh') {
   const palette = THEMES[themeName] || THEMES.light;
+  const isEn = lang === 'en';
   const dates = trend.dates || [];
   const total = trend.total || [];
   const days = trend.days || dates.length || 30;
@@ -114,13 +122,21 @@ export function renderDailyTokenTrendSvg(trend, themeName = 'light') {
 
   const windowRangeText = dates.length >= 2
     ? `${dates[0]} ~ ${dates[dates.length - 1]}`
-    : (dates[0] || '暂无数据');
-  const subtitle = `近 ${days} 天完整日全网文本 Token 统计（${windowRangeText}，每日自动更新）`;
+    : (dates[0] || (isEn ? 'No data' : '暂无数据'));
+  const titleText = isEn
+    ? 'OpenBidKit AI · Daily Global Text Token Usage'
+    : '易标 AI · 全网每日文本 Token 用量趋势';
+  const ariaLabel = isEn
+    ? 'OpenBidKit daily global text token usage trend chart'
+    : '易标投标工具箱全网每日文本 Token 用量趋势图';
+  const subtitle = isEn
+    ? `Last ${days} completed days (${windowRangeText} · updated daily)`
+    : `近 ${days} 天完整日全网文本 Token 统计（${windowRangeText}，每日自动更新）`;
 
   const cards = [
-    { label: `近 ${days} 天累计`, value: formatTokensZh(sumTokens), accent: true },
-    { label: '日均用量', value: formatTokensZh(avgTokens), accent: false },
-    { label: '单日峰值', value: formatTokensZh(peakTokens), accent: false },
+    { label: isEn ? `${days}-Day Total` : `近 ${days} 天累计`, value: formatTokens(sumTokens, lang), accent: true },
+    { label: isEn ? 'Daily Avg' : '日均用量', value: formatTokens(avgTokens, lang), accent: false },
+    { label: isEn ? 'Daily Peak' : '单日峰值', value: formatTokens(peakTokens, lang), accent: false },
   ];
 
   const cardWidth = 122;
@@ -151,7 +167,7 @@ export function renderDailyTokenTrendSvg(trend, themeName = 'light') {
       `<line x1="${chartLeft}" y1="${py.toFixed(1)}" x2="${chartRight}" y2="${py.toFixed(1)}" stroke="${palette.grid}" stroke-width="1"${isBaseline ? '' : ' stroke-dasharray="4 4"'}/>`,
     );
     yLabels.push(
-      `<text x="${chartLeft - 10}" y="${(py + 4).toFixed(1)}" text-anchor="end" fill="${palette.axis}" font-size="12">${escapeXml(formatTokensZh(value))}</text>`,
+      `<text x="${chartLeft - 10}" y="${(py + 4).toFixed(1)}" text-anchor="end" fill="${palette.axis}" font-size="12">${escapeXml(formatTokens(value, lang))}</text>`,
     );
   }
 
@@ -185,7 +201,9 @@ export function renderDailyTokenTrendSvg(trend, themeName = 'light') {
 
     const peakPt = coords[peakIndex];
     const peakDate = (dates[peakIndex] || '').slice(5);
-    const badgeText = `峰值 ${formatTokensZh(peakTokens)} (${peakDate})`;
+    const badgeText = isEn
+      ? `Peak ${formatTokens(peakTokens, lang)} (${peakDate})`
+      : `峰值 ${formatTokens(peakTokens, lang)} (${peakDate})`;
     const textVisualWidth = Array.from(badgeText).reduce((acc, ch) => acc + (ch.charCodeAt(0) > 127 ? 11.5 : 6.8), 0);
     const badgeWidth = Math.max(116, textVisualWidth + 24);
     const badgeX = Math.max(chartLeft + 6, Math.min(chartRight - badgeWidth - 6, peakPt.x - badgeWidth / 2));
@@ -201,11 +219,11 @@ export function renderDailyTokenTrendSvg(trend, themeName = 'light') {
       `<text x="${(badgeX + badgeWidth / 2).toFixed(1)}" y="${(badgeY + 16).toFixed(1)}" text-anchor="middle" fill="${palette.peakText}" font-size="11.5" font-weight="600">${escapeXml(badgeText)}</text>`,
     ].join('');
   } else {
-    chartSeriesMarkup = `<text x="${(chartLeft + chartRight) / 2}" y="${(chartTop + chartBottom) / 2}" text-anchor="middle" fill="${palette.subtitle}" font-size="14">暂无统计数据</text>`;
+    chartSeriesMarkup = `<text x="${(chartLeft + chartRight) / 2}" y="${(chartTop + chartBottom) / 2}" text-anchor="middle" fill="${palette.subtitle}" font-size="14">${isEn ? 'No data available' : '暂无统计数据'}</text>`;
   }
 
   return `<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="易标投标工具箱全网每日文本 Token 用量趋势图">
+<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeXml(ariaLabel)}">
   <defs>
     <linearGradient id="ybTrendArea" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="${palette.areaTop}" stop-opacity="${palette.areaTopOpacity}"/>
@@ -217,7 +235,7 @@ export function renderDailyTokenTrendSvg(trend, themeName = 'light') {
   </defs>
   <rect x="0.5" y="0.5" width="${width - 1}" height="${height - 1}" rx="16" fill="${palette.bg}" stroke="${palette.border}" stroke-width="1"/>
   <circle cx="36" cy="37" r="5" fill="${palette.line}"/>
-  <text x="50" y="43" fill="${palette.title}" font-size="18" font-weight="700">易标 AI · 全网每日文本 Token 用量趋势</text>
+  <text x="50" y="43" fill="${palette.title}" font-size="18" font-weight="700">${escapeXml(titleText)}</text>
   <text x="31" y="67" fill="${palette.subtitle}" font-size="12.5">${escapeXml(subtitle)}</text>
   ${cardMarkup}
   ${gridLines.join('')}
@@ -236,11 +254,13 @@ export async function handlePublicModelTrendSvg(request, env, url, ctx) {
   const rawDays = Number(url.searchParams.get('days'));
   const days = PUBLIC_TREND_DAYS.has(rawDays) ? rawDays : 30;
   const theme = url.searchParams.get('theme') === 'dark' ? 'dark' : 'light';
+  const lang = url.searchParams.get('lang') === 'en' ? 'en' : 'zh';
 
   const cache = typeof caches !== 'undefined' ? caches.default : null;
   const cacheUrl = new URL(url.origin + url.pathname);
   cacheUrl.searchParams.set('days', String(days));
   cacheUrl.searchParams.set('theme', theme);
+  cacheUrl.searchParams.set('lang', lang);
   const cacheKey = new Request(cacheUrl.toString(), { method: 'GET' });
 
   if (cache) {
@@ -254,7 +274,7 @@ export async function handlePublicModelTrendSvg(request, env, url, ctx) {
 
   try {
     const trend = await queryPublicDailyTokenTrend(env, PUBLIC_TREND_PROJECT_NAME, days);
-    const svg = renderDailyTokenTrendSvg(trend, theme);
+    const svg = renderDailyTokenTrendSvg(trend, theme, lang);
     const headers = {
       ...corsHeaders,
       'Content-Type': 'image/svg+xml; charset=utf-8',
