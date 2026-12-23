@@ -528,7 +528,7 @@ function createContentGenerationImageTools({
         if (completedImage(current, image)) {
           Object.assign(result, { status: 'skipped', stage: 'complete', asset_ref: current.asset_ref });
         } else {
-          const fatal = await processImage(image, result, guard.signal);
+          const fatal = await processImage(image, result, guard.signal, current);
           if (fatal && !batchFatalError) batchFatalError = fatal;
           guard.success();
           if (result.status === 'success') {
@@ -613,7 +613,7 @@ function createContentGenerationImageTools({
           if (completedImage(current, image)) {
             Object.assign(result, { status: 'skipped', stage: 'complete', asset_ref: current.asset_ref });
           } else {
-            const fatal = await processImage(image, result, session.guard.signal);
+            const fatal = await processImage(image, result, session.guard.signal, current);
             if (fatal && !session.fatalError) session.fatalError = fatal;
             session.guard.success();
             if (result.status === 'success') {
@@ -705,7 +705,7 @@ function createContentGenerationImageTools({
   const sourceLabel = sourceKinds.map(kind => kind.toUpperCase()).join('/');
   const generateDescription = [
     `读取 ${taskFile('images')} 中的全部图片任务并提交生成，格式为 {"images":[{"image_id":"清单标识","kind":"${imageKindList(registerImageKinds)}","prompt":"…"}]}。image_id 原样使用正文图片清单标识，文件内唯一；kind 须属于当前阶段允许的配图方式。`,
-    hasAi ? `AI 项 prompt 按主体、可见元素、视角景别与构图、环境光线依次正向描述画面，写出区分本图的具体视觉元素，保留与正文画框一致的宽高比例及构图方向；画面形式由 style 决定，不写冲突的风格描述，品牌、水印和无关文字的限制由程序统一追加，无须重复罗列。AI 项必填 size：逐图依据正文 data-yb-size 选择对应比例的具体尺寸，square=1:1、wide=3:2、tall=3:4、panorama=16:9，当前金龙 gpt-image-2-1k 的 tall 使用 768x1024，不得传画框名称或省略尺寸；必填 style，按该图 template 中注明的画面形式选择：${AI_IMAGE_STYLE_OPTIONS}；可选 title 为简短图名。` : '',
+    hasAi ? `AI 项 prompt 按主体、可见元素、视角景别与构图、环境光线依次正向描述画面，写出区分本图的具体视觉元素，保留与正文画框一致的宽高比例及构图方向；画面形式由 style 决定，不写冲突的风格描述，品牌、水印和无关文字的限制由程序统一追加，无须重复罗列。AI 项必填 style，按该图 template 中注明的画面形式选择：${AI_IMAGE_STYLE_OPTIONS}；可选 title 为简短图名；生图尺寸由程序按对应正文 figure 的 data-yb-size 画框比例与当前生图服务自动匹配，不得填写 size。` : '',
     sourceKinds.length ? `${sourceLabel} 项必填 frame_size（与正文 figure 的 data-yb-size 一致）${hasSvg ? '；SVG 项另必填 svg_mode（按配图类型对照表.md 中 svg: 后的子模式填写 infographic、diagram 或 anatomy：infographic=AntV信息图DSL，diagram=出版级蓝图纯SVG，anatomy=iso-kit 3D等轴测工程图脚本）' : ''}，prompt 写明图片类型、表达目的、主要对象/分区/节点及其空间或逻辑关系、准确内容和数据，保留与正文画框一致的宽高比例及构图方向，不只给文件路径或要求模型检索。` : '',
     `${skipNote}${TASK_FILE_WRITING}`,
     `${[hasAi && 'AI 使用生图队列', sourceKinds.length && `${sourceLabel} 使用文本队列生成源码并自动进入本地 Coding 转图队列（工具内自动完成源码提取校验、报错修复与版面优化）`].filter(Boolean).join('，')}；超限自动排队。`,
@@ -791,13 +791,17 @@ function createContentGenerationImageTools({
       if (!currentKinds.length) throw new Error('当前阶段未开启图片生成');
       const { images } = readTaskFile(taskWorkspaceDir, 'images', taskDir, currentKinds);
       const wait = !allowAsyncBatch || params?.wait !== false;
-      return submitOrJoinImageFlight(images, wait, toolSignal, onUpdate, async (image, result, combinedSignal) => {
-        const { image_id, kind, prompt, frame_size, svg_mode } = image;
-        if (kind === 'ai') {
+      return submitOrJoinImageFlight(images, wait, toolSignal, onUpdate, async (image, result, combinedSignal, current) => {
+        if (image.kind === 'ai') {
           const { image_id: _id, kind: _kind, regenerate: _regenerate, ...params } = image;
           const aiAppendix = String(aiPromptAppendix || '').trim();
           const finalPrompt = aiAppendix ? `${params.prompt}\n\n${aiAppendix}` : params.prompt;
-          const generated = await aiService.generateImage({ ...params, prompt: finalPrompt, signal: combinedSignal });
+          const generated = await aiService.generateImage({
+            ...params,
+            frame_size: current.frame_size,
+            prompt: finalPrompt,
+            signal: combinedSignal,
+          });
           combinedSignal.throwIfAborted();
           // 生图服务的本地路径和预览地址只供程序复制，不写入模型上下文。
           Object.assign(result, { status: 'success', asset_ref: saveImage(fs.readFileSync(generated.file_path), path.extname(generated.file_path)) });

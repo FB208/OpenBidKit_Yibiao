@@ -266,10 +266,52 @@ function normalizeImageRequestMode(imageConfig) {
   return imageConfig?.request_mode === 'normal' ? 'normal' : 'stream';
 }
 
-function normalizeOpenAICompatibleImageSize(imageConfig, requestSize) {
-  const requested = String(requestSize || '').trim();
+const FRAME_ASPECT_RATIOS = {
+  square: '1:1',
+  wide: '3:2',
+  tall: '3:4',
+  panorama: '16:9',
+};
+
+const FRAME_IMAGE_SIZES_BY_TIER = {
+  '1K': { square: '1024x1024', wide: '1248x832', tall: '864x1152', panorama: '1280x720' },
+  '2K': { square: '2048x2048', wide: '2496x1664', tall: '1728x2304', panorama: '2560x1440' },
+  '4K': { square: '2880x2880', wide: '3456x2304', tall: '2400x3200', panorama: '3840x2160' },
+};
+
+const AGNES_2_0_FRAME_SIZES = {
+  square: '1024x1024',
+  wide: '1024x768',
+  tall: '768x1024',
+  panorama: '1024x768',
+};
+
+const IMAGE_4K_CONFIG_SIZES = new Set(['4K', '3840x2160', '2160x3840']);
+const IMAGE_2K_CONFIG_SIZES = new Set(['2K', '3K', '2048x2048', '2048x1152']);
+
+// 根据用户在设置中配置的图片尺寸识别 1K / 2K / 4K 清晰度档位。
+function resolveConfiguredImageTier(configuredSize) {
+  if (IMAGE_4K_CONFIG_SIZES.has(configuredSize)) return '4K';
+  if (IMAGE_2K_CONFIG_SIZES.has(configuredSize)) return '2K';
+  return '1K';
+}
+
+// 按服务商、设置尺寸档位与正文画框比例映射兼容接口的 size 参数；无画框比例时保持设置值。
+function resolveOpenAICompatibleImageSize(provider, imageConfig, frameSize) {
   const configured = String(imageConfig?.image_size || '').trim();
-  return requested || configured || '1024x1024';
+  const hasFrame = Object.prototype.hasOwnProperty.call(FRAME_ASPECT_RATIOS, frameSize);
+  if (!hasFrame || provider === 'custom') {
+    return configured || '1024x1024';
+  }
+  if (provider === 'official') {
+    return FRAME_IMAGE_SIZES_BY_TIER['1K'][frameSize];
+  }
+  if (provider === 'agnes') {
+    const model = String(imageConfig?.model_name || '').trim();
+    if (model === 'agnes-image-2.0-flash') return AGNES_2_0_FRAME_SIZES[frameSize];
+    return configured || '1024x1024';
+  }
+  return FRAME_IMAGE_SIZES_BY_TIER[resolveConfiguredImageTier(configured)][frameSize];
 }
 
 const AGNES_IMAGE_2_0_SIZES = new Set(['1024x768', '1024x1024', '768x1024']);
@@ -277,10 +319,10 @@ const AGNES_IMAGE_2_1_SIZES = new Set(['1K', '2K', '3K', '4K']);
 const AGNES_IMAGE_RATIOS = new Set(['1:1', '3:4', '4:3', '16:9', '9:16', '2:3', '3:2', '21:9']);
 
 // 按服务商协议构造 OpenAI 兼容生图请求。
-function createOpenAICompatibleImageRequestBody(provider, imageConfig, prompt, requestSize) {
+function createOpenAICompatibleImageRequestBody(provider, imageConfig, prompt, frameSize) {
   const requestMode = normalizeImageRequestMode(imageConfig);
   const model = String(imageConfig?.model_name || '').trim();
-  const size = normalizeOpenAICompatibleImageSize(imageConfig, requestSize);
+  const size = resolveOpenAICompatibleImageSize(provider, imageConfig, frameSize);
 
   if (provider === 'official') {
     return {
@@ -324,8 +366,9 @@ function createOpenAICompatibleImageRequestBody(provider, imageConfig, prompt, r
     extra_body: { response_format: 'url' },
   };
   if (model === 'agnes-image-2.1-flash') {
-    const ratio = String(imageConfig?.image_ratio || '1:1').trim();
-    body.ratio = AGNES_IMAGE_RATIOS.has(ratio) ? ratio : '1:1';
+    const frameRatio = FRAME_ASPECT_RATIOS[frameSize];
+    const configuredRatio = String(imageConfig?.image_ratio || '1:1').trim();
+    body.ratio = frameRatio || (AGNES_IMAGE_RATIOS.has(configuredRatio) ? configuredRatio : '1:1');
   }
   return body;
 }
@@ -1531,13 +1574,18 @@ function getOpenAICompatibleImageFailureMessage(responseData, fallbackMessage) {
   return firstError?.message || fallbackMessage;
 }
 
-function createGoogleImageRequestBody(prompt, imageSize) {
+// 构造 Google Gemini 生图请求体，有正文画框比例时同步附带宽高比。
+function createGoogleImageRequestBody(prompt, imageSize, frameSize) {
   const generationConfig = {
     responseModalities: ['TEXT', 'IMAGE'],
   };
   const normalizedImageSize = String(imageSize || '').trim();
-  if (normalizedImageSize) {
-    generationConfig.imageConfig = { imageSize: normalizedImageSize };
+  const aspectRatio = FRAME_ASPECT_RATIOS[frameSize];
+  if (normalizedImageSize || aspectRatio) {
+    generationConfig.imageConfig = {
+      ...(normalizedImageSize ? { imageSize: normalizedImageSize } : {}),
+      ...(aspectRatio ? { aspectRatio } : {}),
+    };
   }
 
   return {
@@ -2083,7 +2131,7 @@ async function generateOpenAICompatibleImage(app, config, request, provider) {
     provider,
     imageConfig,
     normalizeImagePrompt(request),
-    request.size,
+    request.frame_size,
   );
   const baseUrl = requireBaseUrl(imageConfig.base_url, `${meta.label} Base URL 缺失，请重新选择服务商后保存配置`);
   let responseData = null;
@@ -2166,7 +2214,11 @@ async function generateGoogleImage(app, config, request) {
   const requestId = createRequestId();
   const logTitle = resolveAiLogTitle(request, request.title ? `AI生图-${request.title}` : 'AI生图');
   const requestMode = normalizeImageRequestMode(imageConfig);
-  const requestBody = createGoogleImageRequestBody(normalizeImagePrompt(request), normalizeGoogleImageSize(imageConfig));
+  const requestBody = createGoogleImageRequestBody(
+    normalizeImagePrompt(request),
+    normalizeGoogleImageSize(imageConfig),
+    request.frame_size,
+  );
   const baseUrl = requireBaseUrl(imageConfig.base_url, 'Google AI Studio Base URL 缺失，请重新选择服务商后保存配置');
   const url = createGoogleImageUrl(baseUrl, imageConfig.model_name, requestMode);
   let responseData = null;
@@ -2258,11 +2310,14 @@ function isValidComfyUIDimension(value) {
     && value % 8 === 0;
 }
 
-function resolveComfyUIImageSize(imageConfig, requestSize) {
-  const fallback = String(imageConfig?.image_size || '').trim() || '1024x1024';
-  const requested = String(requestSize || '').trim();
+// 按设置档位与正文画框比例解析 ComfyUI Latent 宽高；无画框比例时解析设置尺寸。
+function resolveComfyUIImageSize(imageConfig, frameSize) {
+  const configured = String(imageConfig?.image_size || '').trim();
+  const mapped = FRAME_ASPECT_RATIOS[frameSize]
+    ? FRAME_IMAGE_SIZES_BY_TIER[resolveConfiguredImageTier(configured)][frameSize]
+    : '';
   // 归一化常见写法：中文乘号 × / ✕、大写 X、内部空白
-  const raw = (requested || fallback).replace(/[×✕X]/g, 'x').replace(/\s+/g, '');
+  const raw = (mapped || configured || '1024x1024').replace(/[×✕X]/g, 'x').replace(/\s+/g, '');
   const direct = raw.match(/^(\d{1,5})x(\d{1,5})$/i);
   if (direct) {
     const width = Number(direct[1]);
@@ -2593,7 +2648,7 @@ async function runComfyUIImageGeneration(app, config, request, options = {}) {
   const baseUrl = requireBaseUrl(imageConfig.base_url, 'ComfyUI 服务地址缺失，请在设置中填写后保存配置');
   const overridePrompt = String(options.promptOverride || '').trim();
   const prompt = overridePrompt || normalizeImagePrompt(request);
-  const size = options.sizeOverride || resolveComfyUIImageSize(imageConfig, request.size);
+  const size = options.sizeOverride || resolveComfyUIImageSize(imageConfig, request.frame_size);
   const requestId = createRequestId();
   const logTitle = resolveAiLogTitle(request, request.title ? `AI生图-${request.title}` : 'AI生图');
   const logExtra = options.logExtra || {};

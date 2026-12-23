@@ -196,7 +196,7 @@ function buildGenerateStagePrompt(projectContext) {
   const imageStep = hasImages
     ? `3. **提取清单与批量配图**：
    - 调用 \`list-section-images\` 生成 \`程序清单/正文图片清单.json\` 并查看布局统计 summary；
-   - 阅读 \`规范/配图类型对照表.md\`，将待生成的新增图片写入 \`${taskFilePath('images')}\`（格式：\`{"images":[{"image_id":"清单标识","kind":"${imageKindList(kinds)}","prompt":"..."}]}\`；${kinds.includes('ai') ? 'AI 项必填匹配画框比例的具体像素 size（square 用 `"1024x1024"`、wide 用 `"1024x683"`、tall 用 `"768x1024"`、panorama 用 `"1024x576"`）与 style；' : ''}${sourceKinds.length ? `${sourceLabel} 项必填 frame_size${kinds.includes('svg') ? '，SVG 另必填 svg_mode（infographic/diagram/anatomy）' : ''}，prompt 写清完整准确数据与结构` : ''}${hasRestored ? '；清单中 `reused_original=true` 的原方案图片已就绪，直接跳过不写入配图任务' : ''}）；
+   - 阅读 \`规范/配图类型对照表.md\`，将待生成的新增图片写入 \`${taskFilePath('images')}\`（格式：\`{"images":[{"image_id":"清单标识","kind":"${imageKindList(kinds)}","prompt":"..."}]}\`；${kinds.includes('ai') ? 'AI 项必填 style（生图尺寸由程序按正文 figure 的 data-yb-size 自动匹配，不填 size）；' : ''}${sourceKinds.length ? `${sourceLabel} 项必填 frame_size${kinds.includes('svg') ? '，SVG 另必填 svg_mode（infographic/diagram/anatomy）' : ''}，prompt 写清完整准确数据与结构` : ''}${hasRestored ? '；清单中 `reused_original=true` 的原方案图片已就绪，直接跳过不写入配图任务' : ''}）；
    - 调用 \`generate-section-images\` 提交（图片较多时前几批可传 \`{"wait":false}\` 后台并发投递，末批传 \`{"wait":true}\` 统一汇合；若某图返回 \`stage="exhausted"\` 则更换为更简洁构图重绘最多 1 次）；
    - 全部配图汇合完成后再次调用 \`list-section-images\` 确认 \`missing_asset_count === 0\`。`
     : (hasRestored

@@ -25,26 +25,25 @@ const id = { type: 'string', minLength: 1 };
 const regenerate = { type: 'boolean' };
 const frameSize = { enum: ['square', 'wide', 'tall', 'panorama'] };
 const svgMode = { enum: SVG_MODES };
-const aiSize = { type: 'string', pattern: '\\S' };
 const aiStyle = { enum: Object.keys(AI_IMAGE_STYLES) };
 const list = (key, items) => ({ type: 'object', additionalProperties: false, required: [key], properties: { [key]: { type: 'array', minItems: 1, items } } });
 const object = (required, optional = {}) => ({
   type: 'object', additionalProperties: false, required: Object.keys(required), properties: { ...required, ...optional },
 });
-// kind 只接受已开启的生成方式，未开启方式的字段和条件不进入 Schema；HTML 必填 frame_size，SVG 必填 frame_size 与 svg_mode。
+// kind 只接受已开启的生成方式，未开启方式的字段和条件不进入 Schema；AI 必填 style，HTML 必填 frame_size，SVG 必填 frame_size 与 svg_mode。
 function buildImagesSchema(kinds) {
   const ai = kinds.includes('ai');
   const html = kinds.includes('html');
   const svg = kinds.includes('svg');
   const coding = html || svg;
   const conditions = [
-    ...(ai ? [{ if: { properties: { kind: { const: 'ai' } } }, then: { properties: { size: aiSize, style: aiStyle }, required: ['size', 'style'] } }] : []),
+    ...(ai ? [{ if: { properties: { kind: { const: 'ai' } } }, then: { properties: { style: aiStyle }, required: ['style'] } }] : []),
     ...(html ? [{ if: { properties: { kind: { const: 'html' } } }, then: { properties: { frame_size: frameSize }, required: ['frame_size'] } }] : []),
     ...(svg ? [{ if: { properties: { kind: { const: 'svg' } } }, then: { properties: { frame_size: frameSize, svg_mode: svgMode }, required: ['frame_size', 'svg_mode'] } }] : []),
   ];
   const imageItem = object({ image_id: id, kind: { enum: kinds }, prompt: { type: 'string', minLength: 1 } },
     {
-      ...(ai ? { size: aiSize, title: text, style: aiStyle } : {}),
+      ...(ai ? { title: text, style: aiStyle } : {}),
       ...(coding ? { frame_size: frameSize } : {}),
       ...(svg ? { svg_mode: svgMode } : {}),
       regenerate,

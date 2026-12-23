@@ -55,12 +55,25 @@ ${prompt}
 只返回完整的 HTML 文档（含 html、head、body），不要任何解释文字，不要 Markdown 代码围栏。`;
 }
 
-/** 把画框比例换成生图服务商能接受的 WxH，长边 1024，短边取 64 的整数倍。 */
-function buildImageSize(aspectWidth, aspectHeight) {
-  const round64 = (value) => Math.max(64, Math.round(value / 64) * 64);
-  return aspectWidth >= aspectHeight
-    ? `1024x${round64(1024 * aspectHeight / aspectWidth)}`
-    : `${round64(1024 * aspectWidth / aspectHeight)}x1024`;
+/** 将目标宽高比归入最接近的正文标准画框比例，交由生图服务按当前服务商统一映射尺寸。 */
+function resolveFigureFrameSize(aspectWidth, aspectHeight) {
+  const ratio = aspectWidth / aspectHeight;
+  const frames = [
+    ['tall', 3 / 4],
+    ['square', 1],
+    ['wide', 3 / 2],
+    ['panorama', 16 / 9],
+  ];
+  let best = 'wide';
+  let bestDistance = Infinity;
+  for (const [name, target] of frames) {
+    const distance = Math.abs(Math.log(ratio / target));
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = name;
+    }
+  }
+  return best;
 }
 
 function stripHtmlFence(value) {
@@ -172,8 +185,7 @@ function createDeveloperLayoutFigureService({ app, aiService, localImageRenderSe
       logTitle: `版面测试-AI生图-${id}`,
       prompt,
       style: 'isometric_illustration',
-      // 按画框比例下单，长边固定 1024；服务商不认这个尺寸时会退回它自己的配置值。
-      size: buildImageSize(aspectWidth, aspectHeight),
+      frame_size: resolveFigureFrameSize(aspectWidth, aspectHeight),
     });
     if (!generated?.file_path) throw new Error('生图模型未返回本地图片地址');
     const buffer = fs.readFileSync(generated.file_path);

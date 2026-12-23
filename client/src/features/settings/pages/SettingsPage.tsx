@@ -316,7 +316,7 @@ const imageProviderDefaults: ImageModelProfiles = {
     model_name: '',
     image_size: '1024x1024',
     image_watermark: false,
-    request_mode: 'stream',
+    request_mode: 'normal',
     concurrency_limit: DEFAULT_IMAGE_CONCURRENCY_LIMIT,
     status: 'untested',
     tested_at: '',
