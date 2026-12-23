@@ -1,36 +1,36 @@
 {
-  "version": "v2.36.2",
-  "name": "v2.36.2",
-  "body": "## 更新内容\n\n- 修复已有方案扩写必然失败的BUG (4cfa8549)\n- 装修readme (c66450e8)\n- 装修readme (5744bdf1)\n- 增加外部可访问的token消耗统计 (358cf29b)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.36.1...v2.36.2\n",
-  "released_at": "2026-12-23T15:03:31+08:00",
+  "version": "v2.36.3",
+  "name": "v2.36.3",
+  "body": "## 更新内容\n\n- 放开进度显示的20字限制，让报错显示全 (519d09db)\n- 修复火山方舟生图不支持特定尺寸的问题 (2a6963df)\n- 优化目录生成与投标模版分组负载均衡及跨章统稿速度，消除分类规则歧义与进度停滞 (bc39c986)\n- 目录生成agent的后续步骤，主动提出无关文件，防止agent跑偏，提高执行速度 (60dbe1c0)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.36.2...v2.36.3\n",
+  "released_at": "2026-12-23T22:10:04+08:00",
   "files": [
     {
-      "name": "Yibiao-2.36.2-mac-arm64.dmg",
-      "size": 315072021
+      "name": "Yibiao-2.36.3-mac-arm64.dmg",
+      "size": 315079243
     },
     {
-      "name": "Yibiao-2.36.2-mac-arm64.zip",
-      "size": 303827456
+      "name": "Yibiao-2.36.3-mac-arm64.zip",
+      "size": 303856286
     },
     {
-      "name": "Yibiao-2.36.2-mac-x64.dmg",
-      "size": 327693066
+      "name": "Yibiao-2.36.3-mac-x64.dmg",
+      "size": 327674987
     },
     {
-      "name": "Yibiao-2.36.2-mac-x64.zip",
-      "size": 316305373
+      "name": "Yibiao-2.36.3-mac-x64.zip",
+      "size": 316266807
     },
     {
-      "name": "Yibiao-2.36.2-win-x64.exe",
-      "size": 253409371
+      "name": "Yibiao-2.36.3-win-x64.exe",
+      "size": 253358965
     },
     {
-      "name": "Yibiao-2.36.2-win-x64.msi",
-      "size": 271798202
+      "name": "Yibiao-2.36.3-win-x64.msi",
+      "size": 271740858
     },
     {
-      "name": "Yibiao-2.36.2-win-x64.zip",
-      "size": 340793956
+      "name": "Yibiao-2.36.3-win-x64.zip",
+      "size": 340755264
     }
   ]
 }
