@@ -97,3 +97,35 @@ test('downloadPlugin: 写入失败时中止仍在进行的 HTTP 传输', async (
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('downloadPlugin: 响应头到达前写入失败时中止请求，并丢弃迟到的响应', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'yibiao-plugin-test-'));
+  const realGet = https.get;
+  const requests = [];
+  let deliver;
+  https.get = (url, cb) => {
+    const req = new PassThrough();
+    requests.push(req);
+    deliver = cb;
+    return req;
+  };
+  try {
+    pluginService.app = { getPath: () => tmp };
+    fs.mkdirSync(path.join(tmp, 'yibiao-plugins', 'plugin.zip'), { recursive: true });
+    await assert.rejects(
+      pluginService.downloadPlugin('https://example.com/releases/plugin.zip'),
+      (err) => err.code === 'EISDIR',
+    );
+    assert.equal(requests[0].destroyed, true);
+
+    const late = new PassThrough();
+    late.statusCode = 302;
+    late.headers = { location: 'https://example.com/elsewhere.zip' };
+    deliver(late);
+    assert.equal(late.destroyed, true);
+    assert.equal(requests.length, 1);
+  } finally {
+    https.get = realGet;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

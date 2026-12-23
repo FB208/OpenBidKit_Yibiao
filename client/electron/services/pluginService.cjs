@@ -325,16 +325,34 @@ class PluginService {
           // 文件可能根本没建出来，清理失败不应覆盖原始错误
         }
       };
+      let activeRequest = null;
       let activeResponse = null;
+      let failed = false;
       const fail = (err) => {
+        if (failed) return;
+        failed = true;
         // 写入失败后 pipe() 只会 unpipe 并暂停响应，不会关闭连接；这里主动销毁以中止传输
-        if (activeResponse && !activeResponse.destroyed) activeResponse.destroy();
+        // 响应头到达之前失败时还没有响应对象，需要销毁请求本身
+        if (activeResponse) activeResponse.destroy();
+        if (activeRequest) activeRequest.destroy();
         file.destroy();
         removePartial();
         reject(err);
       };
       // 磁盘满、无权限、路径被占用等写入错误；没有监听器时会变成未捕获异常拖垮主进程
       file.on('error', fail);
+
+      const get = (url, onResponse) => {
+        activeRequest = https.get(url, (res) => {
+          // 已经失败：迟到的响应不再写入，也不再跟随重定向
+          if (failed) {
+            res.destroy();
+            return;
+          }
+          onResponse(res);
+        });
+        activeRequest.on('error', fail);
+      };
 
       const save = (res) => {
         activeResponse = res;
@@ -346,14 +364,15 @@ class PluginService {
         });
       };
 
-      https.get(releaseUrl, (response) => {
+      get(releaseUrl, (response) => {
         if (response.statusCode === 302 || response.statusCode === 301) {
           // 处理重定向
-          https.get(response.headers.location, save).on('error', fail);
+          response.resume();
+          get(response.headers.location, save);
         } else {
           save(response);
         }
-      }).on('error', fail);
+      });
     });
   }
 
