@@ -1,11 +1,12 @@
 const fs = require('fs');
 const path = require('path');
-const https = require('https');
 const AdmZip = require('adm-zip');
+const { downloadFile } = require('../utils/downloadFile.cjs');
 const { createPluginContext } = require('./pluginContext.cjs');
 
 const PLUGIN_MARKET_URL = 'https://analytics.agnet.top/plugins';
 const PLUGIN_DOWNLOAD_URL = `${PLUGIN_MARKET_URL}/download`;
+const PLUGIN_MARKET_TIMEOUT_MS = 15000;
 const PLUGIN_STATE_FILE = 'plugin-states.json';
 
 /** 比较正式版版本号，返回值大于 0 表示前者版本更高。 */
@@ -61,7 +62,7 @@ class PluginService {
   }
 
   /**
-   * 初始化插件服务
+   * 初始化插件服务，准备插件目录并清理上次可能残留的安装暂存目录
    */
   async initialize(app, services) {
     this.app = app;
@@ -69,6 +70,7 @@ class PluginService {
     
     const pluginsDir = this.getPluginsDir();
     fs.mkdirSync(pluginsDir, { recursive: true });
+    fs.rmSync(this.getPluginsStagingDir(), { recursive: true, force: true });
     
     this.loadPluginStates();
     this.failedUpdates.clear();
@@ -89,6 +91,13 @@ class PluginService {
    */
   getPluginsDir() {
     return path.join(this.app.getPath('userData'), 'plugins');
+  }
+
+  /**
+   * 获取插件安装与更新的同分区暂存目录，保证 renameSync 原子替换不跨盘
+   */
+  getPluginsStagingDir() {
+    return path.join(this.app.getPath('userData'), 'plugins-staging');
   }
 
   /**
@@ -185,35 +194,27 @@ class PluginService {
   }
 
   /**
-   * 从服务器获取可用插件列表
+   * 从服务器获取可用插件列表（带 5 分钟内存缓存与请求超时）
    */
   async fetchAvailablePlugins() {
-    // 使用缓存，5分钟内不重复请求
     const now = Date.now();
     if (this.marketCache.length > 0 && now - this.marketCacheTime < 5 * 60 * 1000) {
       return this.marketCache;
     }
 
-    return new Promise((resolve, reject) => {
-      https.get(PLUGIN_MARKET_URL, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
-          try {
-            const json = JSON.parse(data);
-            if (json.code === 0 && json.plugins) {
-              this.marketCache = json.plugins;
-              this.marketCacheTime = now;
-              resolve(json.plugins);
-            } else {
-              reject(new Error('插件市场响应格式错误'));
-            }
-          } catch (error) {
-            reject(error);
-          }
-        });
-      }).on('error', reject);
+    const response = await fetch(PLUGIN_MARKET_URL, {
+      signal: AbortSignal.timeout(PLUGIN_MARKET_TIMEOUT_MS),
     });
+    if (!response.ok) {
+      throw new Error(`插件市场读取失败：HTTP ${response.status}`);
+    }
+    const json = await response.json();
+    if (json?.code !== 0 || !Array.isArray(json.plugins)) {
+      throw new Error(json?.message || '插件市场响应格式错误');
+    }
+    this.marketCache = json.plugins;
+    this.marketCacheTime = now;
+    return json.plugins;
   }
 
   /**
@@ -307,59 +308,25 @@ class PluginService {
   }
 
   /**
-   * 下载插件
+   * 下载插件安装包到系统临时目录
    */
   async downloadPlugin(releaseUrl) {
     const tempDir = path.join(this.app.getPath('temp'), 'yibiao-plugins');
-    fs.mkdirSync(tempDir, { recursive: true });
-    
-    const fileName = path.basename(new URL(releaseUrl).pathname);
+    const fileName = path.basename(new URL(releaseUrl).pathname) || 'plugin.zip';
     const zipPath = path.join(tempDir, fileName);
-    
-    return new Promise((resolve, reject) => {
-      const file = fs.createWriteStream(zipPath);
-      
-      https.get(releaseUrl, (response) => {
-        if (response.statusCode === 302 || response.statusCode === 301) {
-          // 处理重定向
-          https.get(response.headers.location, (redirectResponse) => {
-            redirectResponse.pipe(file);
-            file.on('finish', () => {
-              file.close();
-              resolve(zipPath);
-            });
-          }).on('error', (err) => {
-            fs.unlinkSync(zipPath);
-            reject(err);
-          });
-        } else {
-          response.pipe(file);
-          file.on('finish', () => {
-            file.close();
-            resolve(zipPath);
-          });
-        }
-      }).on('error', (err) => {
-        fs.unlinkSync(zipPath);
-        reject(err);
-      });
-    });
+    return downloadFile(releaseUrl, zipPath, { label: '插件安装包' });
   }
 
   /**
    * 静默记录一次成功的插件下载
    */
   recordPluginDownload(pluginId) {
-    const body = JSON.stringify({ id: pluginId });
-    const request = https.request(PLUGIN_DOWNLOAD_URL, {
+    fetch(PLUGIN_DOWNLOAD_URL, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(body),
-      },
-    }, (response) => response.resume());
-    request.on('error', () => {});
-    request.end(body);
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: pluginId }),
+      signal: AbortSignal.timeout(PLUGIN_MARKET_TIMEOUT_MS),
+    }).catch(() => undefined);
   }
 
   /**
@@ -375,65 +342,82 @@ class PluginService {
   }
 
   /**
-   * 安装插件
+   * 在线安装或覆盖升级插件：先下载并解压到暂存目录校验，通过后再停用和替换旧版本
    */
-  async installPlugin(pluginId, ownerToken) {
+  async installPlugin(pluginId, ownerToken, onStage) {
     const lock = this.acquirePluginOperation(pluginId, '安装', ownerToken);
+    let stagingDir = null;
     try {
-      // 从服务器获取插件信息
+      onStage?.('下载并校验新版本');
       const plugins = await this.fetchAvailablePlugins();
       const pluginInfo = plugins.find(p => p.id === pluginId);
-      
       if (!pluginInfo) {
         throw new Error('插件不存在');
       }
-      
-      // 下载插件
+
       console.log('[plugin-service] 下载插件:', pluginInfo.releaseUrl);
       const zipPath = await this.downloadPlugin(pluginInfo.releaseUrl);
-      
-      // 解压到插件目录
-      const pluginDir = path.join(this.getPluginsDir(), pluginId);
-      if (fs.existsSync(pluginDir)) {
-        fs.rmSync(pluginDir, { recursive: true, force: true });
+      const stagingRoot = this.getPluginsStagingDir();
+      fs.mkdirSync(stagingRoot, { recursive: true });
+      stagingDir = fs.mkdtempSync(path.join(stagingRoot, 'online-'));
+      try {
+        await this.extractPlugin(zipPath, stagingDir);
+      } finally {
+        fs.rmSync(zipPath, { force: true });
       }
-      
-      fs.mkdirSync(pluginDir, { recursive: true });
-      await this.extractPlugin(zipPath, pluginDir);
-      
-      // 清理临时文件
-      fs.unlinkSync(zipPath);
-      
-      // 读取 manifest
-      const manifest = this.readManifest(pluginDir);
+
+      const manifest = this.readManifest(stagingDir);
       if (!manifest) {
         throw new Error('插件 manifest.json 不存在或格式错误');
       }
-
       if (manifest.id !== pluginId) {
-        fs.rmSync(pluginDir, { recursive: true, force: true });
         throw new Error(`插件 manifest.id 与市场 ID 不一致：应为 ${pluginId}`);
       }
-      
-      // 保存状态
+      const hasMain = fs.existsSync(path.join(stagingDir, 'main.cjs'));
+
+      onStage?.('替换旧版本');
+      const pluginDir = path.join(this.getPluginsDir(), pluginId);
+      const previousManifest = this.readManifest(pluginDir);
+      const previousState = { ...(this.pluginStates[pluginId] || {}) };
+      const shouldRestoreEnabledState = Boolean(previousManifest) && previousState.enabled === true && hasMain;
+
+      if (this.plugins.has(pluginId)) {
+        await this.disablePlugin(pluginId);
+      }
+      this.clearPluginModuleCache(pluginDir);
+      if (fs.existsSync(pluginDir)) {
+        fs.rmSync(pluginDir, { recursive: true, force: true });
+      }
+
+      fs.renameSync(stagingDir, pluginDir);
+      stagingDir = null;
+
+      const nowIso = new Date().toISOString();
       this.pluginStates[pluginId] = {
+        ...previousState,
         installed: true,
         enabled: false,
         version: manifest.version,
-        installedAt: new Date().toISOString(),
+        installedAt: previousState.installedAt || nowIso,
+        ...(previousManifest ? { updatedAt: nowIso } : {}),
       };
       this.savePluginStates();
-
       this.recordPluginDownload(pluginId);
-      
-      // 清除更新失败标记
+
+      if (shouldRestoreEnabledState) {
+        onStage?.('恢复插件启用状态');
+        await this.enablePlugin(pluginId);
+      }
+
       this.failedUpdates.delete(pluginId);
-      
       console.log('[plugin-service] 插件安装成功:', pluginId);
     } catch (error) {
       console.error('[plugin-service] 安装插件失败:', error);
       throw error;
     } finally {
+      if (stagingDir && fs.existsSync(stagingDir)) {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+      }
       this.releasePluginOperation(pluginId, lock);
     }
   }
@@ -446,9 +430,9 @@ class PluginService {
       throw new Error('请选择 ZIP 格式的插件安装包');
     }
 
-    const tempRoot = path.join(this.app.getPath('temp'), 'yibiao-plugins');
-    fs.mkdirSync(tempRoot, { recursive: true });
-    let stagingDir = fs.mkdtempSync(path.join(tempRoot, 'offline-'));
+    const stagingRoot = this.getPluginsStagingDir();
+    fs.mkdirSync(stagingRoot, { recursive: true });
+    let stagingDir = fs.mkdtempSync(path.join(stagingRoot, 'offline-'));
 
     try {
       await this.extractPlugin(zipPath, stagingDir);
@@ -663,28 +647,18 @@ class PluginService {
   }
 
   /**
-   * 更新插件（删除重装）
+   * 在线更新插件：复用先下载校验后替换流程，下载失败保留原已安装插件
    */
   async updatePlugin(pluginId) {
     const lock = this.acquirePluginOperation(pluginId, '更新');
-    let stage = '读取插件状态';
+    let stage = '准备更新';
     this.updatingPlugins.add(pluginId);
     this.failedUpdates.delete(pluginId);
 
     try {
-      const wasEnabled = this.pluginStates[pluginId]?.enabled === true;
-
-      stage = '卸载旧版本';
-      await this.uninstallPlugin(pluginId, lock.token);
-
-      stage = '下载并安装新版本';
-      await this.installPlugin(pluginId, lock.token);
-
-      if (wasEnabled) {
-        stage = '恢复插件启用状态';
-        await this.enablePlugin(pluginId);
-      }
-
+      await this.installPlugin(pluginId, lock.token, (nextStage) => {
+        stage = nextStage;
+      });
       console.log('[plugin-service] 插件更新成功:', pluginId);
     } catch (error) {
       const message = error?.message || String(error);

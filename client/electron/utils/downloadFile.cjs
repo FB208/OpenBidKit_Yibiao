@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const https = require('node:https');
 const path = require('node:path');
+const { pipeline } = require('node:stream');
 
 const MAX_REDIRECTS = 5;
 
@@ -29,38 +30,68 @@ function downloadFile(url, destinationPath, options = {}, redirectCount = 0) {
 
     let settled = false;
     let tempPath = '';
+    let activeResponse = null;
+    let activeOutput = null;
+    let request = null;
+
+    const removeTempFile = () => {
+      if (!tempPath) return;
+      const target = tempPath;
+      tempPath = '';
+      try { fs.rmSync(target, { force: true }); } catch {}
+    };
+
     const fail = (error) => {
       if (settled) return;
       settled = true;
-      if (tempPath) {
-        try { fs.rmSync(tempPath, { force: true }); } catch {}
+      activeResponse?.destroy();
+      request?.destroy();
+      if (activeOutput && !activeOutput.closed) {
+        activeOutput.once('close', removeTempFile);
+        activeOutput.destroy();
+      } else {
+        removeTempFile();
       }
       reject(error);
     };
 
-    let request;
     try {
+      fs.mkdirSync(path.dirname(destinationPath), { recursive: true });
       request = requestModuleForUrl(parsedUrl).get(parsedUrl, { headers: { 'User-Agent': 'yibiao-client' } }, (response) => {
+        if (settled) {
+          response.destroy();
+          return;
+        }
+
         if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
-          response.resume();
+          response.destroy();
           if (redirectCount >= MAX_REDIRECTS) {
             fail(new Error(`${label}下载重定向次数过多`));
             return;
           }
-          downloadFile(new URL(response.headers.location, parsedUrl).toString(), destinationPath, options, redirectCount + 1)
+          let nextUrl;
+          try {
+            nextUrl = new URL(response.headers.location, parsedUrl).toString();
+          } catch (error) {
+            fail(error);
+            return;
+          }
+          settled = true;
+          downloadFile(nextUrl, destinationPath, options, redirectCount + 1)
             .then(resolve, reject);
           return;
         }
 
         if (response.statusCode < 200 || response.statusCode >= 300) {
-          response.resume();
+          response.destroy();
           fail(new Error(`${label}下载失败：${response.statusCode}`));
           return;
         }
 
-        fs.mkdirSync(path.dirname(destinationPath), { recursive: true });
+        activeResponse = response;
         tempPath = `${destinationPath}.${process.pid}.${Date.now()}.tmp`;
         const output = fs.createWriteStream(tempPath);
+        activeOutput = output;
         const total = Number(response.headers['content-length'] || expectedSize || 0);
         let downloaded = 0;
 
@@ -70,30 +101,29 @@ function downloadFile(url, destinationPath, options = {}, redirectCount = 0) {
             onProgress?.(Math.max(0, Math.min(100, (downloaded / total) * 100)));
           }
         });
-        response.on('error', fail);
-        output.on('error', fail);
-        output.on('finish', () => {
-          output.close(() => {
-            try {
-              fs.rmSync(destinationPath, { force: true });
-              fs.renameSync(tempPath, destinationPath);
-              tempPath = '';
-              if (expectedSize && fs.statSync(destinationPath).size !== expectedSize) {
-                throw new Error(options.incompleteMessage || `${label}下载不完整，请重试`);
-              }
-              onProgress?.(100);
-              settled = true;
-              resolve(destinationPath);
-            } catch (error) {
-              if (!tempPath) {
-                try { fs.rmSync(destinationPath, { force: true }); } catch {}
-              }
-              fail(error);
-            }
-          });
-        });
 
-        response.pipe(output);
+        pipeline(response, output, (pipelineError) => {
+          if (pipelineError) {
+            fail(pipelineError);
+            return;
+          }
+          if (settled) return;
+
+          try {
+            fs.rmSync(destinationPath, { force: true });
+            fs.renameSync(tempPath, destinationPath);
+            tempPath = '';
+            if (expectedSize && fs.statSync(destinationPath).size !== expectedSize) {
+              fs.rmSync(destinationPath, { force: true });
+              throw new Error(options.incompleteMessage || `${label}下载不完整，请重试`);
+            }
+            onProgress?.(100);
+            settled = true;
+            resolve(destinationPath);
+          } catch (error) {
+            fail(error);
+          }
+        });
       });
     } catch (error) {
       fail(error);
