@@ -76,7 +76,7 @@ static class TemplateHeadings
         return result;
     }
 
-    /// <summary>按目录标题认定标题段：去掉要去掉的文字后，开头几个非空顶层段落中评分最高且不低于 60 的一段。</summary>
+    /// <summary>按目录标题认定标题段：去掉要去掉的文字后，开头几个非空顶层段落中非句号结尾说明句、评分最高且不低于 60 的一段。</summary>
     public static TemplateParagraphEntry? FindDefault(
         TemplateFieldCandidateFile scan,
         TemplateChapterRange chapter,
@@ -87,6 +87,7 @@ static class TemplateHeadings
             .Select(entry => (Entry: entry, Text: RemainingText(entry, removals)))
             .Where(item => item.Text.Length > 0)
             .Take(CheckParagraphCount)
+            .Where(item => !IsSentenceParagraph(item.Entry.Text) && !IsSentenceParagraph(item.Text))
             .Select((item, index) => (item.Entry, Index: index, Score: ExtractChaptersAction.ScoreTitle(
                 chapter.Title,
                 WordWorkspace.CreateBlock(item.Entry.Paragraph, "", "", index) with { Text = item.Text })))
@@ -95,6 +96,12 @@ static class TemplateHeadings
             .ThenBy(item => item.Index)
             .Select(item => item.Entry)
             .FirstOrDefault();
+    }
+
+    static bool IsSentenceParagraph(string text)
+    {
+        var trimmed = text.AsSpan().TrimEnd();
+        return trimmed.Length > 0 && trimmed[^1] is '。' or '；';
     }
 
     /// <summary>段落去掉 Agent 要去掉的文字后的规范化文字。</summary>

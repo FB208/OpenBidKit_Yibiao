@@ -938,4 +938,69 @@ test('目录阶段提示词一致性与多行版头封面标题核对：leaf_adj
   }, structure, 'outline.json');
   assert.equal(wrongRangeIssues.length, 1);
   assert.match(wrongRangeIssues[0].message, /与位置 1 起的原文不符/);
+
+  // 4. 仅有“附件2”与带句号长说明句、无正式短标题的条目：直接照抄整句说明被拦截，基于原文核心词提炼简明标题通过，无关标题仍拦截。
+  const longNoteStructure = {
+    multipleSources: false,
+    units: new Map([
+      ['tender.docx', {
+        kind: 'blocks',
+        min: 0,
+        end: 60,
+        entries: [
+          { position: 10, text: '附件2' },
+          { position: 11, text: '本项目招标文件第一部分“供应商实质性资格要求”中要求提供的相应材料和投标人若为中小微企业/残疾人福利性单位/监狱企业出具的声明函或证明文件。' },
+          { position: 15, text: '附件2-1' },
+          { position: 16, text: '营业执照（或其他）' },
+          { position: 30, text: '附件2-7' },
+          { position: 31, text: '本项目 “供应商实质性资格要求”中要求提供的其他证明材料。' },
+        ],
+      }],
+    ]),
+  };
+  const copiedLongIssues = validateFormatOutline({
+    basis: FORMAT_TEMPLATE_BASIS,
+    format_scope: [{ start: 10, end: 50 }],
+    outline: [{
+      id: null,
+      title: '本项目招标文件第一部分“供应商实质性资格要求”中要求提供的相应材料和投标人若为中小微企业/残疾人福利性单位/监狱企业出具的声明函或证明文件',
+      description: '资格证明材料',
+      source: { start: 10, end: 50 },
+      children: [
+        { id: null, title: '营业执照（或其他）', description: '营业执照', content_mode: 'template-fill', source: { start: 15, end: 30 } },
+        { id: null, title: '本项目 “供应商实质性资格要求”中要求提供的其他证明材料。', description: '其他证明', content_mode: 'template-fill', source: { start: 30, end: 50 } },
+      ],
+    }],
+  }, longNoteStructure, 'outline.json');
+  assert.equal(copiedLongIssues.length, 2, '父章节与子章节直接把说明长句当标题均须拦截');
+  assert.ok(copiedLongIssues.every((issue) => /说明长句直接当作了目录标题/.test(issue.message)));
+
+  const condensedValidIssues = validateFormatOutline({
+    basis: FORMAT_TEMPLATE_BASIS,
+    format_scope: [{ start: 10, end: 50 }],
+    outline: [{
+      id: null,
+      title: '供应商实质性资格证明材料及声明函',
+      description: '本项目招标文件第一部分“供应商实质性资格要求”中要求提供的相应材料及声明函',
+      source: { start: 10, end: 50 },
+      children: [
+        { id: null, title: '营业执照（或其他）', description: '营业执照', content_mode: 'template-fill', source: { start: 15, end: 30 } },
+        { id: null, title: '其他实质性资格证明材料', description: '其他资格证明材料', content_mode: 'template-fill', source: { start: 30, end: 50 } },
+      ],
+    }],
+  }, longNoteStructure, 'outline.json');
+  assert.deepEqual(condensedValidIssues, []);
+
+  const unrelatedShortIssues = validateFormatOutline({
+    basis: FORMAT_TEMPLATE_BASIS,
+    format_scope: [{ start: 10, end: 50 }],
+    outline: [{
+      id: null,
+      title: '售后服务网点及备品备件清单',
+      description: '无关标题',
+      content_mode: 'template-fill',
+      source: { start: 10, end: 50 },
+    }],
+  }, longNoteStructure, 'outline.json');
+  assert.equal(unrelatedShortIssues.length, 1);
 });

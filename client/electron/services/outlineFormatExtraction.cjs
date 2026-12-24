@@ -158,7 +158,9 @@ ${structureDescriptions.map((item) => `- ${item}`).join('\n')}
 第二步（basis=${FORMAT_TEMPLATE_BASIS}）：按格式章节提取目录。
 1. 格式章节自身列出的每一个文件或格式条目对应一个节点，按原文顺序排列。格式章节的顶层条目作为一级目录；只有格式章节本身把若干条目归在某个上级条目之下时，才按原文层级生成子目录，不得自行归类或增加层级。
 2. 不合并、不拆分、不新增、不删除条目。招标文件其他位置对材料的统称不另建节点，它们指的就是格式章节中对应的文件。
-3. title 取原文中该条目的标题，只去掉序号、附件编号、章节编号等前缀和仅表示格式或样式的标注，其余文字原样保留，不改写、不补充、不概括。
+3. title 提取规则：
+   - 原文有正式短标题的条目（如“附件1”下有“投标书”），title 取该正式标题，只去掉序号、附件编号、章节编号等前缀和仅表示格式或样式的标注，其余文字原样保留，不改写、不补充、不概括；
+   - 原文无正式短标题，仅给出独立编号（如“附件2”“附件2-7”“格式三”）且紧跟一整句带句号或超过 25 字的材料要求/填写说明句时，**严禁把整段说明长句直接抄作 title**！应将该完整说明句放入 description，并仅使用该段说明中的原文核心词将 title 提炼为 **20 字以内、不带句号的简明目录标题**（例如将“本项目招标文件第一部分‘供应商实质性资格要求’中要求提供的相应材料和……声明函或证明文件。”提炼为“供应商实质性资格证明材料及声明函”）。
 4. 原文只给出标题、要求投标人自行编写内容的条目，同样作为节点。
 5. 只在中标后、签订合同或履约验收时使用、投标阶段不需要提交的条目也要列出，并设置 post_award=true；其他节点不填写 post_award。
 6. 位置规则：start 为起始位置；end 为结束位置之后的第一个位置，不包含在范围内。format_scope 的各段合起来覆盖整个格式章节。每个节点必须填写 source：若原文中该条目标题前紧邻独立成段的附件号、格式编号、表单编号或封面顶部的正副本/编号标注（如单独一行的“附件1”“格式二”“附件2-5（2）”“正本（副本）”），该前置标注段落属于本条目开头，start 从该段落所在位置起算，否则取该条目标题所在位置；end 为同一段内下一个同级条目的起始位置，最后一个条目取父节点或该段的 end。每个一级目录必须完整位于 format_scope 的某一段内，一级目录按 format_scope 的段落顺序排列；子节点必须与父节点位于同一份文件且范围位于父节点内，同级节点按位置递增且不重叠。${sourceInstruction}
@@ -173,6 +175,40 @@ ${structureDescriptions.map((item) => `- ${item}`).join('\n')}
 3. description 简要说明该文件的用途。
 4. 结构示例（只示意字段，标题、层级和数量以原文为准）：{"basis":"${FORMAT_TEMPLATE_BASIS}","format_scope":[{"start":120,"end":480}],"outline":[{"id":null,"title":"原文条目标题","description":"用途说明","content_mode":"template-fill","source":{"start":121,"end":160}},{"id":null,"title":"施工组织设计","description":"技术方案及工程附表","source":{"start":160,"end":320},"children":[{"id":null,"title":"施工组织设计","description":"施工组织设计正文","content_mode":"ai-generate","source":{"start":160,"end":185}},{"id":null,"title":"拟投入本工程的主要施工设备表","description":"主要施工机械设备配置表","content_mode":"engineering-appendix","source":{"start":185,"end":220}}]}]}
 5. ${outputFile} 必须是纯 JSON，不包含 Markdown 代码块或解释文字。程序已预置 Schema，可用 json-validation 自查，只传 file_path；本阶段结束后程序会校验结构，并逐项核对 source 位置与原文标题，不通过会退回问题清单继续修复。`;
+}
+
+// 核对格式条目 title 与起始范围原文：拦截说明长句直接充当标题，常规短标题逐字匹配，仅含编号+长说明句的条目允许基于原文核心词提炼简明标题。
+function verifyFormatEntryTitle(rawTitle, units, rangeStart, strictMessage = true) {
+  const trimmed = String(rawTitle || '').trim();
+  const charLen = Array.from(trimmed).length;
+  const title = normalizeTitleText(trimmed);
+  const haystack = normalizeTitleText(units.map((entry) => entry.text).join(''));
+  const copiedLongSentence = /[。！？；]$/.test(trimmed)
+    || (charLen > 28 && units.some((u) => /[。；]/.test(u.text) && normalizeTitleText(u.text).includes(title)));
+  if (copiedLongSentence) {
+    return `「${rawTitle}」把原文说明长句直接当作了目录标题；该条目原文仅有编号与说明句、无正式短标题，请将完整说明句放入 description，并用该段原文核心词将 title 提炼为 20 字以内、不带句号的简明目录标题。`;
+  }
+  if (title && haystack.includes(title)) return null;
+
+  const hasLongExplanation = units.some((u) => /[。；]/.test(u.text) || Array.from(normalizeTitleText(u.text)).length > 22);
+  if (hasLongExplanation && title && charLen >= 4 && charLen <= 24) {
+    const titleChars = Array.from(title);
+    const haystackChars = new Set(Array.from(haystack));
+    const charHits = titleChars.filter((ch) => haystackChars.has(ch)).length;
+    const bigrams = titleChars.length > 1
+      ? titleChars.slice(0, -1).map((ch, idx) => ch + titleChars[idx + 1])
+      : titleChars;
+    const bigramHits = bigrams.filter((bg) => haystack.includes(bg)).length;
+    if (charHits / titleChars.length >= 0.8 && bigramHits / bigrams.length >= 0.5) {
+      return null;
+    }
+  }
+
+  const excerpt = units.map((entry) => `${entry.position} ${truncateText(entry.text)}`).join('；') || '（该范围内没有文字）';
+  if (!strictMessage) {
+    return `「${rawTitle}」与位置 ${rangeStart} 起的原文不符，该位置开始的原文为：${excerpt}`;
+  }
+  return `「${rawTitle}」与位置 ${rangeStart} 起的原文不符，该位置开始的原文为：${excerpt}。有正式短标题的条目只能去掉序号、编号前缀和格式标注，其余照抄原文；仅有编号+长说明句、无正式短标题的条目，请仅用该段原文核心词提炼 20 字以内的简明标题（完整说明放入 description）；位置有误时请把 source.start 改为该条目起始位置（标题前紧邻独立成段的附件号、格式编号、表单编号或封面顶部的正副本/编号标注时从该段落起算，否则取标题所在位置）。`;
 }
 
 /** 核对格式章节目录的原文位置与标题；返回统一提交报告的 blocking 问题。 */
@@ -245,11 +281,8 @@ function validateFormatOutline(generated, structure, file) {
     const units = range.unit.entries
       .filter((entry) => entry.position >= range.start && entry.position < range.end)
       .slice(0, TITLE_CHECK_UNIT_COUNT);
-    const title = normalizeTitleText(item.title);
-    const haystack = normalizeTitleText(units.map((entry) => entry.text).join(''));
-    if (title && haystack.includes(title)) return;
-    const excerpt = units.map((entry) => `${entry.position} ${truncateText(entry.text)}`).join('；') || '（该范围内没有文字）';
-    addIssue(`${path}/title`, `「${item.title}」与位置 ${range.start} 起的原文不符，该位置开始的原文为：${excerpt}。title 只能去掉序号、编号前缀和格式标注，其余照抄原文，不得改写、合并或补充；位置有误时请把 source.start 改为该条目起始位置（标题前紧邻独立成段的附件号、格式编号、表单编号或封面顶部的正副本/编号标注时从该段落起算，否则取标题所在位置）。`);
+    const message = verifyFormatEntryTitle(item.title, units, range.start, true);
+    if (message) addIssue(`${path}/title`, message);
   };
 
   // 节点须位于上级范围内：一级目录的上级是 format_scope 的各段，并按段落顺序排列；子目录的上级是父节点。
@@ -323,12 +356,8 @@ function validateAttachedNodeSources(items, structure, file) {
             const units = unit.entries
               .filter((entry) => entry.position >= start && entry.position < end)
               .slice(0, TITLE_CHECK_UNIT_COUNT);
-            const title = normalizeTitleText(item.title);
-            const haystack = normalizeTitleText(units.map((entry) => entry.text).join(''));
-            if (!title || !haystack.includes(title)) {
-              const excerpt = units.map((entry) => `${entry.position} ${truncateText(entry.text)}`).join('；') || '（该范围内没有文字）';
-              addIssue(`${nodePath}/title`, `${label}与位置 ${start} 起的原文不符，该位置开始的原文为：${excerpt}`);
-            }
+            const message = verifyFormatEntryTitle(item.title, units, start, false);
+            if (message) addIssue(`${nodePath}/title`, message);
           }
         }
       }

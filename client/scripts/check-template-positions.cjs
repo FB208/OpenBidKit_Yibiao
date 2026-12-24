@@ -282,6 +282,15 @@ test('标题段：指定其他段落、写 null 表示没有标题段；默认�
     sectPr(),
   ].join(''), [{ id: 'h1', title: '承诺书', auto_fill: true, start_block: 0, end_block: 2 }]);
   assert.match(plain.text, /^【章节 h1：承诺书】默认标题段：无$/m, '正文段落不当作标题');
+
+  const leadingNotes = await scanFile('heading-notes-source', [
+    para('第一条填写说明。'),
+    para('第二条填写说明。'),
+    para('第三条填写说明。'),
+    para('承诺书'),
+    sectPr(),
+  ].join(''), [{ id: 'h2', title: '承诺书', auto_fill: true, start_block: 0, end_block: 4 }]);
+  assert.match(leadingNotes.text, /^【章节 h2：承诺书】默认标题段：无$/m, '排除句号说明句后不越过章首前 3 段把后文小标题误认作章标题');
 });
 
 // 规则和页码表：Agent 按全部行逐行决定原地填写（from）、照某行新增（like）或整表重建；新增行落在所照行所在的分段。
