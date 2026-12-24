@@ -1364,6 +1364,7 @@ function ContentEditPage({
                         <button
                           type="button"
                           className="content-toc-row"
+                          title={entry.displayTitle}
                           onClick={() => selectOutlineItemById(entry.id)}
                         >
                           <span className="content-toc-title">{entry.displayTitle}</span>
