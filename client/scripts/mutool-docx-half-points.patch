@@ -1,3 +1,18 @@
+--- a/thirdparty/extract/src/astring.c
++++ b/thirdparty/extract/src/astring.c
+@@ -143,7 +143,11 @@
+ 	else if (xml)
+ 	{
+ 		char	buffer[32];
+-		if (c < 32 && (c != 0x9 && c != 0xa && c != 0xd))
++		/* 按 XML 1.0 合法字符集白名单过滤，避免输出 0xFFFE/0xFFFF 等非法字符实体。 */
++		if (!(c == 0x9 || c == 0xa || c == 0xd ||
++			(c >= 0x20 && c <= 0xd7ff) ||
++			(c >= 0xe000 && c <= 0xfffd) ||
++			(c >= 0x10000 && c <= 0x10ffff)))
+ 		{
+ 			/* Illegal xml character; see
+ 			https://www.w3.org/TR/xml/#charsets. We replace with
 --- a/thirdparty/extract/src/docx.c
 +++ b/thirdparty/extract/src/docx.c
 @@ -60,14 +60,14 @@
