@@ -86,13 +86,52 @@ function writeProducedFact(sessionWorkspaceDir, factKey, factValue) {
   return filePath;
 }
 
-// 解析并校验非负金额（元）转为整数分。
-function parseNonNegativeCents(raw, label) {
+// 解析非负十进制数字或数字字符串为精确十进制尾数与小数位数（避免 IEEE-754 二进制浮点乘法尾差）。
+function parseNonNegativeDecimal(raw, label) {
   const num = Number(raw);
   if (!Number.isFinite(num) || num < 0) {
     throw new Error(`${label} 必须为非负数字，实际收到：${raw}`);
   }
-  return Math.round(num * 100);
+  const text = typeof raw === 'number' ? String(raw) : String(raw).trim();
+  const match = /^\+?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(text);
+  if (!match) {
+    throw new Error(`${label} 必须为有效的十进制非负数字，实际收到：${raw}`);
+  }
+  const intPart = match[1] || '0';
+  const fracPart = match[2] ?? match[3] ?? '';
+  const exp = match[4] ? Number.parseInt(match[4], 10) : 0;
+  const digits = (`${intPart}${fracPart}`).replace(/^0+(?=\d)/, '') || '0';
+  const rawScale = fracPart.length - exp;
+  if (rawScale <= 0) {
+    return { mantissa: BigInt(digits) * (10n ** BigInt(-rawScale)), scale: 0, num };
+  }
+  return { mantissa: BigInt(digits), scale: rawScale, num };
+}
+
+// 按十进制标准四舍五入（half-up）将放大后的非负 BigInt 还原为整数。
+function roundScaledBigInt(numerator, scale) {
+  if (scale <= 0) {
+    return Number(numerator * (10n ** BigInt(-scale)));
+  }
+  const denom = 10n ** BigInt(scale);
+  return Number((numerator + denom / 2n) / denom);
+}
+
+// 将整数分基数与若干十进制精确因子相乘，按十进制标准四舍五入返回整数分。
+function multiplyCentsByDecimals(baseCents, decimals) {
+  let numerator = BigInt(baseCents);
+  let totalScale = 0;
+  for (const dec of decimals) {
+    numerator *= dec.mantissa;
+    totalScale += dec.scale;
+  }
+  return roundScaledBigInt(numerator, totalScale);
+}
+
+// 解析并校验非负金额（元）按十进制精确四舍五入转为整数分。
+function parseNonNegativeCents(raw, label) {
+  const dec = parseNonNegativeDecimal(raw, label);
+  return roundScaledBigInt(dec.mantissa, dec.scale - 2);
 }
 
 // 计算单条分部分项或单价措施清单行（含综合单价分析表尾差精确平差）。
@@ -104,13 +143,11 @@ function computeBoqLineItem(item, index, groupLabel) {
   if (!code || !name || !unit) {
     throw new Error(`${label} 缺少必填的 code、name 或 unit`);
   }
-  const quantity = Number(item?.quantity);
-  if (!Number.isFinite(quantity) || quantity < 0) {
-    throw new Error(`${label} 的 quantity 必须为非负数值`);
-  }
+  const quantityDec = parseNonNegativeDecimal(item?.quantity, `${label} 的 quantity`);
+  const quantity = quantityDec.num;
   const unitPriceRaw = item?.unit_price_yuan ?? item?.unit_price;
   const unitPriceCents = parseNonNegativeCents(unitPriceRaw, `${label} 的综合单价`);
-  const lineTotalCents = Math.round(quantity * unitPriceCents);
+  const lineTotalCents = multiplyCentsByDecimals(unitPriceCents, [quantityDec]);
 
   let costBreakdown;
   if (item?.cost_breakdown && typeof item.cost_breakdown === 'object') {
@@ -150,13 +187,166 @@ function computeBoqLineItem(item, index, groupLabel) {
 }
 
 // 定位计价入参文件（优先从共享 contentBodyDir 读取，兼容会话工作区相对路径）。
-function resolveBoqInputFilePath(inputFile, contentBodyDir, sessionWorkspaceDir) {
-  const rel = String(inputFile || '专项数据/priced-boq-input.json').replace(/^content-body[\\/]/, '');
+function resolveBoqInputFilePath(inputFile, contentBodyDir, sessionWorkspaceDir, defaultRel = '专项数据/priced-boq-input.json') {
+  const rel = String(inputFile || defaultRel).replace(/^content-body[\\/]/, '');
   const primary = path.join(contentBodyDir, rel);
   if (fs.existsSync(primary)) return primary;
   const secondary = path.join(sessionWorkspaceDir, rel);
   if (fs.existsSync(secondary)) return secondary;
-  throw new Error(`未找到工程量清单计价输入文件：${rel}（请先写入 专项数据/priced-boq-input.json）`);
+  throw new Error(`未找到计价输入文件：${rel}（请先写入 ${defaultRel}）`);
+}
+
+// 按整数分精确计算政府采购货物/服务/信息化分项报价表并核验采购预算上限。
+function calculatePriceSchedule(params, { targetBodyDir, targetSessionDir }) {
+  const inputPath = resolveBoqInputFilePath(
+    params.input_file,
+    targetBodyDir,
+    targetSessionDir,
+    '专项数据/itemized-pricing-input.json',
+  );
+  const rawInput = JSON.parse(fs.readFileSync(inputPath, 'utf8').replace(/^\uFEFF/, ''));
+  const projectName = String(rawInput.project_name || '').trim();
+  if (!projectName) throw new Error('itemized-pricing-input.json 缺少非空的 project_name');
+
+  const maxLimitRaw = params.max_bid_limit_yuan !== undefined
+    ? params.max_bid_limit_yuan
+    : (rawInput.max_bid_limit_yuan !== undefined ? rawInput.max_bid_limit_yuan : rawInput.max_bid_limit);
+  const maxLimitDec = maxLimitRaw === undefined || maxLimitRaw === null
+    ? null
+    : parseNonNegativeDecimal(maxLimitRaw, 'max_bid_limit_yuan');
+  const maxLimitYuan = maxLimitDec ? maxLimitDec.num : null;
+  if (maxLimitYuan !== null && maxLimitYuan <= 0) {
+    throw new Error(`max_bid_limit_yuan 必须为正数或 null，实际收到：${maxLimitRaw}`);
+  }
+
+  if (!Array.isArray(rawInput.items) || rawInput.items.length === 0) {
+    throw new Error('itemized-pricing-input.json 的 items 至少应包含 1 条分项报价明细');
+  }
+
+  const categoryAccumulator = new Map();
+  const computedItems = rawInput.items.map((item, idx) => {
+    const seq = String(item?.seq ?? (idx + 1)).trim() || String(idx + 1);
+    const label = `分项报价第 ${idx + 1} 项（序号 ${seq} ${item?.name || ''}）`;
+    const name = String(item?.name || '').trim();
+    const unit = String(item?.unit || '').trim();
+    if (!name || !unit) {
+      throw new Error(`${label} 缺少必填的 name 或 unit`);
+    }
+    const quantityDec = parseNonNegativeDecimal(item?.quantity, `${label} 的 quantity`);
+    const quantity = quantityDec.num;
+    const periodRaw = item?.period_multiplier === undefined || item?.period_multiplier === null
+      ? 1
+      : item.period_multiplier;
+    const periodDec = parseNonNegativeDecimal(periodRaw, `${label} 的 period_multiplier`);
+    const periodMultiplier = periodDec.num;
+    const unitPriceRaw = item?.unit_price_yuan ?? item?.unit_price ?? 0;
+    const unitPriceCents = parseNonNegativeCents(unitPriceRaw, `${label} 的单价`);
+    const lineTotalCents = multiplyCentsByDecimals(unitPriceCents, [quantityDec, periodDec]);
+    const category = item?.category !== undefined ? String(item.category || '').trim() : '';
+
+    if (category) {
+      const prev = categoryAccumulator.get(category) || { item_count: 0, subtotal_cents: 0 };
+      categoryAccumulator.set(category, {
+        item_count: prev.item_count + 1,
+        subtotal_cents: prev.subtotal_cents + lineTotalCents,
+      });
+    }
+
+    return {
+      seq,
+      ...(category ? { category } : {}),
+      name,
+      ...(item?.brand !== undefined ? { brand: String(item.brand || '').trim() } : {}),
+      ...(item?.model !== undefined ? { model: String(item.model || '').trim() } : {}),
+      ...(item?.manufacturer !== undefined ? { manufacturer: String(item.manufacturer || '').trim() } : {}),
+      ...(item?.origin !== undefined ? { origin: String(item.origin || '').trim() } : {}),
+      ...(item?.product_attribute !== undefined ? { product_attribute: String(item.product_attribute || '').trim() } : {}),
+      unit,
+      quantity,
+      period_multiplier: periodMultiplier,
+      unit_price: centsToYuanString(unitPriceCents),
+      line_total: centsToYuanString(lineTotalCents),
+      line_total_cents: lineTotalCents,
+      ...(item?.remark !== undefined ? { remark: String(item.remark || '').trim() } : {}),
+    };
+  });
+
+  const bidTotalCents = computedItems.reduce((sum, row) => sum + row.line_total_cents, 0);
+  if (bidTotalCents <= 0) {
+    throw new Error('计算出的含税投标总价必须大于 0 元，请检查分项单价与采购数量');
+  }
+
+  if (maxLimitDec !== null) {
+    const maxLimitCents = roundScaledBigInt(maxLimitDec.mantissa, maxLimitDec.scale - 2);
+    if (bidTotalCents > maxLimitCents) {
+      const exceedYuan = centsToYuanString(bidTotalCents - maxLimitCents);
+      const suggestedFactor = ((maxLimitCents * 0.95) / bidTotalCents).toFixed(4);
+      const err = new Error(
+        `分项报价汇总投标总价 ${centsToYuanString(bidTotalCents)} 元超出采购预算/最高限价 ${centsToYuanString(maxLimitCents)} 元（超出 ${exceedYuan} 元）。请按建议调减系数约 ${suggestedFactor} 下调各分项单价（保持采购数量与品目不变）后重新调用 boq-price-calculator。`,
+      );
+      err.code = 'BOQ_EXCEEDS_MAX_BID_LIMIT';
+      err.details = {
+        bid_total: centsToYuanString(bidTotalCents),
+        max_bid_limit: centsToYuanString(maxLimitCents),
+        exceed_amount: exceedYuan,
+        suggested_scale_factor: Number(suggestedFactor),
+      };
+      throw err;
+    }
+  }
+
+  const bidTotalStr = centsToYuanString(bidTotalCents);
+  const bidTotalUppercase = toChineseAmount(bidTotalStr);
+  if (!bidTotalUppercase) {
+    throw new Error(`无法将投标总价 ${bidTotalStr} 换算为人民币中文大写`);
+  }
+
+  const categorySubtotals = [...categoryAccumulator.entries()].map(([category, acc]) => ({
+    category,
+    item_count: acc.item_count,
+    subtotal: centsToYuanString(acc.subtotal_cents),
+    subtotal_cents: acc.subtotal_cents,
+  }));
+
+  const computed = {
+    project_name: projectName,
+    ...(rawInput.project_code !== undefined ? { project_code: String(rawInput.project_code || '').trim() } : {}),
+    ...(rawInput.package_number !== undefined ? { package_number: String(rawInput.package_number || '').trim() } : {}),
+    max_bid_limit_yuan: maxLimitYuan,
+    items: computedItems,
+    category_subtotals: categorySubtotals,
+    summary: {
+      item_count: computedItems.length,
+      bid_total: bidTotalStr,
+      bid_total_cents: bidTotalCents,
+      bid_total_uppercase: bidTotalUppercase,
+    },
+    updated_at: new Date().toISOString(),
+  };
+
+  const computedRelPath = '专项数据/itemized-pricing-computed.json';
+  writeJsonAtomic(path.join(targetBodyDir, computedRelPath), computed);
+  if (targetSessionDir !== targetBodyDir) {
+    writeJsonAtomic(path.join(targetSessionDir, computedRelPath), computed);
+  }
+
+  const fact = {
+    status: 'ready',
+    cents: bidTotalCents,
+    value: bidTotalStr,
+    uppercase: bidTotalUppercase,
+    source: 'generated',
+  };
+  writeProducedFact(targetSessionDir, 'bid_total_amount', fact);
+
+  return {
+    mode: 'calculate_price_schedule',
+    within_limit: true,
+    computed_file: computedRelPath,
+    summary: computed.summary,
+    category_subtotals: categorySubtotals,
+    bid_total_amount: fact,
+  };
 }
 
 // 执行清单计价、已上传总价标准化或占位事实输出。
@@ -182,14 +372,14 @@ function executeBoqPriceCalculation(params = {}, { contentBodyDir, sessionWorksp
     if (!Number.isFinite(totalNum) || totalNum <= 0) {
       throw new Error('normalize_uploaded_total 模式必须提供大于 0 的 total_amount_yuan（含税投标总价，单位：元）');
     }
-    const totalCents = Math.round(totalNum * 100);
+    const totalCents = parseNonNegativeCents(params.total_amount_yuan, 'total_amount_yuan');
     const maxLimitRaw = params.max_bid_limit_yuan;
     if (maxLimitRaw !== undefined && maxLimitRaw !== null) {
       const limitNum = Number(maxLimitRaw);
       if (!Number.isFinite(limitNum) || limitNum <= 0) {
         throw new Error(`max_bid_limit_yuan 必须为正数或 null，实际收到：${maxLimitRaw}`);
       }
-      const limitCents = Math.round(limitNum * 100);
+      const limitCents = parseNonNegativeCents(maxLimitRaw, 'max_bid_limit_yuan');
       if (totalCents > limitCents) {
         throw new Error(
           `已上传清单投标总价 ${centsToYuanString(totalCents)} 元超出招标最高投标限价 ${centsToYuanString(limitCents)} 元（超出 ${centsToYuanString(totalCents - limitCents)} 元）`,
@@ -210,8 +400,12 @@ function executeBoqPriceCalculation(params = {}, { contentBodyDir, sessionWorksp
     return { mode, bid_total_amount: fact };
   }
 
+  if (mode === 'calculate_price_schedule') {
+    return calculatePriceSchedule(params, { targetBodyDir, targetSessionDir });
+  }
+
   if (mode !== 'calculate_boq') {
-    throw new Error(`未知的 boq-price-calculator 模式：${mode}（可选：calculate_boq | normalize_uploaded_total | emit_placeholder）`);
+    throw new Error(`未知的 boq-price-calculator 模式：${mode}（可选：calculate_boq | calculate_price_schedule | normalize_uploaded_total | emit_placeholder）`);
   }
 
   const inputPath = resolveBoqInputFilePath(params.input_file, targetBodyDir, targetSessionDir);
@@ -219,17 +413,20 @@ function executeBoqPriceCalculation(params = {}, { contentBodyDir, sessionWorksp
   const projectName = String(rawInput.project_name || '').trim();
   if (!projectName) throw new Error('priced-boq-input.json 缺少非空的 project_name');
 
-  const taxRate = rawInput.tax_rate === undefined ? 0.09 : Number(rawInput.tax_rate);
+  const taxRateRaw = rawInput.tax_rate === undefined ? 0.09 : rawInput.tax_rate;
+  const taxRate = Number(taxRateRaw);
   if (!Number.isFinite(taxRate) || taxRate < 0 || taxRate > 1) {
     throw new Error(`tax_rate 必须是 0~1 之间的小数（如 0.09），实际收到：${rawInput.tax_rate}`);
   }
+  const taxRateDec = parseNonNegativeDecimal(taxRateRaw, 'tax_rate');
   const maxLimitRaw = params.max_bid_limit_yuan !== undefined
     ? params.max_bid_limit_yuan
     : (rawInput.max_bid_limit_yuan !== undefined ? rawInput.max_bid_limit_yuan : rawInput.max_bid_limit);
-  const maxLimitYuan = maxLimitRaw === undefined || maxLimitRaw === null
+  const maxLimitDec = maxLimitRaw === undefined || maxLimitRaw === null
     ? null
-    : Number(maxLimitRaw);
-  if (maxLimitYuan !== null && (!Number.isFinite(maxLimitYuan) || maxLimitYuan <= 0)) {
+    : parseNonNegativeDecimal(maxLimitRaw, 'max_bid_limit_yuan');
+  const maxLimitYuan = maxLimitDec ? maxLimitDec.num : null;
+  if (maxLimitYuan !== null && maxLimitYuan <= 0) {
     throw new Error(`max_bid_limit_yuan 必须为正数或 null，实际收到：${maxLimitRaw}`);
   }
 
@@ -247,9 +444,13 @@ function executeBoqPriceCalculation(params = {}, { contentBodyDir, sessionWorksp
       amountCents = parseNonNegativeCents(item?.amount_yuan ?? item?.amount, `总价措施“${name}”金额`);
     } else if (item?.base_amount !== undefined && (item?.rate !== undefined || item?.rate_percent !== undefined)) {
       const baseCents = parseNonNegativeCents(item.base_amount, `总价措施“${name}”计算基数`);
-      const factor = item.rate !== undefined ? Number(item.rate) : Number(item.rate_percent) / 100;
-      if (!Number.isFinite(factor) || factor < 0) throw new Error(`总价措施“${name}”费率无效`);
-      amountCents = Math.round(baseCents * factor);
+      const factorDec = item.rate !== undefined
+        ? parseNonNegativeDecimal(item.rate, `总价措施“${name}”费率`)
+        : (() => {
+            const pct = parseNonNegativeDecimal(item.rate_percent, `总价措施“${name}”费率`);
+            return { mantissa: pct.mantissa, scale: pct.scale + 2 };
+          })();
+      amountCents = multiplyCentsByDecimals(baseCents, [factorDec]);
     } else {
       throw new Error(`总价措施“${name}”必须提供 amount_yuan（或 base_amount + rate_percent）`);
     }
@@ -289,9 +490,13 @@ function executeBoqPriceCalculation(params = {}, { contentBodyDir, sessionWorksp
       amountCents = parseNonNegativeCents(item?.amount_yuan ?? item?.amount, `规费“${name}”金额`);
     } else if (item?.base_amount !== undefined && (item?.rate !== undefined || item?.rate_percent !== undefined)) {
       const baseCents = parseNonNegativeCents(item.base_amount, `规费“${name}”计算基数`);
-      const factor = item.rate !== undefined ? Number(item.rate) : Number(item.rate_percent) / 100;
-      if (!Number.isFinite(factor) || factor < 0) throw new Error(`规费“${name}”费率无效`);
-      amountCents = Math.round(baseCents * factor);
+      const factorDec = item.rate !== undefined
+        ? parseNonNegativeDecimal(item.rate, `规费“${name}”费率`)
+        : (() => {
+            const pct = parseNonNegativeDecimal(item.rate_percent, `规费“${name}”费率`);
+            return { mantissa: pct.mantissa, scale: pct.scale + 2 };
+          })();
+      amountCents = multiplyCentsByDecimals(baseCents, [factorDec]);
     } else {
       throw new Error(`规费“${name}”必须提供 amount_yuan（或 base_amount + rate_percent）`);
     }
@@ -309,15 +514,15 @@ function executeBoqPriceCalculation(params = {}, { contentBodyDir, sessionWorksp
   const otherTotalCents = otherItems.reduce((sum, row) => sum + row.amount_cents, 0);
   const regulatoryFeeTotalCents = regulatoryFeeItems.reduce((sum, row) => sum + row.amount_cents, 0);
   const preTaxTotalCents = subTotalCents + measureTotalCents + otherTotalCents + regulatoryFeeTotalCents;
-  const taxCents = Math.round(preTaxTotalCents * taxRate);
+  const taxCents = multiplyCentsByDecimals(preTaxTotalCents, [taxRateDec]);
   const bidTotalCents = preTaxTotalCents + taxCents;
 
   if (bidTotalCents <= 0) {
     throw new Error('计算出的含税投标总价必须大于 0 元，请检查清单单价与工程量');
   }
 
-  if (maxLimitYuan !== null) {
-    const maxLimitCents = Math.round(maxLimitYuan * 100);
+  if (maxLimitDec !== null) {
+    const maxLimitCents = roundScaledBigInt(maxLimitDec.mantissa, maxLimitDec.scale - 2);
     if (bidTotalCents > maxLimitCents) {
       const exceedYuan = centsToYuanString(bidTotalCents - maxLimitCents);
       const suggestedFactor = ((maxLimitCents * 0.96) / bidTotalCents).toFixed(4);
@@ -411,14 +616,15 @@ function createAgentTool({ Type, contentBodyDir, sessionWorkspaceDir, recordInvo
     name: TOOL_ID,
     label: '工程量清单精确计价与限价核验',
     executionMode: 'sequential',
-    description: '按整数分精确核算已标价工程量清单全套分项合价、措施费、其他项目费、规费、增值税、含税投标总价与人民币大写，核验不超招标最高投标限价，写出 专项数据/priced-boq-computed.json 与 bid_total_amount 动态事实。支持三种 mode：calculate_boq（读取 专项数据/priced-boq-input.json 全套核算）、normalize_uploaded_total（校验并标准化已上传外部清单总价）、emit_placeholder（未上传清单留空/占位模式产出占位事实）。',
+    description: '按整数分精确核算工程量清单或政府采购开标分项报价表、核验不超招标采购预算/最高投标限价、换算人民币中文大写并写出 bid_total_amount 动态事实。支持四种 mode：calculate_boq（建设工程 GB50500 清单核算，读取 专项数据/priced-boq-input.json）、calculate_price_schedule（货物/服务/信息化分项报价核算，读取 专项数据/itemized-pricing-input.json 并写出 专项数据/itemized-pricing-computed.json）、normalize_uploaded_total（校验并标准化含税投标总价）、emit_placeholder（留空/占位模式产出占位事实）。',
     parameters: Type.Object({
       mode: Type.Union([
         Type.Literal('calculate_boq'),
+        Type.Literal('calculate_price_schedule'),
         Type.Literal('normalize_uploaded_total'),
         Type.Literal('emit_placeholder'),
       ]),
-      input_file: Type.Optional(Type.String({ description: 'calculate_boq 模式下的输入 JSON 相对路径，默认 专项数据/priced-boq-input.json' })),
+      input_file: Type.Optional(Type.String({ description: 'calculate_boq 或 calculate_price_schedule 模式下的输入 JSON 相对路径' })),
       total_amount_yuan: Type.Optional(Type.Number({ description: 'normalize_uploaded_total 模式下提取的含税投标总价（单位：元）' })),
       max_bid_limit_yuan: Type.Optional(Type.Union([Type.Number(), Type.Null()], { description: '招标最高投标限价（单位：元），无限价传 null' })),
     }, { additionalProperties: false }),

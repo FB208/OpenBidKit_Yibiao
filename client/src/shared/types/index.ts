@@ -99,7 +99,7 @@ export {
   isDecorativeHeaderFooterStyle,
   isHtmlHeaderFooterStyle,
 } from './exportFormat';
-export type { TechnicalPlanOutlineItem, TechnicalPlanOutlineData, OutlineContentMode, OutlineData, OutlineExpansionMode, OutlineItem, OutlineMode, OutlineRuleBasis, OutlineWordControlOptions } from './outline';
+export type { TechnicalPlanOutlineItem, TechnicalPlanOutlineData, HtmlBodyOutlineContentMode, OutlineContentMode, OutlineData, OutlineExpansionMode, OutlineItem, OutlineMode, OutlineRuleBasis, OutlineWordControlOptions } from './outline';
 export { DEFAULT_OUTLINE_WORD_CONTROL_OPTIONS, HTML_BODY_CONTENT_MODES, isHtmlBodyContentMode, OUTLINE_CONTENT_MODE_LABELS, OUTLINE_RULE_BASIS_LABELS } from './outline';
 export type { AgentDiagnosticSection, AgentMonitorEvent, AgentMonitorEventType, AgentMonitorSnapshot, AgentQuestion, AgentQuestionAnswerPayload, AgentQuestionAnswerResult, AgentQuestionOption, AgentRetryAttempt, AgentRunFile, AgentRunPayload, AgentRunResult, AgentRuntimeActiveTask, AgentRuntimePhase, AgentRuntimeStatus, AgentSelfCheckReportExportResult, AgentSelfCheckResult, AgentSelfCheckStatus, AgentSelfCheckStep, AgentSelfCheckStepStatus, AutoConfirmationState, DonationCreateRequest, DonationIntent, DonationOrderStatus, DonationPaymentConfig, DonationPromptPayload, GpuHardwareAccelerationStatus, LatestReleaseInfo, LicenseOfflineActivationResult, LicenseRuntimeStatus, StorageCleanGroupId, StorageCleanResult, StorageUsage, StorageUsageGroup, StorageUsageGroupId, StorageUsageItem, UpdateCheckResult, WordExportProgressEvent, WordExportResult, WorkspaceDatabasePhase, WorkspaceDatabaseStatus, YibiaoBridge } from './ipc';
 export type {

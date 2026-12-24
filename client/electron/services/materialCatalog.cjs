@@ -296,13 +296,34 @@ function createMaterialCatalog({
     return null;
   }
 
-  // 读取或按 format_sources 现场无损补提招标附表原表二维结构。
+  // 提取当前项目的单/多标段模式与已选标段/包号确定性快照。
+  function extractBidSectionSnapshot(plan) {
+    const bidSectionMode = plan?.bidSectionMode === 'multiple' ? 'multiple' : 'single';
+    const selectedId = textOf(plan?.tenderFile?.selectedSectionId);
+    const matched = bidSectionMode === 'multiple' && selectedId && Array.isArray(plan?.bidSections)
+      ? plan.bidSections.find(sec => sec && sec.id === selectedId)
+      : null;
+    const selectedBidSection = matched
+      ? {
+          id: String(matched.id || ''),
+          index: Number(matched.index) > 0 ? Number(matched.index) : 1,
+          unit: textOf(matched.unit) || '标段',
+          title: textOf(matched.title),
+          headLine: textOf(matched.headLine || matched.head_line),
+          description: textOf(matched.description),
+        }
+      : null;
+    return { bidSectionMode, selectedBidSection };
+  }
+
+  // 读取或按 format_sources 现场无损补提招标附表/报价原表二维结构。
   function loadOrExtractAppendixSpecs(plan) {
     const storedSpecs = workspaceStore.readAppendixSpecs ? workspaceStore.readAppendixSpecs() : {};
     const outline = plan?.outlineData?.outline || [];
+    const specModes = new Set(['engineering-appendix', 'priced-boq', 'itemized-pricing', 'bid-opening-summary']);
     const appendixLeaves = collectOutlineLeaves(outline)
       .map(({ item }) => item)
-      .filter(item => item.content_mode === 'engineering-appendix');
+      .filter(item => specModes.has(item.content_mode));
     if (!appendixLeaves.length) return storedSpecs;
 
     const outlineRuntime = workspaceStore.readOriginalOutlineRuntime?.() || {};
@@ -328,11 +349,11 @@ function createMaterialCatalog({
     if (!units.size) return storedSpecs;
 
     const annotatedOutline = missingLeaves.map(leaf => ({ ...leaf, source: formatSources[leaf.id] }));
-    const extracted = extractAppendixSpecs({
-      outline: annotatedOutline,
-      tenderStructure: { files: structureFiles, units },
-      resolveDocxPath: key => workspaceStore.resolveWorkspaceFilePath(key),
-    });
+    const extracted = extractAppendixSpecs(
+      annotatedOutline,
+      { files: structureFiles, units },
+      workspaceStore,
+    );
     if (!Object.keys(extracted).length) return storedSpecs;
     const merged = { ...storedSpecs, ...extracted };
     workspaceStore.writeAppendixSpecs?.(merged);
@@ -460,7 +481,10 @@ function createMaterialCatalog({
         const plan = workspaceStore.loadTechnicalPlan();
         const exportTemplate = resolveExportTemplate(plan);
         const wordControl = plan.outlineWordControlSnapshot || plan.outlineWordControlOptions || { minimumWords: 0, maximumWords: 0, sectionWords: 0 };
+        const { bidSectionMode, selectedBidSection } = extractBidSectionSnapshot(plan);
         return {
+          bidSectionMode,
+          selectedBidSection,
           darkBidMode: plan.darkBidMode || null,
           isDarkBid: plan.darkBidMode === 'dark',
           globalFactsMode: plan.globalFactsMode || 'fabricate',
@@ -479,6 +503,8 @@ function createMaterialCatalog({
           {
             path: '材料/项目属性与生成配置.json',
             content: `${JSON.stringify({
+              bidSectionMode: settings.bidSectionMode,
+              selectedBidSection: settings.selectedBidSection,
               darkBidMode: settings.darkBidMode,
               isDarkBid: settings.isDarkBid,
               globalFactsMode: settings.globalFactsMode,
@@ -863,9 +889,24 @@ function createMaterialCatalog({
       read: () => workspaceStore.readContentGenerationRuntime?.()?.runtimeFacts || {},
       collectFiles: () => {
         const facts = definitions['runtime.facts'].read();
-        return [
+        const files = [
           { path: '材料/运行时动态事实.json', content: `${JSON.stringify(facts, null, 2)}\n` },
         ];
+        const bodyDir = getContentBodyDir();
+        const computedItemizedPath = path.join(bodyDir, '专项数据', 'itemized-pricing-computed.json');
+        const placeholderItemizedPath = path.join(bodyDir, '专项数据', 'itemized-pricing-placeholder.json');
+        if (fs.existsSync(computedItemizedPath)) {
+          files.push({
+            path: '材料/已核定分项报价台账.json',
+            content: fs.readFileSync(computedItemizedPath, 'utf8'),
+          });
+        } else if (fs.existsSync(placeholderItemizedPath)) {
+          files.push({
+            path: '材料/已核定分项报价台账.json',
+            content: fs.readFileSync(placeholderItemizedPath, 'utf8'),
+          });
+        }
+        return files;
       },
     },
     'runtime.business_outputs': {
@@ -982,8 +1023,12 @@ function createMaterialCatalog({
         ? splitNumberedView(numberMarkdownLines(definitions['uploads.original_plan'].read().source.content)).map(p => p.path)
         : [];
 
+      const { bidSectionMode, selectedBidSection } = extractBidSectionSnapshot(plan);
+
       return {
         mode,
+        bidSectionMode,
+        ...(selectedBidSection ? { selectedBidSection } : {}),
         isDarkBid: plan.darkBidMode === 'dark',
         globalFactsMode: plan.globalFactsMode === 'omit' || plan.globalFactsMode === 'placeholder' ? plan.globalFactsMode : 'fabricate',
         useAiImages: Boolean(options.useAiImages),

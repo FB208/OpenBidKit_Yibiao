@@ -5,15 +5,23 @@ const CONTENT_MODE_LABELS = {
   'ai-generate': '通用AI生成',
   'template-fill': '通用模板填写',
   'priced-boq': '已标价工程量清单',
+  'bid-opening-summary': '开标一览表',
+  'itemized-pricing': '开标分项一览表',
   'engineering-appendix': '工程附表',
   'rule-page': '规则和页码',
   'directory-generate': '目录生成',
   'manual-fill': '人工填写',
   [UNCLASSIFIED_CONTENT_MODE]: '待分类',
 };
-// Agent 目标分类枚举只允许 7 种正式分类，不包含待分类占位态。
+// Agent 目标分类枚举只允许 9 种正式分类，不包含待分类占位态。
 const CONTENT_MODES = Object.keys(CONTENT_MODE_LABELS).filter((mode) => mode !== UNCLASSIFIED_CONTENT_MODE);
-const HTML_BODY_CONTENT_MODES = new Set(['ai-generate', 'engineering-appendix', 'priced-boq']);
+const HTML_BODY_CONTENT_MODES = new Set([
+  'ai-generate',
+  'engineering-appendix',
+  'priced-boq',
+  'bid-opening-summary',
+  'itemized-pricing',
+]);
 const NODE_ID_PATTERN = '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$';
 
 // 判断分类是否为产出受限 HTML 小节正文并逐节转 Word 的类型。

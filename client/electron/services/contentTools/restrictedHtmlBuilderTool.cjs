@@ -9,6 +9,7 @@ const TOOL_ID = 'restricted-html-builder';
 const ALLOWED_INLINE_TAGS = new Set(['strong', 'em', 'sup', 'sub', 'br', 'code', 'span']);
 const ALLOWED_FRAME_SIZES = new Set(['square', 'wide', 'tall', 'panorama']);
 const ALLOWED_GENERATIONS = new Set(['aiImage', 'htmlImage', 'svgImage', 'original']);
+const ALLOWED_TABLE_PRESETS = new Set(['plain', 'headerRow', 'headerColumn', 'headerRowAndColumn']);
 
 // 转义 HTML 普通文本内容与属性值。
 function escapeHtml(text) {
@@ -40,15 +41,16 @@ function makeBlockId(rawId, prefix, index, usedIds) {
   return uniqueId(`${prefix}_${index + 1}`, usedIds);
 }
 
-// 渲染单个表格单元格（th 或 td），支持 rowspan、colspan、加粗与换行。
-function renderTableCell(cell, tagName) {
+// 渲染单个表格单元格（th 或 td），支持 scope、rowspan、colspan、加粗与换行。
+function renderTableCell(cell, tagName, scope = '') {
   const isObj = cell !== null && typeof cell === 'object' && !Array.isArray(cell);
   const rawText = isObj ? (cell.text ?? '') : (cell ?? '');
+  const scopeAttr = tagName === 'th' && scope ? ` scope="${scope}"` : '';
   const rowspan = isObj && Number.isInteger(cell.rowspan) && cell.rowspan > 1 ? ` rowspan="${cell.rowspan}"` : '';
   const colspan = isObj && Number.isInteger(cell.colspan) && cell.colspan > 1 ? ` colspan="${cell.colspan}"` : '';
   const escaped = escapeHtml(rawText).replace(/\r?\n/g, '<br />');
   const inner = isObj && cell.bold && tagName === 'td' && escaped ? `<strong>${escaped}</strong>` : escaped;
-  return `<${tagName}${rowspan}${colspan}>${inner}</${tagName}>`;
+  return `<${tagName}${scopeAttr}${rowspan}${colspan}>${inner}</${tagName}>`;
 }
 
 // 展开校验二维表格逻辑列宽一致且表头无空单元格。
@@ -126,9 +128,16 @@ function renderStructuredBlock(block, index, sectionPrefix, usedIds) {
   }
 
   if (type === 'table') {
+    const preset = String(block.preset || 'headerRow').trim();
+    if (!ALLOWED_TABLE_PRESETS.has(preset)) {
+      throw new Error(`第 ${index + 1} 个块（table）的 preset 无效：${preset}（可选：plain | headerRow | headerColumn | headerRowAndColumn）`);
+    }
     const headerRows = Array.isArray(block.header_rows) ? block.header_rows : [];
     const bodyRows = Array.isArray(block.body_rows) ? block.body_rows : [];
-    if (!headerRows.length) throw new Error(`第 ${index + 1} 个块（table）必须提供非空的 header_rows`);
+    const requiresHeaderRows = preset === 'headerRow' || preset === 'headerRowAndColumn';
+    if (requiresHeaderRows && !headerRows.length) {
+      throw new Error(`第 ${index + 1} 个块（table，preset=${preset}）必须提供非空的 header_rows`);
+    }
     if (!bodyRows.length) throw new Error(`第 ${index + 1} 个块（table）必须提供非空的 body_rows`);
     const tableLabel = `表格“${block.caption || id}”`;
     verifyTableGrid(headerRows, bodyRows, tableLabel);
@@ -136,11 +145,19 @@ function renderStructuredBlock(block, index, sectionPrefix, usedIds) {
     const captionHtml = block.caption && String(block.caption).trim()
       ? `\n  <caption>${escapeHtml(String(block.caption).trim())}</caption>`
       : '';
-    const theadHtml = headerRows.map(row => `    <tr>${row.map(cell => renderTableCell(cell, 'th')).join('')}</tr>`).join('\n');
-    const tbodyHtml = bodyRows.map(row => `    <tr>${row.map(cell => renderTableCell(cell, 'td')).join('')}</tr>`).join('\n');
+    const theadHtml = headerRows.length
+      ? `\n  <thead>\n${headerRows.map(row => `    <tr>${row.map(cell => renderTableCell(cell, 'th', 'col')).join('')}</tr>`).join('\n')}\n  </thead>`
+      : '';
+    const useFirstColHeader = preset === 'headerColumn' || preset === 'headerRowAndColumn';
+    const tbodyHtml = bodyRows.map((row) => {
+      const cellsHtml = row.map((cell, colIdx) => (useFirstColHeader && colIdx === 0
+        ? renderTableCell(cell, 'th', 'row')
+        : renderTableCell(cell, 'td'))).join('');
+      return `    <tr>${cellsHtml}</tr>`;
+    }).join('\n');
     return {
       id,
-      html: `<!-- yibiao:block -->\n<table id="${escapeHtml(id)}">${captionHtml}\n  <thead>\n${theadHtml}\n  </thead>\n  <tbody>\n${tbodyHtml}\n  </tbody>\n</table>`,
+      html: `<!-- yibiao:block -->\n<table id="${escapeHtml(id)}" data-yb-preset="${escapeHtml(preset)}">${captionHtml}${theadHtml}\n  <tbody>\n${tbodyHtml}\n  </tbody>\n</table>`,
     };
   }
 
@@ -286,7 +303,13 @@ function createAgentTool({ Type, contentBodyDir, sessionWorkspaceDir, onSectionS
         ordered: Type.Optional(Type.Boolean({ description: 'list 块是否为有序列表 <ol>' })),
         items: Type.Optional(Type.Array(Type.Any(), { description: 'list 块的列表项字符串数组' })),
         caption: Type.Optional(Type.String({ description: 'table 块表题或 figure 块图注' })),
-        header_rows: Type.Optional(Type.Array(Type.Array(Type.Any()), { description: 'table 块表头行二维数组，单元格可为字符串或 { text, rowspan?, colspan? }' })),
+        preset: Type.Optional(Type.Union([
+          Type.Literal('plain'),
+          Type.Literal('headerRow'),
+          Type.Literal('headerColumn'),
+          Type.Literal('headerRowAndColumn'),
+        ], { description: 'table 块表头预设（默认 headerRow；无顶部列名表头的键值表使用 headerColumn 或 plain）' })),
+        header_rows: Type.Optional(Type.Array(Type.Array(Type.Any()), { description: 'table 块顶部表头行二维数组（preset=headerColumn 或 plain 时可省略），单元格可为字符串或 { text, rowspan?, colspan? }' })),
         body_rows: Type.Optional(Type.Array(Type.Array(Type.Any()), { description: 'table 块数据行二维数组，单元格可为字符串或 { text, rowspan?, colspan?, bold? }' })),
         generation: Type.Optional(Type.Union([
           Type.Literal('aiImage'),

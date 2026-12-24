@@ -20,12 +20,14 @@ function buildRulePageCompilePrompt() {
 - 材料/招标文件原文.md：当前标段招标文件全文。
 - 材料/招标关键信息与评分要求.md（及按需挂载的 材料/技术评分要求.md、材料/商务评分要求.md）。
 - 材料/全局事实设定.md：本次投标已确定的全局事实。
+- 材料/项目属性与生成配置.json：含单/多标段设置（\`bidSectionMode\`）与已选标段/包号快照（\`selectedBidSection\`）。
+- 材料/运行时动态事实.json：上游报价任务已核定的动态事实（如 \`bid_total_amount\`）及（如存在的）\`材料/已核定分项报价台账.json\`。
 
 编制要求：
 1. 按每张表的标题、分段行、表注及 basis 确定其应答招标文件哪一部分条款，按原文顺序逐条列出，不遗漏、不合并；条款写“详见××”时展开所引用的原文逐条列出。
 2. 招标要求、评分标准照录原文；投标应答写出具体数值或响应内容，依据招标文件与全局事实，严禁编造。
 3. 需要填写本投标文件页码的单元格，只写页码引用（编号取自 ${OUTLINE_INPUT_FILE}）：表头或原句已有“第…页”时用 \`{{页码:目录编号}}\`，单独成格需完整表述时用 \`{{页码文字:目录编号}}\`，严禁手写固定页码数字；**涉及多个小节时必须写成多个独立引用并以顿号分隔**（例如 \`{{页码文字:5}}、{{页码文字:6}}\` 或 \`{{页码:16.1.1}}、{{页码:16.1.2}}\`，严禁把多个编号塞进同一个花括号写成 \`{{页码文字:5、6}}\`）。
-4. 没有依据或报价金额类单元格列入 \`unresolved\`（严格按下方 4 属性格式写明 \`id\`、\`row\`、\`column\`、\`reason\`），不要在单元格内自写“暂缺/待补充/【待填写】”。
+4. 涉及我方投标总报价的条款应答（如商务点对点应答表的报价要求），先检查 \`材料/运行时动态事实.json\` 中的 \`bid_total_amount\`：若存在且 \`status === "ready"\`，直接采用其中的精确人民币小写与大写总价据实应答；仅当 \`status === "placeholder"\`、不存在 \`bid_total_amount\`，或其他无明确依据的事项，才列入 \`unresolved\`（严格按下方 4 属性格式写明 \`id\`、\`row\`、\`column\`、\`reason\`），不要在单元格内自写“暂缺/待补充/【待填写】”。涉及项目包号/标段号时结合 \`材料/项目属性与生成配置.json\` 填写（多标段按所选包号，单标段无包号填 \`/\`）。
 5. \`kind=list\` 优先照模版填写（不写 \`rebuild\` 和 \`columns\`）：\`rows\` 按最终顺序列出要保留的预印行与新增行，每行写 \`from\` 或 \`like\` 之一：
    - \`{"from":1}\`：保留模版第 1 行无待填格的表头/分段行（不写 \`values\`）；
    - \`{"from":2,"values":{"待填格名":"应答内容"}}\`：原地填写模版第 2 行的 \`fill\` 待填格（\`from\` 行号必须严格从小到大递增，键名取该行 \`cells\` 名称）；
@@ -40,13 +42,13 @@ function buildRulePageCompilePrompt() {
 8. 写入根目录下的 ${RULE_PAGE_OUTPUT_FILE} 后，直接设置 \`task_complete=true\` 调用 \`${VALIDATOR_TOOL_ID}\`（\`{"file_path":"${RULE_PAGE_OUTPUT_FILE}"}\`）一次完成业务校验与提交（若校验存在阻塞问题，系统会自动拦截退回供你定向修正，无需先传 \`task_complete=false\` 试探）。`;
 }
 
-// 基础分类声明：规则和页码（无前置依赖，启动即并行编制）。
+// 基础分类声明：规则和页码（目录含报价清单分类时排在其后以获取核定报价，无报价分类时启动即并行编制）。
 const declaration = {
   contentMode: CONTENT_MODE,
   label: '规则和页码',
   ruleSource: 'builtin',
   executorType: 'agent',
-  afterModes: [],
+  afterModes: ['priced-boq', 'itemized-pricing', 'bid-opening-summary'],
   beforeModes: [],
   requiredFacts: [],
   producedFacts: [],
@@ -67,10 +69,12 @@ function getExecutionRules() {
     requiredMaterials: [
       'tender.markdown',
       'tender.analysis',
+      'project.settings',
       'outline.tree',
       'facts.global',
       'bid_template.base_docx',
       'bid_template.rule_tables',
+      'runtime.facts',
     ],
     requiredTools: [
       'json-schema-validator',

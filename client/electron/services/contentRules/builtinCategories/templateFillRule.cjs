@@ -21,12 +21,13 @@ function buildBusinessTemplateFillPrompt() {
 - 材料/招标关键信息与评分要求.md：已解析的响应文件要求、商务评分要求、资格审查与关键节点摘要。
 - ${OUTLINE_INPUT_FILE}：本投标文件完整目录（带编号、处理方式和说明，供 generated 指定 after 位置及页码引用）。
 - 材料/全局事实设定.md：本次投标已确定的全局事实。
-- 材料/运行时动态事实.json：上游任务动态产出的权威事实字典（如已标价工程量清单产出的 \`bid_total_amount\`）。
+- 材料/项目属性与生成配置.json：含单/多标段设置（\`bidSectionMode\`）与已选标段/包号快照（\`selectedBidSection\`）。
+- 材料/运行时动态事实.json：上游任务动态产出的权威事实字典（如报价清单产出的 \`bid_total_amount\`）。
 
 取值与事实变量绑定规则：
 1. 企业信息只取资信库原样使用；人员、证书、业绩只能选资信库真实记录（全局事实已指定的人员在资信库存在时选同一人，不在时列入 unresolved）。
 2. tables 从第一行起连续填写有真实记录的行，剩余未使用的行不要写入 rows 或 unresolved（程序会自动留空）；一条可用记录都没有时只把第一行整行列入 unresolved。
-3. 项目信息以全局事实设定为准，未提及时取招标文件原文。
+3. 项目信息以全局事实设定为准，未提及时取招标文件原文；对于“项目包号 / 投标包号 / 标段号”字段，结合 \`材料/项目属性与生成配置.json\` 判断：\`bidSectionMode="multiple"\` 且有 \`selectedBidSection\` 时填写当前所选标段/包在招标文件中的正式编号，\`bidSectionMode="single"\` 且招标原文未划分包号时统一填写 \`"/"\`（不要列入 unresolved）。
 4. 勾选项（choice）与择一（select）只能从 options 中原样选择；附件（attachment）用 image_id 从资信库图片中选择对应记录图片。
 5. **动态事实绑定 \`fact_ref\`（极其重要）**：
    - 先检查 \`材料/运行时动态事实.json\` 中是否存在 \`bid_total_amount\`：
@@ -50,13 +51,13 @@ function buildBusinessTemplateFillPrompt() {
 11. 写入根目录下的 ${FILL_OUTPUT_FILE} 后，直接设置 \`task_complete=true\` 调用 \`${VALIDATOR_TOOL_ID}\`（\`{"file_path":"${FILL_OUTPUT_FILE}"}\`）一次完成业务校验与提交（不要自写临时校验脚本；若校验存在阻塞问题，系统会自动拦截退回供你定向修正，无需先传 \`task_complete=false\` 试探）。`;
 }
 
-// 基础分类声明：商务模版填空（目录含 priced-boq 时排在其后并消费 bid_total_amount 事实，无 priced-boq 时由调度器自动消解直启）。
+// 基础分类声明：商务模版填空（目录含报价清单分类时排在其后并消费 bid_total_amount 事实，无报价分类时由调度器自动消解直启）。
 const declaration = {
   contentMode: CONTENT_MODE,
   label: '通用模板填写',
   ruleSource: 'builtin',
   executorType: 'agent',
-  afterModes: ['priced-boq'],
+  afterModes: ['priced-boq', 'itemized-pricing', 'bid-opening-summary'],
   beforeModes: [],
   requiredFacts: ['bid_total_amount'],
   producedFacts: [],

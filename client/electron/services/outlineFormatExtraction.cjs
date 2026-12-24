@@ -16,17 +16,29 @@ const SELECTION_ONLY_FIELDS = ['source', 'post_award'];
 // 标题核对取条目起始位置后的前几个非空块，兼容标题前有独立附件号、格式编号以及封面顶部“正本（副本）/项目编号/项目名称”等多段前置标注的版式。
 const TITLE_CHECK_UNIT_COUNT = 6;
 const EXCERPT_CHARS = 60;
-const BUSINESS_DEFAULT_CONTENT_MODES = new Set(['template-fill', 'priced-boq', 'rule-page', 'directory-generate', 'manual-fill']);
+const BUSINESS_DEFAULT_CONTENT_MODES = new Set([
+  'template-fill',
+  'priced-boq',
+  'bid-opening-summary',
+  'itemized-pricing',
+  'rule-page',
+  'directory-generate',
+  'manual-fill',
+]);
 // 已标价工程量清单的判断口径：生成和调整目录提示词共用。
-const PRICED_BOQ_RULE = '“已标价工程量清单”（content_mode=priced-boq）指建设工程响应文件中承载分部分项工程和单价/总价措施项目清单与计价表、其他项目、规费税金及投标报价汇总表的工程造价清单章节（如已标价的工程量清单、已标价工程量清单、工程预算书、工程量清单计价表等，含原文中仅给出《投标总价》扉页或《已标价工程量清单》填表须知而要求投标人附入造价清单表的章节，统一作为一个 priced-boq 叶子节点，不要归为 manual-fill 或 template-fill）。固定表头、数据行留空供投标人填报所投货物或服务名称、品牌型号、单价、数量、小计及合计的报价表（如开标一览表、报价一览表、唱标表、开标分项一览表、分项报价表、报价明细表）统一填 template-fill。';
+const PRICED_BOQ_RULE = '“已标价工程量清单”（content_mode=priced-boq）指建设工程响应文件中承载分部分项工程和单价/总价措施项目清单与计价表、其他项目、规费税金及投标报价汇总表的工程造价清单章节（如已标价的工程量清单、已标价工程量清单、工程预算书、工程量清单计价表等，含原文中仅给出《投标总价》扉页或《已标价工程量清单》填表须知而要求投标人附入造价清单表的章节，统一作为一个 priced-boq 叶子节点，不要归为 manual-fill 或 template-fill）。';
+// 开标一览表的判断口径：生成和调整目录提示词共用。
+const BID_OPENING_SUMMARY_RULE = '“开标一览表”（content_mode=bid-opening-summary）指非工程量清单计价模式下的唱标与总价汇总章节（如开标一览表、报价一览表、唱标表、投标报价汇总表等，包括仅汇总填报总价/交货期/质保期的汇总式开标一览表，也包括列出货物名称、品牌型号、数量及分项总价的明细式开标一览表），不要归为 template-fill。独立的投标函/投标书/响应函正文仍归为 template-fill。';
+// 开标分项一览表的判断口径：生成和调整目录提示词共用。
+const ITEMIZED_PRICING_RULE = '“开标分项一览表”（content_mode=itemized-pricing）指货物、信息化集成或服务类响应文件中对投标总价进行逐项单价与合价分解的明细报价章节（如开标分项一览表、分项报价表、分项报价明细表、报价明细表、服务费用测算明细表等，含招标文件提供固定表头或要求格式自拟的分项报价表），不要归为 template-fill 或 manual-fill。不涉及报价金额的纯设备技术配置表（如投标产品配置清单）或节能环保认证清单仍按原规则归为 template-fill。';
 // 工程附表的判断口径：生成和调整目录提示词共用。
 const ENGINEERING_APPENDIX_RULE = '“工程附表”（content_mode=engineering-appendix）指附属于施工组织设计或技术实施部分的工程施工图表、资源计划表与工程图纸条目（如拟投入本工程的主要施工设备表、拟配备的试验和检测仪器设备表、劳动力计划表、计划开竣工日期和施工进度网络图或横道图/施工总体计划表、工程管理曲线/S曲线图、分项工程进度率计划斜率图、分项工程生产率和施工周期表、施工总平面图/临时设施布置图、临时用地表、主要材料或周转材料进场计划表、外供水电需求计划表等；不论原文有几张表、使用“附表X”还是独立标题，每个独立附表条目拆为单独的 engineering-appendix 叶子节点）。企业过往业绩表、项目管理机构及人员简历表、资格审查表、报价清单表等商务资信与报价表单不属于工程附表。';
 // 投标文件目录的判断口径，生成和调整目录的提示词共用。
 const DIRECTORY_GENERATE_RULE = '“目录生成”（content_mode=directory-generate）只指投标文件自身的目录页：列出本文件各章节标题和页码，导出时按实际页码自动生成，全目录最多一个。标题带“目录”“检索”“页码”“清单”等字样、但行内容由招标文件规定的表格（如评分因素页码检索表、资料清单）不是目录。';
 // 规则和页码的判断口径：按招标文件逐项列出、每行对应一条要求或评分项的表格，并标明应答依据（rule_basis）；生成和调整目录的提示词共用。
-const RULE_PAGE_RULE = '“规则和页码”（content_mode=rule-page）指每一行对应招标文件一条评审标准或技术/商务条款要求、需逐条应答或标注页码的表格，如评分因素页码检索表、商务或技术要求点对点应答表、偏离表，不论是否标注本投标文件页码；按固定表头填报所投产品/服务及单价合价的开标一览表、开标分项一览表、分项报价明细表等固定格式文件统一用 template-fill，建设工程类的已标价工程量清单用 priced-boq。rule-page 叶子必须填写 rule_basis，表示这张表应答的部分：应答技术要求或技术评分项的填 technical，应答商务要求或商务评分项的填 business，同时涵盖技术和商务的（如列出全部评分项的页码检索表、技术商务合在一起的偏离表）填 both；其他叶子不填写 rule_basis。';
-// 统一 7 项叶子分类规则，生成与调整目录提示词共用。
-const LEAF_CATEGORY_RULE = `每个最终叶子节点必须填写 content_mode（共 7 类），父节点只包含 children，不得包含 content_mode：需要投标人自行编写的技术方案正文、实施方案及无法归入其他特定专项分类的条目统一填 ai-generate（通用AI生成）；按招标文件给定固定格式填写的投标函/响应函、身份证明、授权委托书、承诺书、商务/资信/人员简历/企业业绩材料，以及固定表头的开标一览表/报价一览表/开标分项一览表/分项报价明细表填 template-fill（通用模板填写）；建设工程类的已标价工程量清单、工程预算书、工程量清单计价表章节填 priced-boq（已标价工程量清单）；工程施工附表与工程图纸条目填 engineering-appendix（工程附表）；按招标文件评审标准或技术/商务条款逐条列出的页码检索/点对点应答/偏离表填 rule-page（规则和页码）；投标文件自身的目录页填 directory-generate（目录生成）；没有可填写格式且不属于已标价工程量清单、需投标人另行手工编制的文件填 manual-fill（人工填写）。${PRICED_BOQ_RULE}${ENGINEERING_APPENDIX_RULE}${DIRECTORY_GENERATE_RULE}${RULE_PAGE_RULE}`;
+const RULE_PAGE_RULE = '“规则和页码”（content_mode=rule-page）指每一行对应招标文件一条评审标准或技术/商务条款要求、需逐条应答或标注页码的表格，如评分因素页码检索表、商务或技术要求点对点应答表、偏离表，不论是否标注本投标文件页码；唱标汇总类的开标一览表/报价一览表用 bid-opening-summary，逐项填报产品/服务单价合价的开标分项一览表/分项报价明细表用 itemized-pricing，建设工程类的已标价工程量清单用 priced-boq。rule-page 叶子必须填写 rule_basis，表示这张表应答的部分：应答技术要求或技术评分项的填 technical，应答商务要求或商务评分项的填 business，同时涵盖技术和商务的（如列出全部评分项的页码检索表、技术商务合在一起的偏离表）填 both；其他叶子不填写 rule_basis。';
+// 统一 9 项叶子分类规则，生成与调整目录提示词共用。
+const LEAF_CATEGORY_RULE = `每个最终叶子节点必须填写 content_mode（共 9 类），父节点只包含 children，不得包含 content_mode：需要投标人自行编写的技术方案正文、实施方案及无法归入其他特定专项分类的条目统一填 ai-generate（通用AI生成）；按招标文件给定固定格式填写的投标函/投标书/响应函、身份证明、授权委托书、承诺书、声明函、商务/资信/人员简历/企业业绩/产品配置材料填 template-fill（通用模板填写）；建设工程类的已标价工程量清单、工程预算书、工程量清单计价表章节填 priced-boq（已标价工程量清单）；货物/信息化/服务类的开标一览表、报价一览表、唱标表填 bid-opening-summary（开标一览表）；货物/信息化/服务类的开标分项一览表、分项报价表、分项报价明细表、报价明细表填 itemized-pricing（开标分项一览表）；工程施工附表与工程图纸条目填 engineering-appendix（工程附表）；按招标文件评审标准或技术/商务条款逐条列出的页码检索/点对点应答/偏离表填 rule-page（规则和页码）；投标文件自身的目录页填 directory-generate（目录生成）；没有可填写格式且不属于上述报价清单、需投标人另行手工编制的文件填 manual-fill（人工填写）。${PRICED_BOQ_RULE}${BID_OPENING_SUMMARY_RULE}${ITEMIZED_PRICING_RULE}${ENGINEERING_APPENDIX_RULE}${DIRECTORY_GENERATE_RULE}${RULE_PAGE_RULE}`;
 
 function normalizeSourcePath(value) {
   return String(value || '').trim().replace(/\\/g, '/');
@@ -553,13 +565,14 @@ function parseMarkdownAppendixSlice(lines) {
 }
 
 /**
- * 按目录树中保留的专项 HTML 叶子（engineering-appendix、priced-boq）的 source 区间提取原文二维网格与表前/表底原注（如扉页格式与填表须知）。
+ * 按目录树中保留的专项 HTML 叶子（engineering-appendix、priced-boq、bid-opening-summary、itemized-pricing）的 source 区间提取原文二维网格与表前/表底原注。
  * Word 原件直接读取 word/document.xml 对应块号区间；非 Word 原件按行号切取 Markdown。
  */
 function extractAppendixSpecs(selectedOutline, tenderStructure, workspaceStore) {
+  const specModes = new Set(['engineering-appendix', 'priced-boq', 'bid-opening-summary', 'itemized-pricing']);
   const appendixLeaves = collectOutlineLeaves(selectedOutline)
     .map(({ item }) => item)
-    .filter((item) => item.content_mode === 'engineering-appendix' || item.content_mode === 'priced-boq');
+    .filter((item) => specModes.has(item.content_mode));
   if (!appendixLeaves.length || !tenderStructure?.units?.size) return {};
 
   const docxCache = new Map();
@@ -663,6 +676,8 @@ function extractAppendixSpecs(selectedOutline, tenderStructure, workspaceStore) 
 
 module.exports = {
   PRICED_BOQ_RULE,
+  BID_OPENING_SUMMARY_RULE,
+  ITEMIZED_PRICING_RULE,
   ENGINEERING_APPENDIX_RULE,
   DIRECTORY_GENERATE_RULE,
   RULE_PAGE_RULE,

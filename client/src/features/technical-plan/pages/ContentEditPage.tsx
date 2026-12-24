@@ -4,7 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { trackConfigUsage } from '../../../shared/analytics/analytics';
 import { AppDialog, ProgressBar, useToast } from '../../../shared/ui';
 import { isHtmlBodyContentMode, OUTLINE_CONTENT_MODE_LABELS } from '../../../shared/types';
-import type { ClientConfig, OutlineContentMode, TechnicalPlanOutlineData as OutlineData, TechnicalPlanOutlineItem as OutlineItem, OutlineWordControlOptions } from '../../../shared/types';
+import type { ClientConfig, HtmlBodyOutlineContentMode, OutlineContentMode, TechnicalPlanOutlineData as OutlineData, TechnicalPlanOutlineItem as OutlineItem, OutlineWordControlOptions } from '../../../shared/types';
 import type { BackgroundTaskState, BusinessFillReview, BusinessTemplateFillState, BusinessFillReviewSubmission, ContentGenerationOptions, ContentGenerationRuntimeState, ContentGenerationSectionStatus, ContentGenerationSections, RulePageState } from '../types';
 import BusinessFillReviewDialog from '../components/BusinessFillReviewDialog';
 import ContentWordPreview from '../components/ContentWordPreview';
@@ -75,7 +75,7 @@ const statusLabels: Record<TreeStatus, string> = {
   export: '导出生成',
 };
 
-const pendingModeDescriptions: Record<Exclude<OutlineContentMode, 'ai-generate' | 'engineering-appendix' | 'priced-boq'>, string> = {
+const pendingModeDescriptions: Record<Exclude<OutlineContentMode, HtmlBodyOutlineContentMode>, string> = {
   'template-fill': '商务模版中没有该小节的章节（如招标文件为 PDF），导出时保留“待填写”提示，请导出后按招标文件格式补充。',
   'rule-page': '商务模版中没有该小节的章节（如招标文件为 PDF），导出时保留“待填写”提示，请导出后按招标文件要求逐项编制并填写页码。',
   'directory-generate': '导出时根据实际页码自动生成目录。',
@@ -476,7 +476,7 @@ function ContentEditPage({
   const modeCounts = allLeaves.reduce<Record<OutlineContentMode, number>>((counts, item) => {
     if (item.content_mode && !(!isHtmlBodyContentMode(item.content_mode) && businessChapterIds.has(item.id))) counts[item.content_mode] += 1;
     return counts;
-  }, { 'ai-generate': 0, 'template-fill': 0, 'priced-boq': 0, 'engineering-appendix': 0, 'rule-page': 0, 'directory-generate': 0, 'manual-fill': 0, unclassified: 0 });
+  }, { 'ai-generate': 0, 'template-fill': 0, 'priced-boq': 0, 'bid-opening-summary': 0, 'itemized-pricing': 0, 'engineering-appendix': 0, 'rule-page': 0, 'directory-generate': 0, 'manual-fill': 0, unclassified: 0 });
   const pendingCount = modeCounts['template-fill'] + modeCounts['rule-page'] + modeCounts['manual-fill'];
   const progress = leaves.length ? Math.round((completedCount / leaves.length) * 100) : 0;
   const planningTotal = contentStats?.planning_total || aiLeafCount;
@@ -1520,7 +1520,11 @@ function ContentEditPage({
                 ? '例如：补充主要施工机械与检测仪器型号，核对各施工阶段劳动力安排。'
                 : requirementItem?.content_mode === 'priced-boq'
                   ? '例如：调整分部分项综合单价区间，将投标总报价控制在最高限价的95%左右。'
-                  : '例如：强化实施步骤，减少背景描述，突出设备配置与运维响应。'}
+                  : requirementItem?.content_mode === 'itemized-pricing'
+                    ? '例如：将投标总报价控制在预算的95%左右，调整核心设备品牌与单价。'
+                    : requirementItem?.content_mode === 'bid-opening-summary'
+                      ? '例如：核对交货期、质保期与备注说明，保持报价与分项一览表一致。'
+                      : '例如：强化实施步骤，减少背景描述，突出设备配置与运维响应。'}
             />
             <div className="content-regenerate-actions">
               <Dialog.Close className="secondary-action" type="button">取消</Dialog.Close>

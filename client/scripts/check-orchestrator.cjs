@@ -15,12 +15,15 @@ const {
   validateArtifactContract,
 } = require('../electron/services/contentTools/htmlAndImageInspectorTool.cjs');
 const { detectHasOwnCostEngineer } = require('../electron/services/materialCatalog.cjs');
+const { executeBoqPriceCalculation } = require('../electron/services/contentTools/boqPriceCalculatorTool.cjs');
+const { executeRestrictedHtmlBuild } = require('../electron/services/contentTools/restrictedHtmlBuilderTool.cjs');
 const { resubstituteBusinessTemplateFacts } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
 
 // 构造与 materialCatalog.buildProjectContext() 及 protocol.rs 完全一致的 ProjectContext。
 function makeProjectContext(overrides = {}) {
   return {
     mode: 'normal',
+    bidSectionMode: 'single',
     isDarkBid: false,
     globalFactsMode: 'fabricate',
     useAiImages: true,
@@ -103,7 +106,7 @@ function testGuideDeclarations() {
   orchestrator.verifyOrchestratorReady();
   const decls = orchestrator.getGuideDeclarations();
   const byMode = new Map(decls.map(item => [item.contentMode, item]));
-  assert.equal(byMode.size, 2, '当前专项指南应注册 engineering-appendix 与 priced-boq 两类声明');
+  assert.equal(byMode.size, 4, '当前专项指南应注册 engineering-appendix、priced-boq、itemized-pricing、bid-opening-summary 四类声明');
 
   const appendix = byMode.get('engineering-appendix');
   assert.ok(appendix);
@@ -119,11 +122,30 @@ function testGuideDeclarations() {
   assert.ok(boq);
   assert.equal(boq.executorType, 'agent');
   assert.equal(boq.outputKind, 'section-html');
-  assert.deepEqual(boq.beforeModes, ['template-fill']);
+  assert.deepEqual(boq.beforeModes, ['template-fill', 'rule-page']);
   assert.deepEqual(boq.producedFacts, ['bid_total_amount']);
   assert.equal(boq.flowFlags.joinAudit, true);
   assert.equal(boq.flowFlags.joinTableCleanup, false);
   assert.equal(boq.flowFlags.joinLayoutCheck, false);
+
+  const itemized = byMode.get('itemized-pricing');
+  assert.ok(itemized);
+  assert.equal(itemized.label, '开标分项一览表');
+  assert.equal(itemized.outputKind, 'section-html');
+  assert.deepEqual(itemized.beforeModes, ['bid-opening-summary', 'template-fill', 'rule-page']);
+  assert.deepEqual(itemized.producedFacts, ['bid_total_amount']);
+  assert.equal(itemized.flowFlags.joinAudit, true);
+  assert.equal(itemized.flowFlags.joinTableCleanup, false);
+
+  const summary = byMode.get('bid-opening-summary');
+  assert.ok(summary);
+  assert.equal(summary.label, '开标一览表');
+  assert.equal(summary.outputKind, 'section-html');
+  assert.deepEqual(summary.afterModes, ['itemized-pricing']);
+  assert.deepEqual(summary.beforeModes, ['template-fill', 'rule-page']);
+  assert.deepEqual(summary.producedFacts, ['bid_total_amount']);
+  assert.equal(summary.flowFlags.joinAudit, true);
+  assert.equal(summary.flowFlags.joinTableCleanup, false);
 }
 
 // 3. 验证 engineering-appendix 明标/暗标与正常/单节模式下的执行规则与分段验收规则。
@@ -457,6 +479,224 @@ async function testFactRefResubstitutionIsolation() {
   assert.ok(Array.isArray(renderedValues) && renderedValues.some(v => v.id === 'f_bid_num' && v.value === '2180000.00'));
 }
 
+// 7. 验证开标分项一览表与开标一览表专项规则、分项计价整数分核算、标段包号透传及键值型开标一览表构建。
+function testItemizedPricingAndBidOpeningSummaryRules() {
+  const itemizedTargets = [{
+    id: 'n_itemized',
+    number: '7',
+    title: '开标分项一览表',
+    description: '分项报价明细',
+    chapterPath: '开标分项一览表',
+    file: '正文/n_itemized.html',
+    hasRestoredDraft: false,
+  }];
+  const summaryTargets = [{
+    id: 'n_summary',
+    number: '6',
+    title: '开标一览表',
+    description: '唱标总价汇总',
+    chapterPath: '开标一览表',
+    file: '正文/n_summary.html',
+    hasRestoredDraft: false,
+  }];
+
+  // 单标段与多标段包号提示词与严格 Schema 编译验证
+  for (const multiSection of [false, true]) {
+    const ctx = makeProjectContext({
+      targetNodes: itemizedTargets,
+      globalFactsMode: 'fabricate',
+      bidSectionMode: multiSection ? 'multiple' : 'single',
+      ...(multiSection ? {
+        selectedBidSection: {
+          id: 'sec-2',
+          index: 2,
+          unit: '包',
+          title: '第2包：消防物联网前端终端',
+          headLine: '第二包 消防物联网前端终端采购',
+          description: '新增20家单位终端',
+        },
+      } : {}),
+    });
+    const execRules = orchestrator.getGuideExecutionRules({ ruleId: 'itemized-pricing', projectContext: ctx });
+    const stage = execRules.stages[0];
+    if (multiSection) {
+      assert.ok(stage.prompt.includes('第2包：消防物联网前端终端'));
+    } else {
+      assert.ok(stage.prompt.includes('单标段整包投标') && stage.prompt.includes('`/`'));
+    }
+    const valRules = orchestrator.getGuideValidationRules({
+      ruleId: 'itemized-pricing',
+      stage: stage.stage,
+      hardRuleKeys: stage.validationConfig.hardRuleKeys,
+      agentReviewKeys: stage.validationConfig.agentReviewKeys,
+      projectContext: ctx,
+    });
+    assertValidJsonSchemas(valRules, `itemized-pricing(multi=${multiSection})`);
+    assert.deepEqual(valRules.hardRules.artifactContract.requiredProducedFacts, ['bid_total_amount']);
+
+    // 验证实际工具 calculate_price_schedule 产出的 JSON 严格通过 WASM 返回的 Schema
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'yibiao-price-schedule-'));
+    try {
+      fs.mkdirSync(path.join(tempDir, '专项数据'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tempDir, '专项数据', 'itemized-pricing-input.json'),
+        JSON.stringify({
+          project_name: '西青区消防物联网系统新增联网单位项目',
+          project_code: 'ZJGP-2023-B-1093',
+          package_number: multiSection ? '第2包' : '/',
+          max_bid_limit_yuan: 722250,
+          items: [
+            {
+              seq: '1',
+              category: '一、软件平台数据对接',
+              name: '消防物联网平台数据对接',
+              brand: '易标测试',
+              model: '定制V1.0',
+              manufacturer: '易标测试科技有限公司',
+              origin: '上海市',
+              product_attribute: '无',
+              unit: '项',
+              quantity: 1,
+              unit_price_yuan: 48000,
+              remark: '',
+            },
+            {
+              seq: '2',
+              category: '二、前端采集设备',
+              name: '用户信息传输装置',
+              brand: '海湾安全',
+              model: 'GST-GM9200',
+              manufacturer: '海湾安全技术有限公司',
+              origin: '河北省',
+              product_attribute: '无',
+              unit: '台',
+              quantity: 20,
+              unit_price_yuan: 3200,
+              remark: '',
+            },
+            {
+              seq: '3',
+              category: '三、链路服务',
+              name: '物联网卡通讯服务',
+              brand: '中国移动',
+              model: '100M/月',
+              manufacturer: '中国移动通信集团天津有限公司',
+              origin: '天津市',
+              product_attribute: '无',
+              unit: '张',
+              quantity: 170,
+              period_multiplier: 12,
+              unit_price_yuan: 5,
+              remark: '含1年流量',
+            },
+          ],
+        }),
+        'utf8',
+      );
+
+      const calcRes = executeBoqPriceCalculation(
+        { mode: 'calculate_price_schedule' },
+        { contentBodyDir: tempDir, sessionWorkspaceDir: tempDir },
+      );
+      // 48000 + 20*3200(64000) + 170*12*5(10200) = 122200.00
+      assert.equal(calcRes.summary.bid_total, '122200.00');
+      assert.equal(calcRes.bid_total_amount.value, '122200.00');
+      assert.equal(calcRes.bid_total_amount.uppercase, '壹拾贰万贰仟贰佰元整');
+
+      const ajv = new Ajv({ allErrors: true, strict: true });
+      const validateComputed = ajv.compile(valRules.hardRules.jsonSchemas.itemized_pricing_computed_schema.schema);
+      const computedDisk = JSON.parse(fs.readFileSync(path.join(tempDir, '专项数据', 'itemized-pricing-computed.json'), 'utf8'));
+      assert.equal(validateComputed(computedDisk), true, JSON.stringify(validateComputed.errors));
+
+      // 超采购预算必须直接拦截并给出下浮系数
+      assert.throws(
+        () => executeBoqPriceCalculation(
+          { mode: 'calculate_price_schedule', max_bid_limit_yuan: 100000 },
+          { contentBodyDir: tempDir, sessionWorkspaceDir: tempDir },
+        ),
+        /超出采购预算\/最高限价/,
+      );
+
+      // 验证十进制精确四舍五入（1.05 * 2.3 = 2.415 -> 2.42 元，不发生 IEEE-754 浮点少算 1 分钱漏过 2.41 限价）
+      fs.writeFileSync(
+        path.join(tempDir, '专项数据', 'decimal-half-up-input.json'),
+        JSON.stringify({
+          project_name: '十进制精度核验项目',
+          items: [
+            { seq: '1', name: '信号线缆', unit: 'km', quantity: 2.3, unit_price_yuan: 1.05 },
+          ],
+        }),
+        'utf8',
+      );
+      const halfUpRes = executeBoqPriceCalculation(
+        { mode: 'calculate_price_schedule', input_file: '专项数据/decimal-half-up-input.json' },
+        { contentBodyDir: tempDir, sessionWorkspaceDir: tempDir },
+      );
+      assert.equal(halfUpRes.summary.bid_total, '2.42');
+      assert.throws(
+        () => executeBoqPriceCalculation(
+          {
+            mode: 'calculate_price_schedule',
+            input_file: '专项数据/decimal-half-up-input.json',
+            max_bid_limit_yuan: 2.41,
+          },
+          { contentBodyDir: tempDir, sessionWorkspaceDir: tempDir },
+        ),
+        /超出采购预算\/最高限价/,
+      );
+
+      // 验证键值型（headerColumn，无顶部列名表头）开标一览表构建并通过 checkTable2DGrid
+      executeRestrictedHtmlBuild({
+        section_id: 'n_summary',
+        mode: 'write_full',
+        blocks: [
+          { type: 'paragraph', text: '项目编号：ZJGP-2023-B-1093    包号：/' },
+          {
+            type: 'table',
+            preset: 'headerColumn',
+            caption: '开标一览表',
+            body_rows: [
+              ['项目名称', '西青区消防物联网系统新增联网单位项目'],
+              ['投标总报价（小写）', '122200.00元'],
+              ['投标总报价（大写）', '壹拾贰万贰仟贰佰元整'],
+              ['建设期', '签订合同之日起6个月'],
+              ['质保期', '验收合格之日起1年'],
+            ],
+          },
+          { type: 'paragraph', text: '投标人代表签字：________    投标人名称（公章）：易标测试科技有限公司' },
+        ],
+      }, { contentBodyDir: tempDir, sessionWorkspaceDir: tempDir });
+
+      const summaryInspected = inspectSectionArtifact(
+        tempDir,
+        { id: 'n_summary', number: '6', title: '开标一览表', file: '正文/n_summary.html' },
+        { checkStructure: true, checkSourceCompleteness: true, checkTable2DGrid: true },
+      );
+      assert.deepEqual(summaryInspected.issues, []);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  // 验证开标一览表执行与验收规则（含 runtime.facts 挂载）
+  for (const globalFactsMode of ['fabricate', 'placeholder', 'omit']) {
+    const summaryCtx = makeProjectContext({ targetNodes: summaryTargets, globalFactsMode });
+    const summaryExec = orchestrator.getGuideExecutionRules({ ruleId: 'bid-opening-summary', projectContext: summaryCtx });
+    assert.ok(summaryExec.requiredMaterials.includes('runtime.facts'));
+    assert.ok(summaryExec.requiredMaterials.includes('tender.originals'));
+    const stage = summaryExec.stages[0];
+    const summaryVal = orchestrator.getGuideValidationRules({
+      ruleId: 'bid-opening-summary',
+      stage: stage.stage,
+      hardRuleKeys: stage.validationConfig.hardRuleKeys,
+      agentReviewKeys: stage.validationConfig.agentReviewKeys,
+      projectContext: summaryCtx,
+    });
+    assertValidJsonSchemas(summaryVal, `bid-opening-summary(${globalFactsMode})`, { allowEmpty: true });
+    assert.deepEqual(summaryVal.hardRules.artifactContract.requiredProducedFacts, ['bid_total_amount']);
+  }
+}
+
 async function main() {
   testMissingAndCorruptedWasmThrows();
   testGuideDeclarations();
@@ -464,6 +704,7 @@ async function main() {
   testPricedBoqRules();
   testClientCatalogAndInspectorHelpers();
   await testFactRefResubstitutionIsolation();
+  testItemizedPricingAndBidOpeningSummaryRules();
   console.log('[check-orchestrator] 专项指南纯规则三接口、全分支 Ajv 严格 Schema、二维原表切片与 fact_ref 精确重代入隔离自检全部通过。');
 }
 

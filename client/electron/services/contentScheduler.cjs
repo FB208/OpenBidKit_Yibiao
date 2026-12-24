@@ -738,7 +738,7 @@ async function runContentSchedule({
           ...runtime,
           business_fill: syncRes.businessFill,
         };
-        reporter.appendLog(`《已标价工程量清单》报价变更（${prevBidTotal.value} → ${nextBidTotal.value}），已自动同步更新商务模版 ${syncRes.updatedCount} 项报价绑定字段并重回填 Word。`);
+        reporter.appendLog(`投标总报价变更（${prevBidTotal.value} → ${nextBidTotal.value}），已自动同步更新商务模版 ${syncRes.updatedCount} 项报价绑定字段并重回填 Word。`);
       }
     }
 
@@ -750,7 +750,7 @@ async function runContentSchedule({
     if (nextBidTotal && (!prevBidTotal || prevBidTotal.value !== nextBidTotal.value)) {
       reporter.appendLog(
         nextBidTotal.status === 'placeholder'
-          ? '《已标价工程量清单》按占位模式产出投标总价占位标记。'
+          ? '报价清单按占位模式产出投标总价占位标记。'
           : `已核定投标总报价：${nextBidTotal.value} 元（${nextBidTotal.uppercase || ''}）。`,
       );
     }

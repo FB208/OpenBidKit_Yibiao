@@ -360,8 +360,9 @@ async function runOutlineNodeClassificationTask({
   });
 
   const classifiedItems = agentResult.validation_result.items;
+  const specModes = new Set(['engineering-appendix', 'priced-boq', 'bid-opening-summary', 'itemized-pricing']);
   const sourcedAppendixItems = classifiedItems
-    .filter((entry) => (entry.content_mode === 'engineering-appendix' || entry.content_mode === 'priced-boq') && entry.source)
+    .filter((entry) => specModes.has(entry.content_mode) && entry.source)
     .map((entry) => ({
       id: entry.node_id,
       title: targetNodeMap.get(entry.node_id)?.title || '',

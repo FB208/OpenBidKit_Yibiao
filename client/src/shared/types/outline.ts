@@ -2,6 +2,8 @@ export type OutlineContentMode =
   | 'ai-generate'
   | 'template-fill'
   | 'priced-boq'
+  | 'bid-opening-summary'
+  | 'itemized-pricing'
   | 'engineering-appendix'
   | 'rule-page'
   | 'directory-generate'
@@ -12,6 +14,8 @@ export const OUTLINE_CONTENT_MODE_LABELS: Record<OutlineContentMode, string> = {
   'ai-generate': '通用AI生成',
   'template-fill': '通用模板填写',
   'priced-boq': '已标价工程量清单',
+  'bid-opening-summary': '开标一览表',
+  'itemized-pricing': '开标分项一览表',
   'engineering-appendix': '工程附表',
   'rule-page': '规则和页码',
   'directory-generate': '目录生成',
@@ -19,14 +23,23 @@ export const OUTLINE_CONTENT_MODE_LABELS: Record<OutlineContentMode, string> = {
   unclassified: '待分类',
 };
 
-export const HTML_BODY_CONTENT_MODES: ReadonlySet<OutlineContentMode> = new Set([
+export type HtmlBodyOutlineContentMode =
+  | 'ai-generate'
+  | 'engineering-appendix'
+  | 'priced-boq'
+  | 'bid-opening-summary'
+  | 'itemized-pricing';
+
+export const HTML_BODY_CONTENT_MODES: ReadonlySet<OutlineContentMode> = new Set<HtmlBodyOutlineContentMode>([
   'ai-generate',
   'engineering-appendix',
   'priced-boq',
+  'bid-opening-summary',
+  'itemized-pricing',
 ]);
 
 // 判断目录叶子分类是否由 HTML 正文流程生成并转换为小节 Word。
-export function isHtmlBodyContentMode(mode?: OutlineContentMode | null): mode is 'ai-generate' | 'engineering-appendix' | 'priced-boq' {
+export function isHtmlBodyContentMode(mode?: OutlineContentMode | null): mode is HtmlBodyOutlineContentMode {
   return Boolean(mode && HTML_BODY_CONTENT_MODES.has(mode));
 }
 

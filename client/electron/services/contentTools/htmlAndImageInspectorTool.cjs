@@ -20,6 +20,7 @@ function parseSubmittedHtmlTables($) {
     .filter(table => !IMAGE_TABLE_PRESETS.has($(table).attr('data-yb-preset')))
     .map(table => {
       const $table = $(table);
+      const preset = ($table.attr('data-yb-preset') || '').trim();
       const theadRows = $table.children('thead').children('tr').toArray();
       const tbodyRows = [
         ...$table.children('tbody').children('tr').toArray(),
@@ -28,7 +29,7 @@ function parseSubmittedHtmlTables($) {
       ];
       let headerTrs = theadRows;
       let bodyTrs = tbodyRows;
-      if (!headerTrs.length && bodyTrs.length) {
+      if (!headerTrs.length && bodyTrs.length && preset !== 'headerColumn' && preset !== 'plain') {
         let headerCount = 0;
         while (headerCount < bodyTrs.length) {
           const cells = $(bodyTrs[headerCount]).children('th, td').toArray();

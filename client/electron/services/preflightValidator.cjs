@@ -18,7 +18,7 @@ function validateContentPreflight({
   templateStore,
   activeTasks = [],
   orchestratorService,
-  specializedModes = new Set(['engineering-appendix', 'priced-boq']),
+  specializedModes = new Set(['engineering-appendix', 'priced-boq', 'itemized-pricing', 'bid-opening-summary']),
 }) {
   const resume = Boolean(payload?.resume);
   const regenerate = !resume && !payload?.retryFailedSections && !payload?.retry_failed_sections && Boolean(payload?.regenerate || payload?.developerRestart);

@@ -946,7 +946,7 @@ function createScorePlanningPrompt({ standaloneTechnical = false } = {}) {
   const placementInstruction = standaloneTechnical
     ? `4. 当前采用“技术文件独立成册”：${OUTLINE_OUTPUT_FILE} 中每个 content_mode=ai-generate 的一级根节点对应一个技术评分大项，也就是技术方案的挂载节点（若目录末尾存在 content_mode=engineering-appendix 的工程附表节点或其父节点，它们是独立锁定的工程附表，不作为评分挂载节点，保持原样即可）。为每个 ai-generate 根节点建立一个 branch，score_item_level 固定为 1，mappings 只填写与该根标题对应的评分大项，target_title 必须与 node_title 完全一致；不得再创建“技术方案”“项目管理方案”“监理大纲”“施工组织设计”“技术标”等外层分支。
 5. ai-generate 一级根节点与评分大项默认严格一一对应；发现缺失、重复、合并或顺序不一致时，必须作为一级目录调整向用户说明并取得批准。detail_points 只用于后续生成根节点以下的目录。`
-    : `4. 判断技术方案挂载在哪些已锁定的叶子节点上（可能是一级目录，也可能是父章节下排在工程附表之前的同名 content_mode=ai-generate 正文挂载子叶子），以及每个分支内评分项对应节点应统一处于哪个层级：挂载节点本身为第 1 层，score_item_level=1 表示挂载节点本身就是评分项节点，2 表示评分项节点是挂载节点的直接下级。不同分支可以使用不同层级。只选择 content_mode=ai-generate 的叶子作为技术挂载节点；template-fill、priced-boq、engineering-appendix、rule-page、directory-generate、manual-fill 是专项或模版叶子，不得作为技术方案分支展开。若挂载节点是父章节下与父章节同名的第 1 个 ai-generate 子叶子，直接选择该子叶子的 id 作为挂载 node_id、score_item_level 设为 2（程序在定稿后会自动将其展开的子目录平铺到父章节下、排在工程附表之前）。
+    : `4. 判断技术方案挂载在哪些已锁定的叶子节点上（可能是一级目录，也可能是父章节下排在工程附表之前的同名 content_mode=ai-generate 正文挂载子叶子），以及每个分支内评分项对应节点应统一处于哪个层级：挂载节点本身为第 1 层，score_item_level=1 表示挂载节点本身就是评分项节点，2 表示评分项节点是挂载节点的直接下级。不同分支可以使用不同层级。只选择 content_mode=ai-generate 的叶子作为技术挂载节点；template-fill、priced-boq、bid-opening-summary、itemized-pricing、engineering-appendix、rule-page、directory-generate、manual-fill 是专项或模版叶子，不得作为技术方案分支展开。若挂载节点是父章节下与父章节同名的第 1 个 ai-generate 子叶子，直接选择该子叶子的 id 作为挂载 node_id、score_item_level 设为 2（程序在定稿后会自动将其展开的子目录平铺到父章节下、排在工程附表之前）。
 5. 默认每个评分项对应一个独立同层级节点，节点标题与评分大项基本一一对应；detail_points 用于后续生成更下级目录。`;
   const planExample = standaloneTechnical
     ? `{"branches":[{"node_id":"从当前目录复制挂载节点ID","node_title":"评分大项一","score_item_level":1,"mappings":[{"requirement_id":"R1","target_title":"评分大项一"}]}],"extra_titles":[],"allow_root_changes":false}`
@@ -1013,10 +1013,10 @@ ${createOutputFileRequirements('children_generation')}
 function createLeafAdjustmentPrompt(targetLeafCount, actualLeafCount, { noTechnicalScoreMode = false, originalOnly = false } = {}) {
   const adjustmentBoundary = noTechnicalScoreMode
     ? `2. 用户已确认采用无技术评分项模式。选择调整时，只能根据现有资料和专业逻辑调整技术目录，不得编造具体项目事实、参数、业绩或承诺。
-3. 只通过合理调整 ai-generate 叶子的目录结构满足数量目标，不得为了凑数把 template-fill、priced-boq、engineering-appendix、rule-page、directory-generate 或 manual-fill 改成 ai-generate，也不得改变非 ai-generate 叶子的分类。
+3. 只通过合理调整 ai-generate 叶子的目录结构满足数量目标，不得为了凑数把 template-fill、priced-boq、bid-opening-summary、itemized-pricing、engineering-appendix、rule-page、directory-generate 或 manual-fill 改成 ai-generate，也不得改变非 ai-generate 叶子的分类。
 4. 调整后仍须保持完整根结构 {"outline":[一级目录节点]}，已有节点必须保留 id，新节点 id 填 null，number 由程序计算；已锁定的其他目录（含子目录）不得修改，只能调整 AI 生成挂载节点下面的目录；父节点只含 children，不含 content_mode，叶子节点只含 content_mode，不含 children。`
     : `2. 用户选择“允许 Agent 自行调整”或“自定义需求”时，必须继续遵循 ${SCORE_DIRECTORY_PLAN_FILE}：不得删除、移动或改变评分项对应节点的目标层级，不得新增未经批准的同层级大项；优先调整评分项节点下面的更深层目录。
-3. 只通过合理调整 ai-generate 叶子的目录结构满足数量目标，不得为了凑数把 template-fill、priced-boq、engineering-appendix、rule-page、directory-generate 或 manual-fill 改成 ai-generate，也不得改变非 ai-generate 叶子的分类。
+3. 只通过合理调整 ai-generate 叶子的目录结构满足数量目标，不得为了凑数把 template-fill、priced-boq、bid-opening-summary、itemized-pricing、engineering-appendix、rule-page、directory-generate 或 manual-fill 改成 ai-generate，也不得改变非 ai-generate 叶子的分类。
 4. 调整后仍须保持完整根结构 {"outline":[一级目录节点]}，已有节点必须保留 id，新节点 id 填 null，number 由程序计算；技术挂载节点的 id 必须与 ${SCORE_DIRECTORY_PLAN_FILE} 中对应的 node_id 一致，不能因增删、移动或重新编号而改变；已锁定的其他目录不得修改；父节点只含 children，不含 content_mode，叶子节点只含 content_mode，不含 children。`;
   return `程序计算当前完整目录共有 ${actualLeafCount} 个“通用AI生成”叶子节点，目标是 ${targetLeafCount} 个。
 ${createOutputFileRequirements('leaf_adjustment')}
