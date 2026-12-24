@@ -914,6 +914,92 @@ test('整本导出分页：商务生成模板附在商务章节和技术小节�
   assert.ok(on.tableBreak, '章首是表格时前插分页空段');
   assert.ok(!on.breakBefore('服务方案'), '页面组首段不分页');
   assert.ok(on.breakBefore('附录二'), '样式范围外的一级标题同样另起一页');
+
+  // 方案 B 专项回归：所有商务章节末尾的连续空回车/纯空格段与尾部硬分页在导出时一律清除（保留章节内部排版空行），前章末尾硬分页转为下一章段前分页且不产生空白尾页；表格已插图单元格自动清除预留空回车段。
+  samples.buildDocx(planDir, 'trailing-blank-source.docx', [
+    para('投标文件封面'), para(''), para(''), para('项目名称：测试'), para(''), para('  　 '),
+    para('无重大违法记录声明'), para('声明正文'), para(''), para(''), para('落款日期'), para(''), para(''), para('   '), pageBreak,
+    para('法定代表人身份证明'), para('证明正文'), para(''), para(''), pageBreak,
+    sectPr(),
+  ].join(''));
+  const trailingChapters = [
+    { id: 'tb1', title: '投标文件封面', auto_fill: true, start_block: 0, end_block: 6 },
+    { id: 'tb2', title: '无重大违法记录声明', auto_fill: true, start_block: 6, end_block: 15 },
+    { id: 'tb3', title: '法定代表人身份证明', auto_fill: true, start_block: 15, end_block: 20 },
+  ];
+  const trailingHtml = [
+    chapter('tb1', '投标文件封面'),
+    chapter('tb2', '无重大违法记录声明'),
+    chapter('tb3', '法定代表人身份证明'),
+  ].join('\n');
+  for (const breakOnLevel1 of [false, true]) {
+    const convertedTrailing = await service.createRestrictedHtmlDocx(
+      trailingHtml,
+      { ...defaultExportFormat, heading_level1_page_break_before: breakOnLevel1 },
+      {
+        copyAssets: true,
+        wholeDocument: true,
+        businessTemplate: { input: 'technical-plan/trailing-blank-source.docx', chapters: trailingChapters },
+      },
+    );
+    const trailingXml = new AdmZip(Buffer.from(convertedTrailing.bytes)).readAsText('word/document.xml');
+    const trailingParas = [...trailingXml.matchAll(/<w:p[ >][\s\S]*?<\/w:p>/g)].map((match) => match[0]);
+    const pText = (p) => [...p.matchAll(/<w:t(?: [^>]*)?>([^<]*)<\/w:t>/g)].map((m) => m[1]).join('');
+    const pTexts = trailingParas.map(pText);
+    assert.deepEqual(pTexts, [
+      '投标文件封面', '', '', '项目名称：测试',
+      '无重大违法记录声明', '声明正文', '', '', '落款日期',
+      '法定代表人身份证明', '证明正文',
+    ], `level1PageBreak=${breakOnLevel1} 时应保留章节内部空行并清除全部章节尾部空段`);
+    assert.doesNotMatch(trailingXml, /<w:br w:type="page" ?\/>/, '尾部硬分页符已全部收敛消除，不留空白尾页');
+    const tb3Heading = trailingParas.find((p) => pText(p) === '法定代表人身份证明');
+    assert.ok(tb3Heading?.includes('<w:pageBreakBefore />'), '前章末尾原本的换页意图转为下一章段前分页');
+  }
+
+  // 表格单元格插入图片后清除同格内预留撑高的纯空白回车段，未插图单元格保持原样。
+  const { candidates: idCardCandidates } = await scanFile('cell-image-blanks-source', [
+    para('身份证明', '<w:pStyle w:val="1"/>'),
+    table([[
+      cell(para('法定代表人身份证正面') + para('') + para('') + para('   ') + para('')),
+      cell(para('法定代表人身份证背面') + para('') + para('') + para('')),
+    ]], 'TableGrid'),
+    sectPr(),
+  ].join(''), [{ id: 'id1', title: '身份证明', auto_fill: true, start_block: 0, end_block: 2 }]);
+  await service.runJob({
+    action: 'apply-template-fields',
+    request: {
+      input: 'technical-plan/cell-image-blanks-source.docx',
+      output: 'technical-plan/cell-image-blanks-template.docx',
+      fields_output: 'technical-plan/cell-image-blanks-fields.json',
+      fields: [
+        { candidate_id: 'p_front', name: '身份证正面', subject: '法定代表人', fill_by: 'ai' },
+        { candidate_id: 'p_back', name: '身份证背面', subject: '法定代表人', fill_by: 'ai' },
+      ],
+      ignored_candidate_ids: idCardCandidates.map((item) => item.candidate_id),
+      positions: [
+        { id: 'p_front', at: 'b1.r1.c1.p1', op: 'attachment' },
+        { id: 'p_back', at: 'b1.r1.c2.p1', op: 'attachment' },
+      ],
+    },
+    timeoutMs: 60000,
+  });
+  const onePixelPng = path.join(planDir, 'one-pixel-id.png');
+  fs.writeFileSync(onePixelPng, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64'));
+  const idFieldMap = new Map(readJson('technical-plan/cell-image-blanks-fields.json').fields.map((item) => [item.name, item.id]));
+  await service.runJob({
+    action: 'fill-template-fields',
+    request: {
+      input: 'technical-plan/cell-image-blanks-template.docx',
+      output: 'technical-plan/cell-image-blanks-filled.docx',
+      values: [{ id: idFieldMap.get('身份证正面'), image: 'technical-plan/one-pixel-id.png' }],
+    },
+    timeoutMs: 60000,
+  });
+  const idFilledXml = documentXml('technical-plan/cell-image-blanks-filled.docx');
+  assertWordStructure(idFilledXml, '插图单元格去空行');
+  const [leftCellXml, rightCellXml] = [...idFilledXml.matchAll(/<w:tc>[\s\S]*?<\/w:tc>/g)].map((match) => match[0]);
+  assert.equal((leftCellXml.match(/<w:p[ >]/g) || []).length, 2, '已插入图片的左格应只保留标题段与图片段，清除预留空回车');
+  assert.equal((rightCellXml.match(/<w:p[ >]/g) || []).length, 4, '未插入图片的右格保留原有预留空回车与待填写占位段');
 });
 
 test('标题样式遵循模板样式范围，按模板统一标题序号独立控制商务模版编号与标题原编号保留', async () => {

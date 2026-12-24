@@ -154,11 +154,12 @@ sealed class BusinessTemplateMerger : IDisposable
         int level,
         bool stripLeadingPageBreak,
         bool startOnNewPage,
+        out bool hadTrailingPageBreak,
         PageAnchorRequest? anchors = null,
         string numberText = "",
         Action<Wp.Paragraph>? styleTitle = null,
         bool withTitle = true,
-        bool trimTrailingBlank = false,
+        bool trimTrailingBlank = true,
         bool removeHeadingNumbers = false,
         bool autoInsertTitleIfUnmatched = false,
         Func<Wp.SectionProperties, Wp.SectionProperties>? buildInternalSection = null)
@@ -209,7 +210,7 @@ sealed class BusinessTemplateMerger : IDisposable
         OffsetBookmarks(container);
         if (stripLeadingPageBreak || startOnNewPage) StripLeadingPageBreak(container);
         if (startOnNewPage) StartOnNewPage(container);
-        if (trimTrailingBlank) TrimTrailingBlank(container);
+        hadTrailingPageBreak = trimTrailingBlank && TrimTrailingBlank(container);
         var titleParagraph = MarkOutlineLevel(container, title, level, withTitle ? heading : null, withTitle);
         PrependNumber(titleParagraph, numberText);
         if (titleParagraph is not null) styleTitle?.Invoke(titleParagraph);
@@ -509,7 +510,7 @@ sealed class BusinessTemplateMerger : IDisposable
     /// 章首另起一页：在已去掉开头分页的章首块加段前分页，不与模版自带的分页符叠加；
     /// 章首是表格时在其前插一个不占高度的分页空段，写法同整本目录之后的分页。
     /// </summary>
-    static void StartOnNewPage(Wp.Body container)
+    internal static void StartOnNewPage(Wp.Body container)
     {
         switch (container.ChildElements.FirstOrDefault(item => item is not Wp.SectionProperties))
         {
@@ -525,25 +526,42 @@ sealed class BusinessTemplateMerger : IDisposable
     }
 
     /// <summary>
-    /// 去掉章末没有文字和图片的段落（含只承载分页的段落，模版为附材料预留的空行也在其中），段内书签移到前一段；
-    /// 再去掉末段文字之后的分页，后面紧接的商务生成模板不会被推到下一页，也不会多出空白页。
+    /// 去掉章末没有实质文字和图片的空白段落（含只含空格/制表符或只承载分页的空段），段内书签由结构层移到前一段；
+    /// 再去掉末段有效内容之后的分页符，并返回被清理的章末区域是否原本带有分页请求，供后续章节统一按段前分页承接。
     /// </summary>
-    static void TrimTrailingBlank(Wp.Body container)
+    static bool TrimTrailingBlank(Wp.Body container)
     {
+        var hadPageBreak = false;
         while (container.ChildElements.LastOrDefault(item => item is not Wp.SectionProperties) is Wp.Paragraph last
             && last.ParagraphProperties?.SectionProperties is null
-            && last.Descendants<Wp.Text>().All(text => text.Text.Trim().Length == 0)
-            && !last.Descendants().Any(item => item is Wp.Drawing or Wp.Picture or Wp.EmbeddedObject or Wp.SdtElement or Wp.FieldChar))
+            && (container.Elements<Wp.Paragraph>().Skip(1).Any() || container.Elements<Wp.Table>().Any())
+            && last.Descendants<Wp.Text>().All(text => string.IsNullOrWhiteSpace(text.Text))
+            && !last.Descendants().Any(item => item is Wp.Drawing or Wp.Picture or Wp.EmbeddedObject or Wp.SdtElement or Wp.FieldChar or Wp.SimpleField))
         {
+            if ((last.ParagraphProperties?.PageBreakBefore is { } pbb && (pbb.Val is null || pbb.Val.Value))
+                || last.Descendants<Wp.Break>().Any(item => item.Type?.Value == Wp.BreakValues.Page))
+            {
+                hadPageBreak = true;
+            }
             // 段内书签由结构层移到上一段末尾。
             WordStructure.Remove(last);
         }
-        if (container.ChildElements.LastOrDefault(item => item is not Wp.SectionProperties) is not Wp.Paragraph tail) return;
-        var content = tail.Descendants().LastOrDefault(item => item is Wp.Text { Text.Length: > 0 } or Wp.Drawing or Wp.Picture or Wp.EmbeddedObject);
+        if (container.ChildElements.LastOrDefault(item => item is not Wp.SectionProperties) is not Wp.Paragraph tail)
+        {
+            return hadPageBreak;
+        }
+        var content = tail.Descendants().LastOrDefault(item =>
+            (item is Wp.Text text && !string.IsNullOrWhiteSpace(text.Text))
+            || item is Wp.Drawing or Wp.Picture or Wp.EmbeddedObject or Wp.FieldChar or Wp.SimpleField);
         foreach (var pageBreak in tail.Descendants<Wp.Break>().Where(item => item.Type?.Value == Wp.BreakValues.Page).ToList())
         {
-            if (content is null || content.IsBefore(pageBreak)) WordStructure.Remove(pageBreak);
+            if (content is null || content.IsBefore(pageBreak))
+            {
+                hadPageBreak = true;
+                WordStructure.Remove(pageBreak);
+            }
         }
+        return hadPageBreak;
     }
 
     /// <summary>章节开头几个非空顶层段落中与目录标题最接近的一段，找不到时取第一个非空段落；抽取表格位置时同样按此确定标题段。</summary>

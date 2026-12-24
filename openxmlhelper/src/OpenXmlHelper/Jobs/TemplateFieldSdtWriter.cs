@@ -275,7 +275,21 @@ static class TemplateFieldSdtWriter
             default:
                 throw new InvalidOperationException($"模版字段 {name} 的控件类型不支持填写");
         }
+        if (control.Ancestors<Wp.TableCell>().FirstOrDefault() is { } cell)
+        {
+            var blankParagraphs = cell.Elements<Wp.Paragraph>().Where(IsBlankCellParagraph).ToList();
+            if (blankParagraphs.Count > 0) WordStructure.RemoveRange(blankParagraphs);
+        }
         FillFallback(control, name, [name]);
+    }
+
+    /// <summary>判断表格单元格内的段落是否为原模板预留撑高的纯空白回车段（无非空白文字、图片、控件、域或分节）。</summary>
+    static bool IsBlankCellParagraph(Wp.Paragraph paragraph)
+    {
+        if (paragraph.ParagraphProperties?.SectionProperties is not null) return false;
+        if (paragraph.Descendants<Wp.Text>().Any(text => !string.IsNullOrWhiteSpace(text.Text))) return false;
+        return !paragraph.Descendants().Any(item =>
+            item is Wp.Drawing or Wp.Picture or Wp.EmbeddedObject or Wp.SdtElement or Wp.FieldChar or Wp.SimpleField);
     }
 
     /// <summary>所在表格单元格设置了固定宽度时取单元格宽度（扣除默认左右边距），否则取版心宽度。</summary>

@@ -217,6 +217,7 @@ static class RestrictedHtmlDocumentRenderer
             var pageElements = new List<OpenXmlElement>();
             var afterChapter = false;
             var afterGenerated = false;
+            var pendingPageBreak = false;
             do
             {
                 var range = ranges[index++];
@@ -248,12 +249,14 @@ static class RestrictedHtmlDocumentRenderer
                         BusinessTemplateMerger.ApplySectionPageSettings(internalSect, sourceSect, pageTemplate && chrome.HasLayout, copySectionType: true);
                         return internalSect;
                     }
+                    var extStartOnNewPage = afterChapter && (pendingPageBreak || afterGenerated || (level == 1 && level1PageBreak));
                     pageElements.AddRange(extMerger.ImportChapter(
                         externalChapterId,
                         range.GetAttribute("data-yb-business-title") ?? "",
                         level,
                         stripLeadingPageBreak: !afterChapter,
-                        startOnNewPage: afterChapter && level == 1 && level1PageBreak,
+                        startOnNewPage: extStartOnNewPage,
+                        out var extTrailingBreak,
                         new PageAnchorRequest(
                             SplitAnchorIds(range.GetAttribute("data-yb-anchor-start")),
                             SplitAnchorIds(range.GetAttribute("data-yb-anchor-end")),
@@ -261,12 +264,13 @@ static class RestrictedHtmlDocumentRenderer
                         OutlineNumberText(outlineNumber, format, level),
                         !useTemplate || front ? null : title => ApplyHeadingLook(title, format, level, firstLineTwips: -1),
                         withTitle: true,
-                        trimTrailingBlank: index < ranges.Count && ranges[index].GetAttribute("data-yb-generated") is not null,
+                        trimTrailingBlank: true,
                         removeHeadingNumbers: unifyNumber,
                         autoInsertTitleIfUnmatched: true,
                         buildInternalSection: BuildExternalInternalSection));
                     afterChapter = true;
                     afterGenerated = false;
+                    pendingPageBreak = extTrailingBreak;
                     continue;
                 }
                 var chapterId = range.GetAttribute("data-yb-business-chapter");
@@ -276,8 +280,8 @@ static class RestrictedHtmlDocumentRenderer
                     var generated = range.GetAttribute("data-yb-generated");
                     if (!businessPage && generated is null) throw new InvalidOperationException("商务模版章节必须位于 business 页面范围");
                     // 组首或父目录标题之后的章节去掉开头分页；相邻章节之间保留模版自带的分页。
-                    // attach 另起一页，body 紧接所挂章节；商务生成模板之后的章节，以及开启一级标题另起页时的一级章节，章首另起一页。
-                    // 下一个范围是商务生成模板时去掉章末空段，避免空白页、正文不接在标题后。
+                    // attach 另起一页，body 紧接所挂章节；商务生成模板之后的章节、前章末尾原带分页符的章节，以及开启一级标题另起页时的一级章节，章首另起一页。
+                    // 所有导出章节统一去掉章末预留空段，避免填完内容后空行溢到下一页撑出空白页。
                     // 标题段外观跟随模板样式范围（data-yb-export-template）；封面等前置页和无标题正文始终保持模版原样。
                     // 商务章节编号由 data-yb-outline-number 控制：非空时去掉原模板标题编号并按导出模板前插统一编号，为空时保留原模板标题编号。
                     var level = int.TryParse(range.GetAttribute("data-yb-business-level"), out var parsedLevel) ? parsedLevel : 1;
@@ -289,7 +293,7 @@ static class RestrictedHtmlDocumentRenderer
                     {
                         "attach" => pageElements.Count > 0,
                         "body" => false,
-                        _ => afterChapter && (afterGenerated || (level == 1 && level1PageBreak)),
+                        _ => afterChapter && (pendingPageBreak || afterGenerated || (level == 1 && level1PageBreak)),
                     };
                     pageElements.AddRange(merger!.ImportChapter(
                         chapterId,
@@ -297,6 +301,7 @@ static class RestrictedHtmlDocumentRenderer
                         level,
                         stripLeadingPageBreak: generated is null && !afterChapter,
                         startOnNewPage: startOnNewPage,
+                        out var chapterTrailingBreak,
                         new PageAnchorRequest(
                             SplitAnchorIds(range.GetAttribute("data-yb-anchor-start")),
                             SplitAnchorIds(range.GetAttribute("data-yb-anchor-end")),
@@ -304,14 +309,17 @@ static class RestrictedHtmlDocumentRenderer
                         OutlineNumberText(outlineNumber, format, level),
                         !useTemplate || front || generated == "body" ? null : title => ApplyHeadingLook(title, format, level, firstLineTwips: -1),
                         withTitle: generated != "body",
-                        trimTrailingBlank: index < ranges.Count && ranges[index].GetAttribute("data-yb-generated") is not null,
+                        trimTrailingBlank: true,
                         removeHeadingNumbers: unifyNumber));
                     afterChapter = true;
                     afterGenerated = generated is not null;
+                    pendingPageBreak = generated == "body" ? (pendingPageBreak || chapterTrailingBreak) : chapterTrailingBreak;
                     continue;
                 }
+                var applyPendingBreak = pendingPageBreak && pageElements.Count > 0;
                 afterChapter = false;
                 afterGenerated = false;
+                pendingPageBreak = false;
                 var rangeFormat = range.GetAttribute("data-yb-export-template") == "true" ? format : basic;
                 WordStructure.ClearContent(body);
                 body.AppendChild(section.CloneNode(true));
@@ -327,6 +335,10 @@ static class RestrictedHtmlDocumentRenderer
                     toc = new TocState(tocSdt, tocSdt.PreviousSibling() as Wp.Paragraph ?? throw new InvalidOperationException("目录缺少标题"), rangeFormat);
                 }
                 ApplyFormatting(document, rangeFormat, prepared.Tables, rangeOnly: true);
+                if (applyPendingBreak)
+                {
+                    BusinessTemplateMerger.StartOnNewPage(body);
+                }
                 foreach (var element in body.ChildElements.Where(item => item is not Wp.SectionProperties).ToList())
                 {
                     pageElements.Add(WordStructure.Detach(element));
