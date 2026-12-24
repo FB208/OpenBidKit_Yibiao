@@ -78,7 +78,7 @@ sealed class TemplateLayoutCell
     public List<TemplateLayoutBlock> Blocks { get; set; } = [];
 }
 
-/// <summary>段落片段：文字（可带加粗、下划线）、行内字段控件、换行或制表位，四者互斥。</summary>
+/// <summary>段落片段：文字（可带加粗、下划线、标题原编号标记）、行内字段控件、换行或制表位。</summary>
 sealed class TemplateLayoutSegment
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -87,6 +87,9 @@ sealed class TemplateLayoutSegment
     public bool? Bold { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? Underline { get; set; }
+    [JsonPropertyName("heading_number")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? HeadingNumber { get; set; }
     [JsonPropertyName("field_id")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? FieldId { get; set; }
@@ -155,8 +158,14 @@ sealed class TemplateLayoutReader
             case Wp.Table table:
                 return [ReadTable(table)];
             case Wp.SdtBlock control:
+                var blockTag = ControlTagOf(control);
+                if (blockTag.StartsWith(TemplateFieldSdtWriter.FormatTagPrefix, StringComparison.Ordinal)) return [];
                 var content = control.SdtContentBlock?.ChildElements.SelectMany(ReadBlock).ToList() ?? [];
-                return FieldIdOf(control) is { } fieldId
+                if (blockTag.StartsWith(TemplateFieldSdtWriter.HeadingNumberTagPrefix, StringComparison.Ordinal))
+                {
+                    MarkHeadingNumberBlocks(content);
+                }
+                return FieldIdOf(blockTag) is { } fieldId
                     ? [new TemplateLayoutBlock { Type = "field", FieldId = fieldId, Blocks = content }]
                     : content;
             case Wp.CustomXmlBlock custom:
@@ -196,35 +205,40 @@ sealed class TemplateLayoutReader
         return blocks;
     }
 
-    /// <summary>按文档顺序收集段落内的文字、字段控件、换行和制表位；文本框只取 mc:Choice 中的内容。</summary>
-    void ReadInline(OpenXmlElement container, Wp.Paragraph paragraph, List<TemplateLayoutSegment> segments, List<Wp.TextBoxContent> textBoxes)
+    /// <summary>按文档顺序收集段落内的文字、字段控件、换行和制表位（跳过导出必删格式文字，标记标题原编号）；文本框只取 mc:Choice 中的内容。</summary>
+    void ReadInline(OpenXmlElement container, Wp.Paragraph paragraph, List<TemplateLayoutSegment> segments, List<Wp.TextBoxContent> textBoxes, bool headingNumber = false)
     {
         foreach (var child in container.ChildElements)
         {
             switch (child)
             {
                 case Wp.Run run:
-                    ReadRun(run, paragraph, segments, textBoxes);
-                    break;
-                case Wp.SdtRun control when FieldIdOf(control) is { } fieldId:
-                    segments.Add(new TemplateLayoutSegment { FieldId = fieldId });
+                    ReadRun(run, paragraph, segments, textBoxes, headingNumber);
                     break;
                 case Wp.SdtRun control:
-                    if (control.SdtContentRun is { } content) ReadInline(content, paragraph, segments, textBoxes);
+                    var inlineTag = ControlTagOf(control);
+                    if (inlineTag.StartsWith(TemplateFieldSdtWriter.FormatTagPrefix, StringComparison.Ordinal)) break;
+                    if (FieldIdOf(inlineTag) is { } fieldId)
+                    {
+                        segments.Add(new TemplateLayoutSegment { FieldId = fieldId });
+                        break;
+                    }
+                    var isHeadingNum = headingNumber || inlineTag.StartsWith(TemplateFieldSdtWriter.HeadingNumberTagPrefix, StringComparison.Ordinal);
+                    if (control.SdtContentRun is { } content) ReadInline(content, paragraph, segments, textBoxes, isHeadingNum);
                     break;
                 case Wp.DeletedRun or Wp.ParagraphProperties:
                     break;
                 case AlternateContent alternate:
-                    if (alternate.GetFirstChild<AlternateContentChoice>() is { } choice) ReadInline(choice, paragraph, segments, textBoxes);
+                    if (alternate.GetFirstChild<AlternateContentChoice>() is { } choice) ReadInline(choice, paragraph, segments, textBoxes, headingNumber);
                     break;
                 case Wp.Hyperlink or Wp.SimpleField or Wp.InsertedRun or Wp.CustomXmlRun or Wp.MoveToRun:
-                    ReadInline(child, paragraph, segments, textBoxes);
+                    ReadInline(child, paragraph, segments, textBoxes, headingNumber);
                     break;
             }
         }
     }
 
-    void ReadRun(Wp.Run run, Wp.Paragraph paragraph, List<TemplateLayoutSegment> segments, List<Wp.TextBoxContent> textBoxes)
+    void ReadRun(Wp.Run run, Wp.Paragraph paragraph, List<TemplateLayoutSegment> segments, List<Wp.TextBoxContent> textBoxes, bool headingNumber = false)
     {
         var bold = ResolveBold(run, paragraph);
         var underline = run.RunProperties?.Underline?.Val?.Value is { } value && value != Wp.UnderlineValues.None;
@@ -233,7 +247,7 @@ sealed class TemplateLayoutReader
             switch (child)
             {
                 case Wp.Text text when text.Text.Length > 0:
-                    segments.Add(new TemplateLayoutSegment { Text = text.Text, Bold = bold ? true : null, Underline = underline ? true : null });
+                    segments.Add(new TemplateLayoutSegment { Text = text.Text, Bold = bold ? true : null, Underline = underline ? true : null, HeadingNumber = headingNumber ? true : null });
                     break;
                 case Wp.TabChar:
                     segments.Add(new TemplateLayoutSegment { Tab = true });
@@ -245,7 +259,7 @@ sealed class TemplateLayoutReader
                     segments.Add(new TemplateLayoutSegment { Break = true });
                     break;
                 case Wp.NoBreakHyphen:
-                    segments.Add(new TemplateLayoutSegment { Text = "-", Bold = bold ? true : null });
+                    segments.Add(new TemplateLayoutSegment { Text = "-", Bold = bold ? true : null, HeadingNumber = headingNumber ? true : null });
                     break;
                 case AlternateContent alternate:
                     if (alternate.GetFirstChild<AlternateContentChoice>() is { } choice) CollectTextBoxes(choice, textBoxes);
@@ -274,7 +288,8 @@ sealed class TemplateLayoutReader
         {
             var previous = merged.LastOrDefault();
             if (segment.Text is not null && previous?.Text is not null
-                && previous.Bold == segment.Bold && previous.Underline == segment.Underline)
+                && previous.Bold == segment.Bold && previous.Underline == segment.Underline
+                && previous.HeadingNumber == segment.HeadingNumber)
             {
                 previous.Text += segment.Text;
                 continue;
@@ -470,11 +485,30 @@ sealed class TemplateLayoutReader
             : null;
     }
 
-    static string? FieldIdOf(Wp.SdtElement control)
+    static string ControlTagOf(Wp.SdtElement control)
     {
-        var tag = control.GetFirstChild<Wp.SdtProperties>()?.GetFirstChild<Wp.Tag>()?.Val?.Value ?? "";
+        return control.GetFirstChild<Wp.SdtProperties>()?.GetFirstChild<Wp.Tag>()?.Val?.Value ?? "";
+    }
+
+    static string? FieldIdOf(string tag)
+    {
         return tag.StartsWith(TemplateFieldSdtWriter.TagPrefix, StringComparison.Ordinal)
             ? tag[TemplateFieldSdtWriter.TagPrefix.Length..]
             : null;
+    }
+
+    static void MarkHeadingNumberBlocks(IEnumerable<TemplateLayoutBlock> blocks)
+    {
+        foreach (var block in blocks)
+        {
+            if (block.Segments is not null)
+            {
+                foreach (var segment in block.Segments)
+                {
+                    if (segment.Text is not null) segment.HeadingNumber = true;
+                }
+            }
+            if (block.Blocks is not null) MarkHeadingNumberBlocks(block.Blocks);
+        }
     }
 }

@@ -709,6 +709,107 @@ test('商务生成模板：只校验能否执行，占位与已有字段同名�
   assert.match(messages({ generated: [{ ...commitment, blocks: [{ text: '{{未定义}}' }] }] }), /“未定义”既不是模版中已有的字段，也没有在 fields 中定义/);
   assert.match(messages({ generated: [{ ...material, blocks: [{ attachment: '投标日期' }], fields: [] }] }), /attachment 只能引用附件字段/);
 
+  // 补充校验：title_only 章节必须用 body（禁止 attach 另建子标题）、已有正文/字段章节禁止误用 body、人工填写章节禁止挂载 generated，且 buildChapterInputs 显式透出章节状态与非签章人工字段。
+  const { buildChapterInputs, buildFieldsInput, isTitleOnlyChapter } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
+  const richOutline = [
+    ...outline,
+    { id: 'n-manual', title: '图纸分册', content_mode: 'manual-fill' },
+    { id: 'n-qual', title: '资格证明汇总', content_mode: 'template-fill' },
+  ];
+  const richFields = [
+    ...fields,
+    { id: 'f4', name: '特殊人工资料', subject: '投标人', fill_by: 'manual', kind: 'attachment', section: '业绩一览表' },
+    { id: 'f5', name: '法定代表人签字', subject: '法定代表人', fill_by: 'manual', kind: 'text', signature: true, section: '业绩一览表' },
+    { id: 'f6', name: '投标人营业执照', subject: '投标人', fill_by: 'ai', kind: 'attachment', section: '业绩一览表' },
+    { id: 'f7', name: '投标人营业执照', subject: '投标人', fill_by: 'ai', kind: 'attachment', section: '资格证明汇总' },
+  ];
+  const richChapters = [
+    {
+      id: 'n-perf',
+      title: '业绩一览表',
+      auto_fill: true,
+      blocks: [
+        { type: 'paragraph', segments: [{ text: '业绩一览表' }] },
+        { type: 'paragraph', segments: [{ field_id: 'f4' }, { field_id: 'f5' }, { field_id: 'f6' }] },
+      ],
+    },
+    {
+      id: 'n-other',
+      title: '其他资料',
+      auto_fill: true,
+      blocks: [{ type: 'paragraph', segments: [{ text: '其他资料' }] }],
+    },
+    {
+      id: 'n-manual',
+      title: '图纸分册',
+      auto_fill: false,
+      blocks: [{ type: 'paragraph', segments: [{ text: '图纸分册' }] }],
+    },
+    {
+      id: 'n-qual',
+      title: '资格证明汇总',
+      auto_fill: true,
+      blocks: [
+        { type: 'paragraph', segments: [{ text: '资格证明汇总' }] },
+        { type: 'paragraph', segments: [{ field_id: 'f7' }] },
+      ],
+    },
+  ];
+  assert.deepEqual(buildChapterInputs(richChapters, richOutline, richFields), [
+    { number: '1', title: '业绩一览表', manual_fields: ['特殊人工资料'] },
+    { number: '3', title: '其他资料', title_only: true },
+    { number: '4', title: '图纸分册', auto_fill: false },
+    { number: '5', title: '资格证明汇总' },
+  ]);
+  const fieldsInput = buildFieldsInput(buildFillUnits(richFields), []);
+  const licenseInput = fieldsInput.fields.find((item) => item.name === '投标人营业执照');
+  assert.deepEqual(licenseInput?.sections, ['业绩一览表', '资格证明汇总'], '跨章同名字段应透出全部所属章节');
+  const richBaseValues = [...base.values, { name: '投标人营业执照', image_id: 'img1' }];
+  const checkRich = (generatedItems, extraValues = []) => checkBusinessTemplateFillResult(
+    JSON.stringify({ ...base, values: [...richBaseValues, ...extraValues], generated: generatedItems }),
+    buildFillUnits(richFields),
+    new Set(['img1']),
+    richOutline,
+    { fields: richFields, chapters: richChapters },
+  ).issues.map((item) => item.message).join('；');
+  assert.match(checkRich([{ ...material, after: '3' }], [{ name: '某项目合同扫描件', image_id: 'img1' }]), /title_only=true.*必须使用 mode="body".*禁止使用 mode="attach"/);
+  assert.match(checkRich([{ ...body, after: '1' }], [{ name: '其他资料说明', value: '说明' }]), /已有正文或待填字段（非 title_only）/);
+  assert.match(checkRich([{ ...material, after: '4' }], [{ name: '某项目合同扫描件', image_id: 'img1' }]), /人工填写章节.*不得向人工填写章节挂载 generated/);
+  assert.match(
+    checkRich([{ mode: 'attach', after: '5', title: '营业执照副本', basis: '资格要求', blocks: [{ attachment: '投标人营业执照' }] }]),
+    /原模版中已有附件槽位.*请勿通过 generated 重复追加/,
+  );
+  assert.equal(checkRich([body], [{ name: '其他资料说明', value: '营业执照' }]), '');
+
+  // 真实 OpenXmlHelper 版式读取：独立标题原编号段（heading-number）与导出必删填写说明段（removals）不计入正文，章节仍判为 title_only=true。
+  const { candidates: taxCandidates } = await scanFile('title-only-format-source', [
+    para('附件2-3'),
+    para('第三节 依法缴纳税收证明', '<w:pStyle w:val="1"/>'),
+    para('（注：此处粘贴近半年纳税证明复印件并加盖公章）'),
+    para(''),
+    sectPr(),
+  ].join(''), [{ id: 't-tax', title: '依法缴纳税收证明', auto_fill: true, start_block: 0, end_block: 4 }]);
+  await service.runJob({
+    action: 'apply-template-fields',
+    request: {
+      input: 'technical-plan/title-only-format-source.docx',
+      output: 'technical-plan/title-only-format-template.docx',
+      fields_output: 'technical-plan/title-only-format-fields.json',
+      fields: [],
+      ignored_candidate_ids: taxCandidates.map((item) => item.candidate_id),
+      headings: [{ chapter_id: 't-tax', at: 'b1' }],
+      removals: [
+        { at: 'b0', text: '附件2-3', kind: 'heading-number' },
+        { at: 'b2', text: '（注：此处粘贴近半年纳税证明复印件并加盖公章）' },
+      ],
+    },
+    timeoutMs: 60000,
+  });
+  const taxLayout = await readTemplateLayout({ openXmlHelperService: service, input: 'technical-plan/title-only-format-template.docx' });
+  const taxText = taxLayout.blocks.flatMap((block) => (block.segments || []).map((seg) => seg.text || '')).join('\n');
+  assert.ok(!taxText.includes('此处粘贴近半年纳税证明'), '导出必删格式说明不再出现在版式块中');
+  assert.equal(isTitleOnlyChapter(taxLayout.blocks), true, '仅含独立标题编号段、标题段和待删格式说明段的章节应判为 title_only=true');
+
   // 助手追加到底稿末尾：提取章节块号不变，标题段带标题书签，签章标记和原句由助手补齐，之后可按字段 ID 回填。
   samples.buildDocx(planDir, 'generated-blank.docx', [para('业绩一览表'), para('正文'), sectPr()].join(''));
   const appended = await appendGeneratedChapters({

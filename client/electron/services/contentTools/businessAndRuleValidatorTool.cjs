@@ -9,8 +9,10 @@ const {
   FILL_VALUE_KEYS,
   OPTION_KINDS,
   buildFillUnits,
+  collectLayoutFieldIds,
   collectRuleTableSpecs,
   groupTableUnits,
+  isTitleOnlyChapter,
   loadBusinessFillScope,
   unitLabel,
   rowLabel,
@@ -243,6 +245,7 @@ function readGeneratedTemplates(items = [], scope, outline, pageNodes, issues, {
 } = {}) {
   const leaves = new Map(collectOutlineLeaves(numberOutline(outline)).map(({ item }) => [item.number, item]));
   const scopeChapters = new Map((scope.chapters || []).map(chapter => [chapter.id, chapter]));
+  const scopeFieldsById = new Map((scope.fields || []).map(field => [field.id, field]));
   const existing = new Map();
   for (const field of scope.fields || []) {
     if (!field.table_id && !isRuleField(field) && !existing.has(field.name)) existing.set(field.name, field);
@@ -267,13 +270,35 @@ function readGeneratedTemplates(items = [], scope, outline, pageNodes, issues, {
   items.forEach((item, index) => {
     const label = `generated 第 ${index + 1} 项${item.title ? `“${item.title.trim()}”` : ''}`;
     const node = leaves.get(item.after.trim());
+    const chapter = node ? scopeChapters.get(node.id) : null;
+    const chapterAttachmentNames = new Set();
+    if (chapter && Array.isArray(chapter.blocks)) {
+      for (const fieldId of collectLayoutFieldIds(chapter.blocks)) {
+        const field = scopeFieldsById.get(fieldId);
+        if (field?.kind === 'attachment') chapterAttachmentNames.add(field.name);
+      }
+    }
     let section = item.title?.trim() || '';
     if (!node) {
       issues.push(blockingIssue(outputFile, `${label} 的 after“${item.after}”不是 ${outlineInputFile} 中的目录叶子编号`));
-    } else if (item.mode === 'body') {
-      const chapter = scopeChapters.get(node.id);
-      if (!chapter) issues.push(blockingIssue(outputFile, `${label} 是 body，after“${item.after}”须是商务模版章节（见 ${fieldsInputFile} 的 chapters）`));
-      else section = chapter.title;
+    } else {
+      const isManualChapter = node.content_mode === 'manual-fill' || chapter?.auto_fill === false;
+      const hasLoadedBlocks = Boolean(chapter && Array.isArray(chapter.blocks));
+      const chapterTitleOnly = hasLoadedBlocks && isTitleOnlyChapter(chapter.blocks);
+      if (isManualChapter) {
+        issues.push(blockingIssue(outputFile, `${label} 的 after“${item.after}”（${node.title}）是人工填写章节，不得向人工填写章节挂载 generated 商务生成模板`));
+      } else if (item.mode === 'body') {
+        if (!chapter) {
+          issues.push(blockingIssue(outputFile, `${label} 是 body，after“${item.after}”须是商务模版章节（见 ${fieldsInputFile} 的 chapters）`));
+        } else {
+          if (hasLoadedBlocks && !chapterTitleOnly) {
+            issues.push(blockingIssue(outputFile, `${label} 的 after“${item.after}”（${chapter.title}）已有正文或待填字段（非 title_only），请直接填写其既有字段，确需在其后附加额外证明材料时使用 mode="attach"`));
+          }
+          section = chapter.title;
+        }
+      } else if (item.mode === 'attach' && chapterTitleOnly) {
+        issues.push(blockingIssue(outputFile, `${label} 的 after“${item.after}”（${chapter.title}）在 ${fieldsInputFile} 中为 title_only=true（仅有标题无正文），补充该章正文或附件材料必须使用 mode="body"（不写 title），禁止使用 mode="attach" 另建下级子标题`));
+      }
     }
     if (item.mode === 'attach' && !item.title) issues.push(blockingIssue(outputFile, `${label} 是 attach，必须写 title`));
     const addField = (name, kind) => {
@@ -296,7 +321,11 @@ function readGeneratedTemplates(items = [], scope, outline, pageNodes, issues, {
         return { segments: [] };
       }
       if (block.attachment) {
-        const id = addField(block.attachment.trim(), 'attachment');
+        const attachmentName = block.attachment.trim();
+        if (chapterAttachmentNames.has(attachmentName)) {
+          issues.push(blockingIssue(outputFile, `${label} 引用的附件“${attachmentName}”在章节“${chapter.title}”原模版中已有附件槽位，填写该字段即可自动回填至本章，请勿通过 generated 重复追加`));
+        }
+        const id = addField(attachmentName, 'attachment');
         return { segments: id ? [{ field_id: id }] : [] };
       }
       const segments = [];

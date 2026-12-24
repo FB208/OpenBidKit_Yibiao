@@ -739,7 +739,7 @@ function createMaterialCatalog({
         });
         const units = buildFillUnits(scope.fields);
         const { outline } = definitions['outline.tree'].read();
-        const chapters = buildChapterInputs(scope.chapters, outline);
+        const chapters = buildChapterInputs(scope.chapters, outline, scope.fields);
         return [{
           path: FIELDS_INPUT_FILE,
           content: formatFieldsInputJson(buildFieldsInput(units, chapters)),

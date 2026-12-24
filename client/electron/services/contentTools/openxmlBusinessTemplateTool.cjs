@@ -71,7 +71,7 @@ function groupFieldUnits(allFields = []) {
         kind: FIELD_KINDS.has(field.kind) ? field.kind : 'text',
         fill_by: field.fill_by,
         ...(field.subject ? { subject: field.subject } : {}),
-        ...(field.section ? { section: field.section } : {}),
+        ...(field.section ? { section: field.section, sections: [field.section] } : {}),
         ...(field.instruction ? { instruction: field.instruction } : {}),
         ...(OPTION_KINDS.has(field.kind) ? { options: field.options || [] } : {}),
         ...(perRow ? { table_id: field.table_id, row: field.row, ...(field.entry ? { entry: true } : {}) } : {}),
@@ -80,6 +80,10 @@ function groupFieldUnits(allFields = []) {
       };
       unitsByKey.set(key, unit);
       units.push(unit);
+    } else if (field.section) {
+      if (!unit.section) unit.section = field.section;
+      if (!unit.sections) unit.sections = [field.section];
+      else if (!unit.sections.includes(field.section)) unit.sections.push(field.section);
     }
     unit.field_ids.push(field.id);
   }
@@ -182,6 +186,7 @@ function buildFieldsInput(units, chapters = []) {
     fields: units.filter(unit => !unit.table_id).map(unit => ({
       ...describeUnit(unit),
       ...(unit.section ? { section: unit.section } : {}),
+      ...(unit.sections?.length > 1 ? { sections: unit.sections } : {}),
       count: unit.field_ids.length,
     })),
     tables: [...groupTableUnits(units).values()].map(table => ({
@@ -387,22 +392,39 @@ async function loadBusinessFillScope({ workspaceStore, openXmlHelperService, sig
   return { template, layout, chapters, fields: (template.fields || []).filter(field => fieldIds.has(field.id)) };
 }
 
-// 判断提取章节是否仅有标题而无正文、字段或表格。
+// 判断提取章节是否仅有标题（忽略标题原编号片段）而无正文、字段或表格。
 function isTitleOnlyChapter(blocks = []) {
   if (collectLayoutFieldIds(blocks).size || blocks.some(block => block.type === 'table')) return false;
-  return blocks.filter(block => (block.segments || []).some(segment => textOf(segment.text))).length <= 1;
+  return blocks.filter(block => (block.segments || []).some(segment => !segment.heading_number && textOf(segment.text))).length <= 1;
 }
 
-// 构造商务填写 Agent 的章节输入清单。
-function buildChapterInputs(chapters, outline) {
+// 构造商务填写 Agent 的章节输入清单（显式标注纯标题章、人工填写章与章内既有非签章人工槽位）。
+function buildChapterInputs(chapters, outline, fields = []) {
   const numbers = new Map(collectOutlineLeaves(numberOutline(outline)).map(({ item }) => [item.id, item.number]));
+  const fieldsById = new Map((fields || []).map(field => [field.id, field]));
   return chapters
     .filter(chapter => !chapter.generated && numbers.has(chapter.id))
-    .map(chapter => ({
-      number: numbers.get(chapter.id),
-      title: chapter.title,
-      ...(isTitleOnlyChapter(chapter.blocks) ? { title_only: true } : {}),
-    }));
+    .map((chapter) => {
+      const autoFill = chapter.auto_fill !== false;
+      const titleOnly = autoFill && isTitleOnlyChapter(chapter.blocks);
+      const manualFields = [];
+      const seenNames = new Set();
+      for (const fieldId of collectLayoutFieldIds(chapter.blocks)) {
+        const field = fieldsById.get(fieldId);
+        if (!field || field.fill_by !== 'manual' || field.signature || isRuleField(field)) continue;
+        if (!seenNames.has(field.name)) {
+          seenNames.add(field.name);
+          manualFields.push(field.name);
+        }
+      }
+      return {
+        number: numbers.get(chapter.id),
+        title: chapter.title,
+        ...(!autoFill ? { auto_fill: false } : {}),
+        ...(titleOnly ? { title_only: true } : {}),
+        ...(manualFields.length ? { manual_fields: manualFields } : {}),
+      };
+    });
 }
 
 // 模块内统一串行队列，保证商务生成模板写 bid-template-base.docx 与商务填写、规则页码、动态事实重回填读 base 写 bid-template.docx 严格互斥串行。
@@ -912,7 +934,7 @@ async function executeDirect({
     const units = buildFillUnits(scope.fields);
     stageBag.businessScope = scope;
     stageBag.businessUnits = units;
-    if (!units.length && !scope.chapters.some(ch => isTitleOnlyChapter(ch.blocks))) {
+    if (!units.length && !scope.chapters.some(ch => ch.auto_fill !== false && isTitleOnlyChapter(ch.blocks))) {
       const runtimeFacts = catalog.read('runtime.facts');
       await renderBusinessTemplate({
         workspaceStore,
