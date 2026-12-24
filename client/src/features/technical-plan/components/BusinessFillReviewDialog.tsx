@@ -113,8 +113,8 @@ function BusinessFillReviewDialog({
   // 清单表按当前输入逐行判断，未使用的空行导出时留空，不计入待处理和总数。
   const idleKeys = findIdleListUnitKeys(units, (unit) => !unit.signature && isFilled(unit, draftOf(unit)));
   const pendingUnits = layoutIndex.orderedUnits.filter((unit) => isPending(unit, draftOf(unit), idleKeys.has(unit.key)));
-  // 签章位置和未使用的空行不计入。
-  const countedUnits = units.filter((unit) => !unit.signature && !idleKeys.has(unit.key));
+  // 签章位置、未使用的空行与未手填的选填留空项不计入。
+  const countedUnits = units.filter((unit) => !unit.signature && !idleKeys.has(unit.key) && !(unit.blank && !isFilled(unit, draftOf(unit))));
   const filledCount = countedUnits.filter((unit) => isFilled(unit, draftOf(unit))).length;
 
   // 首次修改字段值时通知 Main 停止本次自动确认。

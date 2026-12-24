@@ -22,12 +22,14 @@ static class TemplateFieldSdtWriter
         var written = new List<OpenXmlElement>();
         if (candidate.Target is Wp.SdtRun existing)
         {
+            RelaxExactTableRowHeight(existing);
             UpdateExistingControl(existing, field, wordId, written);
             return written;
         }
 
         if (candidate.Target is Wp.SdtBlock existingBlock)
         {
+            RelaxExactTableRowHeight(existingBlock);
             UpdateExistingBlockControl(existingBlock, field, wordId, written);
             return written;
         }
@@ -37,6 +39,7 @@ static class TemplateFieldSdtWriter
             throw new InvalidOperationException($"候选位置已失效：{candidate.CandidateId}");
         }
 
+        RelaxExactTableRowHeight(paragraph);
         switch (candidate.Kind)
         {
             case TemplateFieldKinds.CheckboxGroup when candidate.TargetGroup is { Count: > 1 } group:
@@ -73,6 +76,7 @@ static class TemplateFieldSdtWriter
             throw new InvalidOperationException($"候选位置已失效：{candidate.CandidateId}");
         }
 
+        RelaxExactTableRowHeight(paragraph);
         var written = new List<OpenXmlElement>();
         var anchor = paragraph;
         var fallbackAnchor = candidate.FallbackTarget;
@@ -104,6 +108,7 @@ static class TemplateFieldSdtWriter
         Func<uint> nextDrawingId)
     {
         var written = new List<OpenXmlElement>();
+        RelaxExactTableRowHeight(control);
         var properties = control.GetFirstChild<Wp.SdtProperties>();
         // 原件自带控件处于占位显示时，Word 会把写入内容当作灰色占位，点击即清空。
         if (properties is not null) WordStructure.RemoveChildren<Wp.ShowingPlaceholder>(properties);
@@ -829,6 +834,17 @@ static class TemplateFieldSdtWriter
         }
         run.AppendChild(new Wp.Text(text) { Space = SpaceProcessingModeValues.Preserve });
         return run;
+    }
+
+    /// <summary>所在表格行设置了固定行高（Exact）时改为最小值（AtLeast），保持单行原高且多行或填图时不裁切。</summary>
+    static void RelaxExactTableRowHeight(OpenXmlElement anchor)
+    {
+        var rowHeight = anchor.Ancestors<Wp.TableRow>().FirstOrDefault()
+            ?.TableRowProperties?.GetFirstChild<Wp.TableRowHeight>();
+        if (rowHeight?.HeightType?.Value == Wp.HeightRuleValues.Exact)
+        {
+            rowHeight.HeightType = Wp.HeightRuleValues.AtLeast;
+        }
     }
 
     static string ReadRunText(Wp.Run run) => TemplateFieldScanner.RunText(run);

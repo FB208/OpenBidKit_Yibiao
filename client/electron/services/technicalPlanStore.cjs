@@ -1,4 +1,11 @@
-const { isHtmlBodyMode, numberOutline, ruleBasisFields } = require('./technicalPlanOutline.cjs');
+const {
+  ADAPTIVE_BUSINESS_CONTENT_MODES,
+  collectActiveBidTemplateChapterIds,
+  isEffectiveHtmlBodyLeaf,
+  isHtmlBodyMode,
+  numberOutline,
+  ruleBasisFields,
+} = require('./technicalPlanOutline.cjs');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -1200,7 +1207,13 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     if (runtime && typeof runtime === 'object') {
       const { business_fill: _bf, rule_page: _rp, locked_bid_total: _locked, ...rest } = runtime;
       if (Array.isArray(rest.tasks)) {
-        rest.tasks = rest.tasks.filter((item) => item?.taskId !== 'cat:template-fill' && item?.taskId !== 'cat:rule-page');
+        rest.tasks = rest.tasks.filter((item) => (
+          item?.outputKind !== 'business-template'
+          && item?.outputKind !== 'rule-table'
+          && item?.taskId !== 'cat:template-fill'
+          && item?.taskId !== 'cat:rule-page'
+          && item?.taskId !== 'flow:business-render'
+        ));
       }
       updateMeta({ content_generation_runtime_json: Object.keys(rest).length ? JSON.stringify(rest) : null });
     }
@@ -1246,12 +1259,28 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     writeBidTemplateFile(bidTemplateBlankPath, tempPath => fs.copyFileSync(bidTemplatePath, tempPath));
   }
 
-  // entries 按字段 id 给出 value / selected / image_id / unresolved_reason / blank 之一，未列出的字段清除旧值。
-  function saveBidTemplateFieldValues(entries) {
-    const payload = readBidTemplateFields();
-    payload.fields = payload.fields.map(field => ({ ...withoutBidTemplateFillValues(field), ...(entries[field.id] || {}) }));
+  // 原子写回完整商务模版字段清单 JSON。
+  function writeBidTemplateFieldsPayload(payload) {
     writeBidTemplateFile(bidTemplateFieldsPath, tempPath => fs.writeFileSync(tempPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf-8'));
     return payload;
+  }
+
+  // 读取当前有效商务模版章节 ID 列表（双模态商务专项无实际表单字段时不计入）。
+  function getActiveBidTemplateChapterIds(outline = null) {
+    if (!fs.existsSync(bidTemplatePath) || !fs.existsSync(bidTemplateFieldsPath)) return [];
+    const resolvedOutline = outline ?? (loadOutlineData(readMetaRow())?.outline || []);
+    return collectActiveBidTemplateChapterIds(readBidTemplateFields(), resolvedOutline);
+  }
+
+  // entries 按字段 id 给出 value / selected / image_id / unresolved_reason / blank 之一；传 scopedFieldIds 时仅更新指定切片内字段，保留他章已填值。
+  function saveBidTemplateFieldValues(entries, { scopedFieldIds = null } = {}) {
+    const payload = readBidTemplateFields();
+    const scopedSet = scopedFieldIds ? new Set(scopedFieldIds) : null;
+    payload.fields = payload.fields.map((field) => {
+      if (scopedSet && !scopedSet.has(field.id) && !Object.hasOwn(entries, field.id)) return field;
+      return { ...withoutBidTemplateFillValues(field), ...(entries[field.id] || {}) };
+    });
+    return writeBidTemplateFieldsPayload(payload);
   }
 
   // 规则和页码编制结果：没有时为 null。
@@ -2318,8 +2347,10 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       contentGenerationOptions: generationConfig.contentGenerationOptions,
       contentGenerationRuntime: safeJsonParse(meta.content_generation_runtime_json, undefined),
       bidTemplateExists,
-      // 正文页据此判断非 AI 小节是否有可预览的商务模版章节。
-      bidTemplateChapterIds: bidTemplateExists ? (readBidTemplateFields().chapters || []).map(chapter => chapter.id).filter(Boolean) : [],
+      // 正文页据此判断非纯 HTML 小节是否有可预览的有效商务模版章节。
+      bidTemplateChapterIds: bidTemplateExists
+        ? collectActiveBidTemplateChapterIds(readBidTemplateFields(), outlineData?.outline)
+        : [],
       contentGenerationSections: loadContentSections(outlineData),
       contentGenerationPlans: loadContentPlans(),
       outlineData,
@@ -2463,14 +2494,18 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       const rowsBeforeSave = flattenOutlineItems(outlineData?.outline || []);
       const previousParents = new Set(Object.values(snapshot.nodes).map(node => node.parentId).filter(Boolean));
       const nextParents = new Set(rowsBeforeSave.map(row => row.parent_node_id).filter(Boolean));
-      const isTrackableBodyOrPendingMode = (mode) => isHtmlBodyMode(mode) || mode === 'unclassified';
+      const activeChapterIds = new Set(getActiveBidTemplateChapterIds(outlineData?.outline));
+      const isTrackableBodyOrPendingRow = (row) => (
+        isEffectiveHtmlBodyLeaf({ id: row.node_id, content_mode: row.content_mode }, activeChapterIds)
+        || row.content_mode === 'unclassified'
+      );
       const newLeafIds = [];
       for (const row of rowsBeforeSave) {
         const id = row.node_id;
         const wasBranch = previousParents.has(id);
         const isBranch = nextParents.has(row.node_id);
         if (wasBranch !== isBranch && snapshot.nodes[id]) affectedIds.add(id);
-        if (!isBranch && isTrackableBodyOrPendingMode(row.content_mode) && (!snapshot.nodes[id] || wasBranch)) newLeafIds.push(row.node_id);
+        if (!isBranch && isTrackableBodyOrPendingRow(row) && (!snapshot.nodes[id] || wasBranch)) newLeafIds.push(row.node_id);
       }
       const outlineToSave = buildOutlineWithPersistedContent(outlineData, { snapshot, affectedIds, clearAll });
       const nextIds = new Set(flattenOutlineItems(outlineToSave?.outline || []).map(row => row.node_id));
@@ -2491,7 +2526,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
           direct_generation_item_ids: survivingIds(previousRuntime.direct_generation_item_ids),
           pending_item_ids: survivingIds(previousRuntime.pending_item_ids),
         };
-        const leafIds = new Set(rowsBeforeSave.filter(row => !nextParents.has(row.node_id) && isTrackableBodyOrPendingMode(row.content_mode)).map(row => row.node_id));
+        const leafIds = new Set(rowsBeforeSave.filter(row => !nextParents.has(row.node_id) && isTrackableBodyOrPendingRow(row)).map(row => row.node_id));
         const keepLeafIds = ids => [...new Set(ids)].filter(id => leafIds.has(id));
         const keepResult = id => leafIds.has(id) && !affectedIds.has(id);
         const retainedFacts = Object.fromEntries(
@@ -2591,9 +2626,10 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       }
 
       const currentOutlineData = loadOutlineData(readMetaRow());
+      const activeChapterIds = new Set(getActiveBidTemplateChapterIds(currentOutlineData?.outline));
       const trackableLeafIds = new Set(
         collectLeafItems(currentOutlineData?.outline || [])
-          .filter((leaf) => isHtmlBodyMode(leaf.content_mode) || leaf.content_mode === 'unclassified')
+          .filter((leaf) => isEffectiveHtmlBodyLeaf(leaf, activeChapterIds) || leaf.content_mode === 'unclassified')
           .map((leaf) => leaf.id),
       );
       const previousRuntime = safeJsonParse(readMetaRow().content_generation_runtime_json, null);
@@ -3056,7 +3092,11 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
         rest.pending_item_ids = [...new Set([...(rest.pending_item_ids || []), ...boqIds])];
       }
       if (Array.isArray(rest.tasks)) {
-        rest.tasks = rest.tasks.filter(t => !['cat:priced-boq', 'cat:template-fill', 'cat:rule-page'].includes(t?.taskId));
+        rest.tasks = rest.tasks.filter(t => (
+          t?.outputKind !== 'business-template'
+          && t?.outputKind !== 'rule-table'
+          && !['cat:priced-boq', 'cat:template-fill', 'cat:rule-page', 'flow:business-render'].includes(t?.taskId)
+        ));
       }
       updateMeta({ content_generation_runtime_json: Object.keys(rest).length ? JSON.stringify(rest) : null });
     }
@@ -3137,6 +3177,9 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:priced-boq`);
       agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:template-fill`);
       agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:rule-page`);
+      for (const adaptiveMode of ADAPTIVE_BUSINESS_CONTENT_MODES) {
+        agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:${adaptiveMode}`);
+      }
       cleanupOrphanContentBodyImages();
       return {
         success: true,
@@ -3401,6 +3444,8 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       return fs.existsSync(bidTemplateBasePath) ? bidTemplateBaseRelativePath : bidTemplateBlankRelativePath;
     },
     readBidTemplateFields,
+    writeBidTemplateFieldsPayload,
+    getActiveBidTemplateChapterIds,
     ensureBidTemplateBlank,
     saveBidTemplateFieldValues,
     readRulePageTables,

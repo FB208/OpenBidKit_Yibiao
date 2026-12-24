@@ -19,8 +19,12 @@ const declaration = {
       .reverse()
       .find(flow => ['flow:table-cleanup', 'flow:audit'].includes(flow.taskId));
     const deps = new Set(lastHtmlFlow ? [lastHtmlFlow.taskId] : layoutCats.map(task => task.taskId));
+    const businessRenderFlow = priorFlowTasks.find(flow => flow.taskId === 'flow:business-render');
+    if (businessRenderFlow) {
+      deps.add(businessRenderFlow.taskId);
+    }
     for (const catTask of categoryTasks) {
-      if (catTask.taskId === 'cat:template-fill' || catTask.taskId === 'cat:rule-page') {
+      if (catTask.taskId === 'cat:rule-page') {
         deps.add(catTask.taskId);
       }
     }

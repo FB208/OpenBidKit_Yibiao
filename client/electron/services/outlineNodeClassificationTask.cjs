@@ -1,5 +1,6 @@
 const Ajv = require('ajv');
 const {
+  APPENDIX_SPEC_CONTENT_MODES,
   CONTENT_MODES,
   CONTENT_MODE_LABELS,
   RULE_BASES,
@@ -360,9 +361,8 @@ async function runOutlineNodeClassificationTask({
   });
 
   const classifiedItems = agentResult.validation_result.items;
-  const specModes = new Set(['engineering-appendix', 'priced-boq', 'bid-opening-summary', 'itemized-pricing']);
   const sourcedAppendixItems = classifiedItems
-    .filter((entry) => specModes.has(entry.content_mode) && entry.source)
+    .filter((entry) => APPENDIX_SPEC_CONTENT_MODES.has(entry.content_mode) && entry.source)
     .map((entry) => ({
       id: entry.node_id,
       title: targetNodeMap.get(entry.node_id)?.title || '',

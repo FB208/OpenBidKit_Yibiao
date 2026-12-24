@@ -12,7 +12,7 @@ const {
   createProgressReporter,
 } = require('./progressReporter.cjs');
 const orchestratorService = require('./orchestratorService.cjs');
-const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
+const { collectActiveBidTemplateChapterIds, isEffectiveHtmlBodyLeaf } = require('./technicalPlanOutline.cjs');
 
 // 递归清空目录节点保存的正文副本。
 function clearOutlineContent(items) {
@@ -81,7 +81,9 @@ function prepareContentGenerationStart(state = {}, payload = {}) {
       ...state.outlineData,
       outline: clearOutlineContent(state.outlineData.outline),
     };
-    const htmlLeaves = collectLeafNodes(partial.outlineData.outline).filter(item => isHtmlBodyMode(item?.content_mode));
+    const htmlLeaves = collectLeafNodes(partial.outlineData.outline).filter(
+      item => isEffectiveHtmlBodyLeaf(item, state.bidTemplateChapterIds),
+    );
     partial.contentGenerationSections = createInitialSections(htmlLeaves);
     partial.contentGenerationPlans = {};
   }
@@ -119,12 +121,20 @@ async function runContentGenerationTask({
     openXmlHelperService,
   });
 
-  const htmlBodyLeaves = catalog.read('outline.tree').leaves.filter(({ item }) => isHtmlBodyMode(item?.content_mode));
+  const { outline, leaves } = catalog.read('outline.tree');
+  const activeBusinessChapterIds = catalog.has('bid_template.base_docx')
+    ? new Set(collectActiveBidTemplateChapterIds(catalog.read('bid_template.fields'), outline))
+    : new Set();
+  const htmlBodyLeaves = leaves.filter(({ item }) => isEffectiveHtmlBodyLeaf(item, activeBusinessChapterIds));
+  const singleTargetId = String(payload?.targetItemId || previousRuntime?.target_item_id || '').trim();
+  const singleTargetItem = mode === 'single-section'
+    ? leaves.find(({ item }) => item.id === singleTargetId)?.item
+    : null;
 
   const progressMode = mode === 'rule-page-only'
     ? 'business'
     : mode === 'single-section'
-      ? 'html-single'
+      ? (isEffectiveHtmlBodyLeaf(singleTargetItem, activeBusinessChapterIds) ? 'html-single' : 'business')
       : (htmlBodyLeaves.length > 0 ? 'html' : 'business');
 
   const priorPlan = previousState || plan;

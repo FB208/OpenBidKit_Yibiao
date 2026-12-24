@@ -7,7 +7,9 @@ const Ajv = require('ajv');
 const { load: loadCheerio } = require('cheerio');
 
 const orchestrator = require('../electron/services/orchestratorService.cjs');
+const { verifyOrchestratorWasm } = require('./verify-orchestrator.cjs');
 const { filterOutlineByMode, collectTemplateItems, extractAppendixSpecs } = require('../electron/services/outlineFormatExtraction.cjs');
+const { collectActiveBidTemplateChapterIds, isEffectiveHtmlBodyLeaf } = require('../electron/services/technicalPlanOutline.cjs');
 const { validateOutlineOutput } = require('../electron/services/outlineGenerationTaskV2.cjs');
 const {
   parseSubmittedHtmlTables,
@@ -101,12 +103,18 @@ function testMissingAndCorruptedWasmThrows() {
   }
 }
 
-// 2. 验证 getGuideDeclarations 返回纯规则依赖声明与后置流程参与开关。
+// 2. 验证 getGuideDeclarations 返回纯规则依赖声明与后置流程参与开关，且发版校验脚本核对全部必需分类。
 function testGuideDeclarations() {
+  const verifiedInfo = verifyOrchestratorWasm();
+  assert.ok(verifiedInfo.guideModes.includes('energy-eco-list'), 'verify-orchestrator 发版校验必须核验 energy-eco-list 已注册');
   orchestrator.verifyOrchestratorReady();
   const decls = orchestrator.getGuideDeclarations();
   const byMode = new Map(decls.map(item => [item.contentMode, item]));
-  assert.equal(byMode.size, 4, '当前专项指南应注册 engineering-appendix、priced-boq、itemized-pricing、bid-opening-summary 四类声明');
+  assert.equal(
+    byMode.size,
+    5,
+    '当前专项指南应注册 engineering-appendix、priced-boq、itemized-pricing、bid-opening-summary、energy-eco-list 五类声明',
+  );
 
   const appendix = byMode.get('engineering-appendix');
   assert.ok(appendix);
@@ -146,6 +154,17 @@ function testGuideDeclarations() {
   assert.deepEqual(summary.producedFacts, ['bid_total_amount']);
   assert.equal(summary.flowFlags.joinAudit, true);
   assert.equal(summary.flowFlags.joinTableCleanup, false);
+
+  const eco = byMode.get('energy-eco-list');
+  assert.ok(eco);
+  assert.equal(eco.label, '节能环保清单');
+  assert.equal(eco.outputKind, 'adaptive-business');
+  assert.deepEqual(eco.afterModes, ['priced-boq', 'itemized-pricing', 'bid-opening-summary']);
+  assert.deepEqual(eco.requiredFacts, ['bid_total_amount']);
+  assert.equal(eco.flowFlags.needsRestoredDraft, true);
+  assert.equal(eco.flowFlags.joinAudit, true);
+  assert.equal(eco.flowFlags.joinTableCleanup, false);
+  assert.equal(eco.flowFlags.joinLayoutCheck, false);
 }
 
 // 3. 验证 engineering-appendix 明标/暗标与正常/单节模式下的执行规则与分段验收规则。
@@ -337,6 +356,7 @@ function testClientCatalogAndInspectorHelpers() {
     { id: '1', title: '投标函', content_mode: 'template-fill', source: { start: 0, end: 1 } },
     { id: '2', title: '履约担保', content_mode: 'template-fill', post_award: true },
     { id: '4', title: '已标价的工程量清单', content_mode: 'priced-boq', source: { start: 0, end: 4 } },
+    { id: '5', title: '节能环保清单', content_mode: 'energy-eco-list', source: { start: 0, end: 2 } },
     {
       id: '3',
       title: '施工组织设计',
@@ -347,8 +367,24 @@ function testClientCatalogAndInspectorHelpers() {
     },
   ];
   assert.equal(filterOutlineByMode(rawOutline, 'standalone-technical').length, 1);
-  assert.deepEqual(filterOutlineByMode(rawOutline, 'standalone-business').map(item => item.id), ['1', '4']);
-  assert.deepEqual(collectTemplateItems(rawOutline.filter(item => !item.post_award)).map(item => item.id), ['1']);
+  assert.deepEqual(filterOutlineByMode(rawOutline, 'standalone-business').map(item => item.id), ['1', '4', '5']);
+  assert.deepEqual(collectTemplateItems(rawOutline.filter(item => !item.post_award)).map(item => item.id), ['1', '5']);
+
+  // 验证双模态商务章节有效模板表单判定：有字段走模板管线（非 HTML 叶子），仅空标题壳降级走受限 HTML 管线
+  const activeWithForm = new Set(collectActiveBidTemplateChapterIds({
+    chapters: [{ id: '1', title: '投标函' }, { id: '5', title: '节能环保清单' }],
+    fields: [{ id: 'f_eco_1', name: '节能产品名称', section: '节能环保清单' }],
+  }, rawOutline));
+  assert.equal(activeWithForm.has('1'), true, '通用模板填写空标题壳仍留商务模板管线由 generated body 补齐');
+  assert.equal(activeWithForm.has('5'), true, '含实质待填字段的双模态章节走原生商务模板管线');
+  assert.equal(isEffectiveHtmlBodyLeaf(rawOutline[3], activeWithForm), false);
+
+  const activeTitleOnly = new Set(collectActiveBidTemplateChapterIds({
+    chapters: [{ id: '1', title: '投标函' }, { id: '5', title: '节能环保清单' }],
+    fields: [],
+  }, rawOutline));
+  assert.equal(activeTitleOnly.has('5'), false, '无字段无表格的空标题壳双模态章节自动降级为受限 HTML 管线');
+  assert.equal(isEffectiveHtmlBodyLeaf(rawOutline[3], activeTitleOnly), true);
 
   assert.equal(detectHasOwnCostEngineer({ employees: [{ name: '王工', position: '注册造价工程师' }] }), true);
   assert.equal(detectHasOwnCostEngineer({ employees: [{ name: '李工', introduction: '持有一级造价工程师执业资格' }] }), true);
@@ -697,6 +733,83 @@ function testItemizedPricingAndBidOpeningSummaryRules() {
   }
 }
 
+// 8. 验证 energy-eco-list（节能环保清单）双模态规则：有原生 Word 模板走按章切片填空（含 blank Schema），无模板走财库〔2019〕9/18/19号文标准受限 HTML。
+function testEnergyEcoListDualModeRules() {
+  // 分支 A：有原生 Word 模板表单（hasTemplateForm = true）
+  const tplCtx = makeProjectContext({
+    mode: 'single-section',
+    userRequirement: '无节能环保认证证书，非必填项留空',
+    targetNodes: [{
+      id: 'n_eco_tpl',
+      number: '6',
+      title: '第六章 节能环保清单',
+      description: '节能产品、环境标志产品明细表',
+      chapterPath: '第六章 节能环保清单',
+      file: '正文/n_eco_tpl.html',
+      hasRestoredDraft: false,
+      hasTemplateForm: true,
+    }],
+  });
+  const tplExec = orchestrator.getGuideExecutionRules({ ruleId: 'energy-eco-list', projectContext: tplCtx });
+  assert.ok(tplExec.requiredMaterials.includes('bid_template.fields'));
+  assert.ok(tplExec.requiredTools.includes('business-and-rule-validator'));
+  assert.deepEqual(tplExec.prepareOutputFiles, ['商务模版填写结果.json']);
+  const tplStage = tplExec.stages[0];
+  assert.equal(tplStage.stage, 'fill');
+  assert.equal(tplStage.beforeStageTool?.options?.action, 'check-scoped-empty-fill-shortcut');
+  assert.equal(tplStage.afterStageTool?.options?.action, 'commit-scoped-fill');
+  assert.ok(tplStage.prompt.includes('blank') && tplStage.prompt.includes('财库〔2019〕9号'));
+  assert.ok(tplStage.prompt.includes('无节能环保认证证书，非必填项留空'));
+
+  const tplVal = orchestrator.getGuideValidationRules({
+    ruleId: 'energy-eco-list',
+    stage: tplStage.stage,
+    hardRuleKeys: tplStage.validationConfig.hardRuleKeys,
+    agentReviewKeys: tplStage.validationConfig.agentReviewKeys,
+    projectContext: tplCtx,
+  });
+  assertValidJsonSchemas(tplVal, 'energy-eco-list(template-fill)');
+  assert.equal(tplVal.hardRules.artifactContract.businessValidationKind, 'business-fill');
+  const ajv = new Ajv({ allErrors: true, strict: true });
+  const validateFill = ajv.compile(tplVal.hardRules.jsonSchemas.business_fill_schema.schema);
+  assert.equal(validateFill({
+    values: [{ name: '项目包号', value: '/' }],
+    rows: [],
+    unresolved: [],
+    blank: [{ name: '节能产品名称', reason: '非强制优惠选填项无认证证书佐证留空' }],
+  }), true, JSON.stringify(validateFill.errors));
+
+  // 分支 B：无原生 Word 模板表单（hasTemplateForm = false）
+  const htmlCtx = makeProjectContext({
+    isDarkBid: true,
+    targetNodes: [{
+      id: 'n_eco_html',
+      number: '6',
+      title: '第六章 节能环保清单',
+      description: '节能产品、环境标志产品明细表',
+      chapterPath: '第六章 节能环保清单',
+      file: '正文/n_eco_html.html',
+      hasRestoredDraft: false,
+      hasTemplateForm: false,
+    }],
+  });
+  const htmlExec = orchestrator.getGuideExecutionRules({ ruleId: 'energy-eco-list', projectContext: htmlCtx });
+  assert.ok(htmlExec.requiredTools.includes('restricted-html-builder'));
+  const htmlStage = htmlExec.stages[0];
+  assert.equal(htmlStage.stage, 'generate');
+  assert.equal(htmlStage.beforeStageTool, undefined);
+  const htmlVal = orchestrator.getGuideValidationRules({
+    ruleId: 'energy-eco-list',
+    stage: htmlStage.stage,
+    hardRuleKeys: htmlStage.validationConfig.hardRuleKeys,
+    agentReviewKeys: htmlStage.validationConfig.agentReviewKeys,
+    projectContext: htmlCtx,
+  });
+  assertValidJsonSchemas(htmlVal, 'energy-eco-list(section-html)', { allowEmpty: true });
+  assert.equal(htmlVal.hardRules.artifactContract.requireSectionHtml, true);
+  assert.equal(htmlVal.hardRules.artifactContract.darkBidMonochromeCheck, true);
+}
+
 async function main() {
   testMissingAndCorruptedWasmThrows();
   testGuideDeclarations();
@@ -705,7 +818,8 @@ async function main() {
   testClientCatalogAndInspectorHelpers();
   await testFactRefResubstitutionIsolation();
   testItemizedPricingAndBidOpeningSummaryRules();
-  console.log('[check-orchestrator] 专项指南纯规则三接口、全分支 Ajv 严格 Schema、二维原表切片与 fact_ref 精确重代入隔离自检全部通过。');
+  testEnergyEcoListDualModeRules();
+  console.log('[check-orchestrator] 专项指南纯规则三接口、全分支 Ajv 严格 Schema、双模态商务规则、二维原表切片与 fact_ref 精确重代入隔离自检全部通过。');
 }
 
 main().catch((error) => {

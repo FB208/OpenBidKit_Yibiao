@@ -34,7 +34,8 @@ function buildBusinessTemplateFillPrompt() {
    - 若存在 \`bid_total_amount\`（不论 \`status\` 为 \`"ready"\` 还是 \`"placeholder"\`），对于投标函/响应函、开标一览表/报价一览表等所有对应**投标总价（投标总报价、响应总报价）**的字段，**严禁列入 unresolved，也不要手抄死数字**！必须使用 \`fact_ref\` 声明动态事实变量绑定：
      - 小写投标总价字段写：\`{"name":"字段名","fact_ref":{"fact_key":"bid_total_amount","form":"amount"}}\`（表格单元格写在对应 \`rows[*].values\` 中）；
      - 大写投标总价字段写：\`{"name":"大写字段名","fact_ref":{"fact_key":"bid_total_amount","form":"uppercase"}}\`（或在主小写总价字段写 \`fact_ref\`，其余同值/大写总价位置用 \`links\` 声明 \`same\` / \`uppercase\` 指向该来源字段，程序会自动同步代入当前真实金额与中文大写，并在后续清单单节重算或审计改价时自动精准重回填，绝不误改业绩合同额等无关金额字段）。
-   - 若 \`材料/运行时动态事实.json\` 中没有 \`bid_total_amount\`，或其他无明确依据的分项金额、签署日期及未知事项，一律列入 \`unresolved\` 并写明原因（程序统一标为【待填写：…】），严禁编造或自写“暂缺/待补充”。
+   - 若 \`材料/运行时动态事实.json\` 中没有 \`bid_total_amount\`，或其他必填但无明确依据的分项金额、签署日期及未知事项，一律列入 \`unresolved\` 并写明原因（程序统一标为【待填写：…】），严禁编造或自写“暂缺/待补充”。
+   - **选填留空 \`blank\` 的严格适用边界**：仅当招标文件或原表填报说明明确规定“如不适用可不填 / 若无则无需填写以下内容”，或属于非强制政策优惠选填明细且资信库与全局事实无对应依据时，才可将对应字段或空表首行写入 \`blank\` 数组（程序自动留白，不标红）；凡属投标必填实质性字段（企业基础信息、法定代表人/授权代表、项目信息、必填业绩人员与报价等）缺失时，严禁滥用 \`blank\` 掩盖，必须列入 \`unresolved\`！
 6. 有 context 时取值须能直接放入原句空位，不重复原句填写处前后已有的单位或文字。
 7. 同一项内容（如各落款签署日期）多处不同名出现时，选一处填写或列入 unresolved，其余位置在 \`links\` 中声明 \`form: "same"\` 或 \`"uppercase"\`（声明为 target 的字段不再重复写进 values、rows 或 unresolved）。
 8. \`generated\` 商务生成模板：仅针对招标文件明确要求附上证明材料而模版无附件位、明确要求出具承诺/声明而无格式、或 \`title_only=true\` 的章节编写：
@@ -46,10 +47,10 @@ function buildBusinessTemplateFillPrompt() {
 9. 需要写本投标文件某节页码时写 \`{{页码:目录编号}}\` 或 \`{{页码文字:目录编号}}\`，编号取自 ${OUTLINE_INPUT_FILE}；涉及多节时必须写成多个独立标签以顿号分隔（如 \`{{页码文字:5}}、{{页码文字:6}}\`，严禁合写为 \`{{页码文字:5、6}}\`）。
 10. **输出 JSON 严格结构（${FILL_OUTPUT_FILE}，禁止未声明属性，所有字符串禁止为空 \`""\`）**：
 \`\`\`json
-{"values":[{"name":"普通文字字段","value":"非空取值"},{"name":"勾选项或择一","selected":["原样选项"]},{"name":"附件字段","image_id":"资信库图片id"},{"name":"投标总价","fact_ref":{"fact_key":"bid_total_amount","form":"amount"}}],"rows":[{"table_id":"t1","row":2,"values":[{"name":"列名","value":"非空取值"},{"name":"附件列名","image_id":"图片id"}]}],"unresolved":[{"name":"普通字段或新生成字段","reason":"缺失原因"},{"table_id":"t1","row":2,"name":"某列","reason":"该格缺失原因"},{"table_id":"空表t2","row":2,"reason":"无可用记录"}],"links":[{"target":{"table_id":"t3","row":2,"name":"列名"},"source":{"name":"普通字段"},"form":"same"},{"target":{"name":"大写总价字段"},"source":{"name":"投标总价"},"form":"uppercase"}],"generated":[{"mode":"attach","after":"9","title":"主要项目业绩证明材料","basis":"评分标准“供应商实施能力”","blocks":[{"attachment":"业绩1合同复印件"}],"fields":[{"name":"业绩1合同复印件","subject":"某业绩项目","kind":"attachment","fill_by":"ai"}]}]}
+{"values":[{"name":"普通文字字段","value":"非空取值"},{"name":"勾选项或择一","selected":["原样选项"]},{"name":"附件字段","image_id":"资信库图片id"},{"name":"投标总价","fact_ref":{"fact_key":"bid_total_amount","form":"amount"}}],"rows":[{"table_id":"t1","row":2,"values":[{"name":"列名","value":"非空取值"},{"name":"附件列名","image_id":"图片id"}]}],"unresolved":[{"name":"普通字段或新生成字段","reason":"缺失原因"},{"table_id":"t1","row":2,"name":"某列","reason":"该格缺失原因"},{"table_id":"空表t2","row":2,"reason":"无可用记录"}],"blank":[{"name":"明确允许不填的选填字段","reason":"选填留空依据"},{"table_id":"非必填选填空表t4","row":2,"reason":"非强制优惠无适用记录留空"}],"links":[{"target":{"table_id":"t3","row":2,"name":"列名"},"source":{"name":"普通字段"},"form":"same"},{"target":{"name":"大写总价字段"},"source":{"name":"投标总价"},"form":"uppercase"}],"generated":[{"mode":"attach","after":"9","title":"主要项目业绩证明材料","basis":"评分标准“供应商实施能力”","blocks":[{"attachment":"业绩1合同复印件"}],"fields":[{"name":"业绩1合同复印件","subject":"某业绩项目","kind":"attachment","fill_by":"ai"}]}]}
 \`\`\`
-- 顶层必填 \`values\`、\`rows\`、\`unresolved\`（无表格时 \`rows\` 填 \`[]\`；\`links\`、\`generated\` 无内容时可省略或填 \`[]\`）。
-- 每个普通 AI 字段（除已声明为 \`links[*].target\` 的位置外）必须且只能在 \`values\` 或 \`unresolved\` 中出现一次；写入 \`rows\` 的行每列必须在 \`rows[*].values\` 给出取值或按单元格（带 \`table_id\`、\`row\`、\`name\`、\`reason\`）列入 \`unresolved\`，未使用的剩余行不要写入 \`rows\` 或 \`unresolved\`；整张表无任何可用记录时只在 \`unresolved\` 写首行 \`{"table_id":"...","row":首行号,"reason":"..."}\`（不写 \`name\`）。
+- 顶层必填 \`values\`、\`rows\`、\`unresolved\`（无表格时 \`rows\` 填 \`[]\`；\`blank\`、\`links\`、\`generated\` 无内容时可省略或填 \`[]\`）。
+- 每个普通 AI 字段（除已声明为 \`links[*].target\` 的位置外）必须且只能在 \`values\`、\`blank\` 或 \`unresolved\` 中出现一次；写入 \`rows\` 的行每列必须在 \`rows[*].values\` 给出取值或按单元格（带 \`table_id\`、\`row\`、\`name\`、\`reason\`）列入 \`blank\` / \`unresolved\`，未使用的剩余行不要写入 \`rows\`、\`blank\` 或 \`unresolved\`；整张表无任何可用记录时只在 \`unresolved\`（必填表）或 \`blank\`（非必填选填表）写首行 \`{"table_id":"...","row":首行号,"reason":"..."}\`（不写 \`name\`）。
 11. 写入根目录下的 ${FILL_OUTPUT_FILE} 后，直接设置 \`task_complete=true\` 调用 \`${VALIDATOR_TOOL_ID}\`（\`{"file_path":"${FILL_OUTPUT_FILE}"}\`）一次完成业务校验与提交（不要自写临时校验脚本；若校验存在阻塞问题，系统会自动拦截退回供你定向修正，无需先传 \`task_complete=false\` 试探）。`;
 }
 
@@ -72,7 +73,7 @@ const declaration = {
   },
 };
 
-// 返回商务模版填空两阶段执行规则（阶段 1 完成后触发 pauseForUserReview 挂起为 waiting_review 释放并发槽位）。
+// 返回通用商务模版填空单阶段执行规则（按章切片取值与落盘，确认与 Word 回填统一交下游 flow:business-render）。
 function getExecutionRules() {
   return {
     ruleId: CONTENT_MODE,
@@ -101,34 +102,17 @@ function getExecutionRules() {
         prompt: buildBusinessTemplateFillPrompt(),
         beforeStageTool: {
           toolId: 'openxml-business-template-tool',
-          options: { action: 'check-empty-fill-shortcut' },
+          options: { action: 'check-scoped-empty-fill-shortcut' },
         },
         afterStageTool: {
           toolId: 'openxml-business-template-tool',
-          options: { action: 'commit-fill-stage' },
-        },
-        pauseForUserReview: true,
-        afterUserReviewTool: {
-          toolId: 'openxml-business-template-tool',
-          options: { action: 'apply-user-review' },
+          options: { action: 'commit-scoped-fill' },
         },
         validationConfig: {
           enabled: true,
           hardRuleKeys: ['business_fill_schema', 'business_fill_contract'],
           agentReviewKeys: [],
           maxRepairRounds: 2,
-        },
-      },
-      {
-        stage: 'render',
-        label: '回填商务模版 Word',
-        directToolId: 'openxml-business-template-tool',
-        toolOptions: { action: 'render-business-template', target: 'business-fill' },
-        validationConfig: {
-          enabled: false,
-          hardRuleKeys: [],
-          agentReviewKeys: [],
-          maxRepairRounds: 0,
         },
       },
     ],

@@ -12,7 +12,7 @@ import { bidAnalysisTasks, getRequiredBidAnalysisTasks, isMissingBidAnalysisResu
 import { trackPageView } from '../../../shared/analytics/analytics';
 import { AppDialog, FloatingToolbar, ProgressBar, ToolbarArrowLeftIcon, ToolbarArrowRightIcon, ToolbarDocumentIcon, ToolbarSparkleIcon, useToast } from '../../../shared/ui';
 import type { BackgroundTaskState, BidAnalysisTasks, BidTemplateInspection, BusinessFillReviewSubmission, ContentGenerationOptions, GlobalFactGroupState, GlobalFactsMode, SaveOutlineRequest, TechnicalPlanState, TechnicalPlanStep } from '../types';
-import { isHtmlBodyContentMode } from '../../../shared/types';
+import { isEffectiveHtmlBodyContentLeaf } from '../../../shared/types';
 import type { TechnicalPlanOutlineData as OutlineData, TechnicalPlanOutlineItem as OutlineItem, OutlineMode, OutlineWordControlOptions, WordExportProgressEvent } from '../../../shared/types';
 import type { ExportTemplateRecord, ExportTemplateScope } from '../../../shared/types/exportFormat';
 import { ExportTemplateEditorDialog } from '../../export-format/pages/ExportFormatPage';
@@ -239,7 +239,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
   );
   // HTML 正文小节在共享正式产物目录中；已完成记录及生成中保存的进度都需要清空确认。
   const hasGeneratedBody = Boolean(state.contentGenerationTask?.stats?.content?.generation_completed)
-    || collectLeafItems(state.outlineData?.outline || []).some(item => isHtmlBodyContentMode(item.content_mode) && (
+    || collectLeafItems(state.outlineData?.outline || []).some(item => isEffectiveHtmlBodyContentLeaf(item, state.bidTemplateChapterIds) && (
       state.contentGenerationSections?.[item.id]?.status === 'success'
       || Object.hasOwn(state.contentGenerationRuntime?.section_words || {}, item.id)
       || state.contentGenerationRuntime?.html_output?.word_sections.some(section => section.section_id === item.id)

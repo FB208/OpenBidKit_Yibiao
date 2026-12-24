@@ -676,8 +676,8 @@ test('商务生成模板：只校验能否执行，占位与已有字段同名�
     fields: [{ name: '其他资料说明', subject: '投标人', kind: 'text', fill_by: 'ai' }],
   };
 
-  // 新名称的字段与普通字段一样必须取值或列入 unresolved。
-  assert.match(messages({ generated: [material] }), /“某项目合同扫描件” 尚未填写或列入 unresolved/);
+  // 新名称的字段与普通字段一样必须取值、列入 blank 或列入 unresolved。
+  assert.match(messages({ generated: [material] }), /“某项目合同扫描件” 尚未填写、列入 blank 或列入 unresolved/);
   const result = check({
     generated: [commitment, material, body],
     values: [...base.values, { name: '某项目合同扫描件', image_id: 'img1' }, { name: '其他资料说明', value: '营业执照' }],
@@ -1801,4 +1801,338 @@ test('资信库输入：邮编、传真、法定代表人身份证号和上年�
     ['上年度从业人员（人）', '86'],
     ['上年度营业收入（万元）', '1200'],
   ]);
+});
+
+// 双模态商务专项指南回归：固定表格行高自动松绑为最小值、blank 合法留空零标红底纹、跨章切片落盘无互相覆盖且同名公共字段自动归一。
+test('双模态商务专项指南底座：固定行高 Exact 松绑为 AtLeast、blank 合法留空零标红、跨章切片并发落盘与同名字段归一', async () => {
+  const { commitScopedBusinessFill, unifySharedScalarFieldValues } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
+
+  const name = 'eco-dual-source';
+  const exactTable = '<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblW w:w="0" w:type="auto"/></w:tblPr>'
+    + '<w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="4500"/></w:tblGrid>'
+    + `<w:tr>${cell(para('产品名称'))}${cell(para('认证证书编号'))}</w:tr>`
+    + `<w:tr><w:trPr><w:trHeight w:val="280" w:hRule="exact"/></w:trPr>${cell(para(''))}${cell(para(''))}</w:tr>`
+    + '</w:tbl>';
+  const dualBody = [
+    para('第一章 投标书', '<w:pStyle w:val="1"/>'),
+    para('项目包号：__________'),
+    para('第六章 节能环保清单', '<w:pStyle w:val="1"/>'),
+    para('包号：__________'),
+    exactTable,
+    sectPr(),
+  ].join('');
+  const dualChapters = [
+    { id: 'c_bid', title: '投标书', auto_fill: true, start_block: 0, end_block: 2 },
+    { id: 'c_eco', title: '节能环保清单', auto_fill: true, start_block: 2, end_block: 5 },
+  ];
+  const { candidates: dualCands } = await scanFile(name, dualBody, dualChapters);
+  const pkg1 = dualCands.find(item => item.kind === 'text-placeholder' && item.chapter_id === 'c_bid');
+  const pkg2 = dualCands.find(item => item.kind === 'text-placeholder' && item.chapter_id === 'c_eco');
+  const cellProd = dualCands.find(item => item.table_id === 't4' && item.row_number === 2 && item.column_number === 1);
+  const cellCert = dualCands.find(item => item.table_id === 't4' && item.row_number === 2 && item.column_number === 2);
+  assert.ok(pkg1 && pkg2 && cellProd && cellCert, '应扫描出两章包号与表格待填格候选');
+
+  const picked = [
+    { candidate_id: pkg1.candidate_id, name: '项目包号', subject: '本项目', fill_by: 'ai' },
+    { candidate_id: pkg2.candidate_id, name: '项目包号', subject: '本项目', fill_by: 'ai' },
+    { candidate_id: cellProd.candidate_id, name: '节能产品名称', subject: '节能产品', fill_by: 'ai' },
+    { candidate_id: cellCert.candidate_id, name: '节能认证证书编号', subject: '节能产品', fill_by: 'ai' },
+  ];
+  const pickedSet = new Set(picked.map(item => item.candidate_id));
+  await service.runJob({
+    action: 'apply-template-fields',
+    request: {
+      input: `technical-plan/${name}.docx`,
+      output: 'technical-plan/eco-dual-blank.docx',
+      fields_output: 'technical-plan/eco-dual-fields.json',
+      fields: picked,
+      ignored_candidate_ids: dualCands.filter(item => !pickedSet.has(item.candidate_id)).map(item => item.candidate_id),
+    },
+    timeoutMs: 60000,
+  });
+
+  // 1. 验证 apply-template-fields 已将表格行 w:hRule="exact" 松绑为 atLeast
+  const blankXml = documentXml('technical-plan/eco-dual-blank.docx');
+  assert.doesNotMatch(blankXml, /w:hRule="exact"/, '带控件的表格行固定行高 exact 必须松绑，防止双行文字被垂直裁切');
+  assert.match(blankXml, /w:hRule="atLeast"/);
+
+  // 2. 验证按章切片校验 + blank 合法留空 + 并发切片生成的 generated 字段 ID 互不冲突
+  const outline = [
+    { id: 'c_bid', title: '投标书', content_mode: 'template-fill' },
+    { id: 'c_eco', title: '节能环保清单', content_mode: 'energy-eco-list' },
+  ];
+  let fieldsPayload = readJson('technical-plan/eco-dual-fields.json');
+  let blankPath = 'technical-plan/eco-dual-blank.docx';
+  let generatedBaseExists = false;
+
+  const mockStore = {
+    hasBidTemplate: () => true,
+    ensureBidTemplateBlank: () => {},
+    getBidTemplateBlankRelativePath: () => blankPath,
+    getBidTemplateGeneratedBaseRelativePath: () => 'technical-plan/eco-dual-generated-base.docx',
+    getBidTemplateBaseRelativePath: () => (generatedBaseExists ? 'technical-plan/eco-dual-generated-base.docx' : blankPath),
+    getBidTemplateRelativePath: () => 'technical-plan/eco-dual-filled.docx',
+    readBidTemplateFields: () => JSON.parse(JSON.stringify(fieldsPayload)),
+    writeBidTemplateFieldsPayload: (next) => { fieldsPayload = JSON.parse(JSON.stringify(next)); },
+    resolveWorkspaceFilePath: (rel) => path.join(workspace, rel),
+    readRulePageTables: () => null,
+    loadTechnicalPlan: () => ({ outlineData: { outline } }),
+    saveBidTemplateFieldValues(entries, options = {}) {
+      const scopedSet = Array.isArray(options.scopedFieldIds) ? new Set(options.scopedFieldIds) : null;
+      fieldsPayload.fields = fieldsPayload.fields.map((field) => {
+        if (scopedSet && !scopedSet.has(field.id)) return field;
+        const next = { ...field };
+        for (const k of ['value', 'selected', 'image_id', 'unresolved_reason', 'blank', 'link', 'fact_ref']) delete next[k];
+        const entry = entries[field.id];
+        return entry ? { ...next, ...entry } : next;
+      });
+    },
+  };
+
+  // 切片 A（c_bid）：投标书章节暂将项目包号列入 unresolved，并追加一条 attach 声明
+  const bidFields = fieldsPayload.fields.filter(f => f.section === '投标书');
+  const bidRes = checkBusinessTemplateFillResult(
+    JSON.stringify({
+      values: [],
+      rows: [],
+      unresolved: [{ name: '项目包号', reason: '未识别包号' }],
+      generated: [{
+        mode: 'attach',
+        after: '1',
+        title: '投标补充承诺',
+        basis: '投标须知',
+        blocks: [{ text: '补充承诺：{{补充承诺内容}}' }],
+        fields: [{ name: '补充承诺内容', subject: '投标人', kind: 'text', fill_by: 'ai' }],
+      }],
+    }),
+    buildFillUnits(bidFields),
+    new Set(),
+    outline,
+    { fields: bidFields, chapters: [fieldsPayload.chapters[0]] },
+    {},
+    { targetNodeIds: ['c_bid'] },
+  );
+  // 补齐 generated 新字段取值后再校验通过
+  const bidValid = checkBusinessTemplateFillResult(
+    JSON.stringify({
+      values: [{ name: '补充承诺内容', value: '完全响应招标要求' }],
+      rows: [],
+      unresolved: [{ name: '项目包号', reason: '未识别包号' }],
+      generated: [{
+        mode: 'attach',
+        after: '1',
+        title: '投标补充承诺',
+        basis: '投标须知',
+        blocks: [{ text: '补充承诺：{{补充承诺内容}}' }],
+        fields: [{ name: '补充承诺内容', subject: '投标人', kind: 'text', fill_by: 'ai' }],
+      }],
+    }),
+    buildFillUnits(bidFields),
+    new Set(),
+    outline,
+    { fields: bidFields, chapters: [fieldsPayload.chapters[0]] },
+    {},
+    { targetNodeIds: ['c_bid'] },
+  );
+  assert.equal(bidRes.issues.length > 0, true);
+  assert.deepEqual(bidValid.issues, []);
+  assert.match(bidValid.value.generated.fields[0].id, /^g_[0-9a-f]{6}_0001$/, '按章切片的 generated 字段 ID 必须带确定性哈希前缀避免跨任务冲突');
+
+  // 切片 B（c_eco）：节能环保清单专项指南正确填出项目包号 "/"，并将两个非必填产品字段放入 blank
+  const ecoFields = fieldsPayload.fields.filter(f => f.section === '节能环保清单');
+  const ecoValid = checkBusinessTemplateFillResult(
+    JSON.stringify({
+      values: [{ name: '项目包号', value: '/' }],
+      rows: [],
+      unresolved: [],
+      blank: [
+        { name: '节能产品名称', reason: '非强制节能优惠项无证书留空' },
+        { name: '节能认证证书编号', reason: '非强制节能优惠项无证书留空' },
+      ],
+    }),
+    buildFillUnits(ecoFields),
+    new Set(),
+    outline,
+    { fields: ecoFields, chapters: [fieldsPayload.chapters[1]] },
+    {},
+    { targetNodeIds: ['c_eco'] },
+  );
+  assert.deepEqual(ecoValid.issues, []);
+
+  // 顺序/并发提交两份章节切片，验证互不覆盖且同名公共字段由 unifySharedScalarFieldValues 自动以有效取值归一
+  await commitScopedBusinessFill({
+    workspaceStore: mockStore,
+    openXmlHelperService: service,
+    chapterIds: ['c_bid'],
+    generated: bidValid.value.generated,
+    entries: bidValid.value.entries,
+  });
+  generatedBaseExists = fs.existsSync(path.join(workspace, 'technical-plan/eco-dual-generated-base.docx'));
+  await commitScopedBusinessFill({
+    workspaceStore: mockStore,
+    openXmlHelperService: service,
+    chapterIds: ['c_eco'],
+    generated: ecoValid.value.generated,
+    entries: ecoValid.value.entries,
+  });
+  const unified = unifySharedScalarFieldValues(fieldsPayload.fields);
+  assert.equal(unified.syncedFieldCount, 1, '投标书中 unresolved 的同名“项目包号”应自动被节能环保清单已填出的“/”归一补齐');
+  mockStore.saveBidTemplateFieldValues(unified.entriesPatch, {
+    scopedFieldIds: Object.keys(unified.entriesPatch),
+  });
+  assert.ok(fieldsPayload.fields.filter(f => f.name === '项目包号').every(f => f.value === '/' && !f.unresolved_reason));
+  assert.equal(fieldsPayload.chapters.filter(c => c.generated).length, 1, '另一切片提交不得清空前一切片的 generated 章节');
+
+  // 3. 真实回填 Word：验证 blank: true 单元格干净留白，既无【待填写】字样也无 FCE8E6 粉色底纹，且不计入导出待处理项
+  const { renderBusinessTemplate, countPendingUnits } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
+  assert.equal(countPendingUnits(fieldsPayload.fields, fieldsPayload.fields.map(f => f.id)), 0, 'blank 留空项与已归一字段均不计入待人工处理项');
+  await renderBusinessTemplate({
+    workspaceStore: mockStore,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+    openXmlHelperService: service,
+    fields: fieldsPayload.fields,
+    runtimeFacts: {},
+  });
+  const filledXml = documentXml('technical-plan/eco-dual-filled.docx');
+  assert.doesNotMatch(filledXml, /【待填写/, 'blank 留空字段与已归一的包号均不得出现【待填写】');
+  assert.doesNotMatch(filledXml, /FCE8E6/i, 'blank 留空字段不得写入粉色警示底纹');
+  assert.doesNotMatch(filledXml, /w:hRule="exact"/, '回填后的表格行不得残留 exact 固定行高');
+
+  // 4. 验证确认弹窗清空已填普通字段/动态报价字段 vs 保留选填 blank 字段：
+  // 主动删空普通已填项（含解绑报价）必须回到未填写待处理状态，不得静默转为 blank；原本为 blank 的选填项未手填时保持 blank。
+  const { summarizeFillStats } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
+  const dialogFields = [
+    { id: 'df_name', name: '投标人名称', subject: '投标人', fill_by: 'ai', kind: 'text', value: '甲公司' },
+    { id: 'df_price', name: '投标总价', subject: '投标人', fill_by: 'ai', kind: 'text', value: '120000.00', fact_ref: { fact_key: 'bid_total_amount', form: 'amount' } },
+    { id: 'df_opt', name: '节能产品名称', subject: '节能产品', fill_by: 'ai', kind: 'text', blank: true },
+  ];
+  const afterClearEntries = buildConfirmedEntries(
+    dialogFields,
+    [], // 用户在弹窗中删空了投标人名称与投标总价，且未填写节能产品名称
+    outline,
+    { bid_total_amount: { status: 'ready', value: '120000.00', uppercase: '壹拾贰万元整' } },
+  );
+  assert.equal(afterClearEntries.df_name, undefined, '删空普通必填字段不得静默写入 blank: true');
+  assert.equal(afterClearEntries.df_price, undefined, '删空动态报价字段须解除 fact_ref 绑定且不得静默转为 blank');
+  assert.deepEqual(afterClearEntries.df_opt, { blank: true }, '原本为选填留空 blank 的字段未输入内容时仍保持 blank');
+  const mergedDialogFields = dialogFields.map((f) => {
+    const clean = { id: f.id, name: f.name, subject: f.subject, fill_by: f.fill_by, kind: f.kind };
+    return afterClearEntries[f.id] ? { ...clean, ...afterClearEntries[f.id] } : clean;
+  });
+  const afterClearStats = summarizeFillStats(mergedDialogFields);
+  assert.equal(afterClearStats.unresolved.length, 2, '被删空的普通字段与报价字段均计入待处理项');
+  assert.equal(countPendingUnits(mergedDialogFields, ['df_name', 'df_price', 'df_opt']), 2, '导出待处理计数为 2，选填留空项不计入');
+
+  // 5. 验证按章切片 generated.after 跨章挂载拦截与按任务归属精准清理不重复
+  const fullOutline = [
+    ...outline,
+    { id: 'c_tech', title: '技术服务方案', content_mode: 'ai-generate' },
+  ];
+  // 5.1 专项任务（energy-eco-list）或单节重跑（single-section）跨章挂到技术章或其他商务章必须作为阻塞错误拒绝
+  const crossFromEco = checkBusinessTemplateFillResult(
+    JSON.stringify({
+      values: [{ name: '项目包号', value: '/' }, { name: '越界说明', value: '测试' }],
+      rows: [],
+      unresolved: [],
+      blank: [
+        { name: '节能产品名称', reason: '无证书留空' },
+        { name: '节能认证证书编号', reason: '无证书留空' },
+      ],
+      generated: [{
+        mode: 'attach',
+        after: '3',
+        title: '越界挂到技术章的附件',
+        basis: '测试',
+        blocks: [{ text: '{{越界说明}}' }],
+        fields: [{ name: '越界说明', subject: '投标人', kind: 'text', fill_by: 'ai' }],
+      }],
+    }),
+    buildFillUnits(ecoFields),
+    new Set(),
+    fullOutline,
+    { fields: ecoFields, chapters: [fieldsPayload.chapters[1]] },
+    {},
+    { targetNodeIds: ['c_eco'], ruleId: 'energy-eco-list', mode: 'single-section', activeTemplateChapterIds: ['c_bid', 'c_eco'] },
+  );
+  assert.ok(crossFromEco.issues.some(i => i.severity === 'blocking' && /不在当前任务负责的目标章节范围内/.test(i.message)));
+
+  // 5.2 通用模板填写（template-fill）禁止挂到专项商务章 c_eco，但允许挂到技术章 c_tech，且重试时自动替换不重复、其他章单节重跑时保留不误删
+  const crossToSpecialized = checkBusinessTemplateFillResult(
+    JSON.stringify({
+      values: [{ name: '项目包号', value: '/' }, { name: '跨任务说明', value: '测试' }],
+      rows: [],
+      unresolved: [],
+      generated: [{
+        mode: 'attach',
+        after: '2',
+        title: '误挂到节能环保清单的附件',
+        basis: '测试',
+        blocks: [{ text: '{{跨任务说明}}' }],
+        fields: [{ name: '跨任务说明', subject: '投标人', kind: 'text', fill_by: 'ai' }],
+      }],
+    }),
+    buildFillUnits(bidFields),
+    new Set(),
+    fullOutline,
+    { fields: bidFields, chapters: [fieldsPayload.chapters[0]] },
+    {},
+    { targetNodeIds: ['c_bid'], ruleId: 'template-fill', mode: 'normal', activeTemplateChapterIds: ['c_bid', 'c_eco'] },
+  );
+  assert.ok(crossToSpecialized.issues.some(i => i.severity === 'blocking' && /由独立专项商务指南负责/.test(i.message)));
+
+  const attachOnTech = (textVal) => checkBusinessTemplateFillResult(
+    JSON.stringify({
+      values: [{ name: '项目包号', value: '/' }, { name: '技术承诺内容', value: textVal }],
+      rows: [],
+      unresolved: [],
+      generated: [{
+        mode: 'attach',
+        after: '3',
+        title: '技术服务专项承诺书',
+        basis: '技术要求',
+        blocks: [{ text: '承诺：{{技术承诺内容}}' }],
+        fields: [{ name: '技术承诺内容', subject: '投标人', kind: 'text', fill_by: 'ai' }],
+      }],
+    }),
+    buildFillUnits(bidFields),
+    new Set(),
+    fullOutline,
+    { fields: bidFields, chapters: [fieldsPayload.chapters[0]] },
+    {},
+    { targetNodeIds: ['c_bid'], ruleId: 'template-fill', mode: 'normal', activeTemplateChapterIds: ['c_bid', 'c_eco'] },
+  );
+  const techFirst = attachOnTech('第一版承诺');
+  assert.deepEqual(techFirst.issues, []);
+  await commitScopedBusinessFill({
+    workspaceStore: mockStore,
+    openXmlHelperService: service,
+    chapterIds: ['c_bid'],
+    recordOwnerRuleId: 'template-fill',
+    cleanOwnerRuleIds: ['template-fill'],
+    generated: techFirst.value.generated,
+    entries: techFirst.value.entries,
+  });
+  // 重试 template-fill 时应替换挂在 c_tech 上的旧承诺书而非重复叠加
+  const techRetry = attachOnTech('重试更新版承诺');
+  await commitScopedBusinessFill({
+    workspaceStore: mockStore,
+    openXmlHelperService: service,
+    chapterIds: ['c_bid'],
+    recordOwnerRuleId: 'template-fill',
+    cleanOwnerRuleIds: ['template-fill'],
+    generated: techRetry.value.generated,
+    entries: techRetry.value.entries,
+  });
+  assert.equal(fieldsPayload.chapters.filter(c => c.generated && c.generated.after === 'c_tech').length, 1, '重试通用模板填写不得在技术章后重复叠加生成章');
+  // 单节重跑 c_eco 时不得误删挂在 c_tech 上的通用模板承诺书
+  await commitScopedBusinessFill({
+    workspaceStore: mockStore,
+    openXmlHelperService: service,
+    chapterIds: ['c_eco'],
+    recordOwnerRuleId: 'energy-eco-list',
+    cleanOwnerRuleIds: [],
+    generated: ecoValid.value.generated,
+    entries: ecoValid.value.entries,
+  });
+  assert.equal(fieldsPayload.chapters.filter(c => c.generated && c.generated.after === 'c_tech').length, 1, '单节重跑节能环保清单不得误删技术章附后承诺书');
 });

@@ -13,7 +13,12 @@ const {
   numberedNodes,
   toAgentPageRefs,
 } = require('../rulePageTables.cjs');
-const { collectOutlineLeaves, isHtmlBodyMode, numberOutline } = require('../technicalPlanOutline.cjs');
+const {
+  collectActiveBidTemplateChapterIds,
+  collectOutlineLeaves,
+  isHtmlBodyMode,
+  numberOutline,
+} = require('../technicalPlanOutline.cjs');
 const { toChineseAmount } = require('./boqPriceCalculatorTool.cjs');
 
 const TOOL_ID = 'openxml-business-template-tool';
@@ -139,10 +144,62 @@ function hasFilledValue(target) {
   return FILL_VALUE_KEYS.some(key => Object.hasOwn(target, key));
 }
 
-// 读取同一填写项首个关联字段的当前持久化状态。
+// 读取同一填写项关联字段的当前持久化状态（跨章同名字段优先读取已有实填值、动态绑定、留空或未决原因的字段）。
 function readUnitState(unit, fieldsById) {
-  const field = fieldsById.get(unit.field_ids[0]) || {};
-  return Object.fromEntries(UNIT_STATE_KEYS.filter(key => Object.hasOwn(field, key)).map(key => [key, field[key]]));
+  const candidates = unit.field_ids.map(id => fieldsById.get(id) || {});
+  const chosen = candidates.find(field => hasFilledValue(field) || Object.hasOwn(field, 'fact_ref'))
+    || candidates.find(field => Object.hasOwn(field, 'blank'))
+    || candidates.find(field => Object.hasOwn(field, 'unresolved_reason'))
+    || candidates[0]
+    || {};
+  return Object.fromEntries(UNIT_STATE_KEYS.filter(key => Object.hasOwn(chosen, key)).map(key => [key, chosen[key]]));
+}
+
+// 将跨多章共用的同名普通字段同值归一（单节修改时以 preferredFieldIds 最新修改值为准，整轮生成按实填值/fact_ref > blank > unresolved 择优同步）。
+function unifySharedScalarFieldValues(fields = [], { preferredFieldIds = null } = {}) {
+  const fieldsById = new Map(fields.map(field => [field.id, field]));
+  const preferredSet = preferredFieldIds ? new Set(preferredFieldIds) : null;
+  const overrides = new Map();
+  let syncedFieldCount = 0;
+
+  for (const unit of groupFieldUnits(fields)) {
+    if (unit.table_id || unit.field_ids.length <= 1 || unit.fill_by !== 'ai') continue;
+    const memberFields = unit.field_ids.map(id => fieldsById.get(id)).filter(Boolean);
+    let winner = null;
+    if (preferredSet) {
+      winner = memberFields.find(field => preferredSet.has(field.id) && UNIT_STATE_KEYS.some(key => Object.hasOwn(field, key))) || null;
+    }
+    if (!winner) {
+      winner = memberFields.find(field => hasFilledValue(field) || Object.hasOwn(field, 'fact_ref'))
+        || memberFields.find(field => Object.hasOwn(field, 'blank'))
+        || memberFields.find(field => Object.hasOwn(field, 'unresolved_reason'))
+        || null;
+    }
+    if (!winner) continue;
+    const targetState = Object.fromEntries(
+      UNIT_STATE_KEYS.filter(key => Object.hasOwn(winner, key)).map(key => [key, winner[key]]),
+    );
+    for (const member of memberFields) {
+      const currentState = Object.fromEntries(
+        UNIT_STATE_KEYS.filter(key => Object.hasOwn(member, key)).map(key => [key, member[key]]),
+      );
+      if (JSON.stringify(currentState) !== JSON.stringify(targetState)) {
+        syncedFieldCount += 1;
+      }
+      overrides.set(member.id, targetState);
+    }
+  }
+
+  if (!overrides.size) return { syncedFieldCount: 0, nextFields: fields, entriesPatch: {} };
+  const entriesPatch = Object.fromEntries(overrides.entries());
+  const nextFields = fields.map((field) => {
+    if (!overrides.has(field.id)) return field;
+    return {
+      ...Object.fromEntries(Object.entries(field).filter(([key]) => !UNIT_STATE_KEYS.includes(key))),
+      ...overrides.get(field.id),
+    };
+  });
+  return { syncedFieldCount, nextFields, entriesPatch };
 }
 
 function describeUnit(unit) {
@@ -221,23 +278,26 @@ function rowLabel(table, row) {
   return table.entries ? `条目 ${table.table_id} 第 ${row} 条` : `表格 ${table.table_id} 第 ${row} 行`;
 }
 
-// 汇总当前范围内各填写项统计。
+// 汇总当前范围内各填写项统计（选填留空项不计入未决项与应填总数，普通留空字段不混入表格空行计数）。
 function summarizeFillStats(fields = []) {
   const fieldsById = new Map(fields.map(field => [field.id, field]));
   const units = groupFieldUnits(fields);
   const manualNames = new Set();
   const unresolved = [];
   const blankRows = new Set();
+  let optionalBlankCount = 0;
   let filledCount = 0;
   for (const unit of units) {
     const state = readUnitState(unit, fieldsById);
     if (hasFilledValue(state)) filledCount += 1;
-    else if (state.blank) blankRows.add(`${unit.table_id}\u0000${unit.row}`);
-    else if (unit.fill_by === 'manual') manualNames.add(unit.name);
+    else if (state.blank) {
+      if (unit.table_id) blankRows.add(`${unit.table_id}\u0000${unit.row}`);
+      optionalBlankCount += 1;
+    } else if (unit.fill_by === 'manual') manualNames.add(unit.name);
     else unresolved.push({ label: unitLabel(unit), reason: state.unresolved_reason || '未填写' });
   }
   return {
-    field_count: units.length,
+    field_count: Math.max(0, units.length - optionalBlankCount),
     filled_count: filledCount,
     manual_count: manualNames.size,
     unresolved,
@@ -368,28 +428,45 @@ function collectLayoutFieldIds(blocks = [], output = new Set()) {
   return output;
 }
 
-// 读取当前目录范围内的商务模版章节、版式与关联字段。
-async function loadBusinessFillScope({ workspaceStore, openXmlHelperService, signal }) {
+// 读取当前目录范围（或按 chapterIds 切片限定范围）内的商务模版章节、版式与关联字段。
+async function loadBusinessFillScope({ workspaceStore, openXmlHelperService, chapterIds = null, signal }) {
   const template = workspaceStore.readBidTemplateFields();
-  const leaves = collectOutlineLeaves(workspaceStore.loadTechnicalPlan().outlineData?.outline);
+  const outline = workspaceStore.loadTechnicalPlan().outlineData?.outline || [];
+  const leaves = collectOutlineLeaves(outline);
   const allLeafIds = new Set(leaves.map(({ item }) => item.id));
-  const leafIds = new Set(leaves
-    .filter(({ item }) => !isHtmlBodyMode(item.content_mode) && item.content_mode !== 'directory-generate')
-    .map(({ item }) => item.id));
+  const activeTemplateIds = new Set(collectActiveBidTemplateChapterIds(template, outline));
+  const scopedSet = Array.isArray(chapterIds) && chapterIds.length ? new Set(chapterIds) : null;
   const layout = await readTemplateLayout({
     openXmlHelperService,
     input: workspaceStore.getBidTemplateBaseRelativePath(),
     signal,
   });
-  const extracted = (template.chapters || []).filter(chapter => !chapter.generated && leafIds.has(chapter.id));
+  const extracted = (template.chapters || []).filter(chapter => (
+    !chapter.generated
+    && activeTemplateIds.has(chapter.id)
+    && (!scopedSet || scopedSet.has(chapter.id))
+  ));
   const extractedIds = new Set(extracted.map(chapter => chapter.id));
   const generated = (template.chapters || []).filter(chapter => chapter.generated
-    && (chapter.generated.mode === 'body' ? extractedIds.has(chapter.generated.after) : allLeafIds.has(chapter.generated.after)));
+    && (scopedSet
+      ? scopedSet.has(chapter.generated.after)
+      : (chapter.generated.mode === 'body' ? extractedIds.has(chapter.generated.after) : allLeafIds.has(chapter.generated.after))));
   const chapters = [...extracted, ...generated]
     .map(chapter => ({ ...chapter, blocks: layout.blocks.filter(block => block.index >= chapter.start_block && block.index < chapter.end_block) }));
   const fieldIds = new Set();
   for (const chapter of chapters) collectLayoutFieldIds(chapter.blocks, fieldIds);
   return { template, layout, chapters, fields: (template.fields || []).filter(field => fieldIds.has(field.id)) };
+}
+
+// 将当前切片范围内的商务模版提取章节渲染为可读 Markdown 原文（含段落、表格与表底填报要求）。
+function renderScopedChaptersMarkdown(scope) {
+  const fieldsById = new Map((scope?.fields || []).map(field => [field.id, field]));
+  const parts = [];
+  for (const chapter of (scope?.chapters || []).filter(ch => !ch.generated)) {
+    const body = renderLayoutText(chapter.blocks || [], fieldsById, new Map()).join('\n').trim();
+    parts.push(`## ${chapter.title || chapter.id}\n\n${body || '（本章仅含标题，无预印正文与表格）'}`);
+  }
+  return `${parts.join('\n\n---\n\n') || '（当前范围无模版章节）'}\n`;
 }
 
 // 判断提取章节是否仅有标题（忽略标题原编号片段）而无正文、字段或表格。
@@ -436,6 +513,17 @@ function enqueueTemplateWrite(work) {
   return run;
 }
 
+// 提取商务生成模板段落块中引用的字段 ID 顺序列表。
+function collectGeneratedBlockFieldIds(blocks = []) {
+  const ids = [];
+  for (const block of blocks || []) {
+    for (const seg of block.segments || []) {
+      if (seg.field_id && !ids.includes(seg.field_id)) ids.push(seg.field_id);
+    }
+  }
+  return ids;
+}
+
 // 调用 OpenXmlHelper 将无格式商务生成章节追加到底稿末尾并并入字段清单。
 async function saveGeneratedTemplates({ workspaceStore, openXmlHelperService, generated, signal }) {
   return enqueueTemplateWrite(async () => {
@@ -459,7 +547,13 @@ async function saveGeneratedTemplates({ workspaceStore, openXmlHelperService, ge
         title: chapter.title || chapter.section,
         auto_fill: true,
         ...(chapter.title ? { heading: true } : {}),
-        generated: { mode: chapter.mode, after: chapter.after, basis: chapter.basis },
+        generated: {
+          mode: chapter.mode,
+          after: chapter.after,
+          basis: chapter.basis,
+          blocks: chapter.blocks,
+          field_ids: collectGeneratedBlockFieldIds(chapter.blocks),
+        },
         start_block: ranges.get(chapter.id).start_block,
         end_block: ranges.get(chapter.id).end_block,
       })),
@@ -469,6 +563,190 @@ async function saveGeneratedTemplates({ workspaceStore, openXmlHelperService, ge
         context: details.get(field.id)?.context,
       })),
     });
+  });
+}
+
+// 在串行写队列内原子合并当前章节切片的商务生成章节（按切片章节与 cleanOwnerRuleIds 精准替换，不覆盖其他任务生成章）并局部写回本切片字段取值。
+async function commitScopedBusinessFill({
+  workspaceStore,
+  openXmlHelperService,
+  chapterIds = null,
+  recordOwnerRuleId = null,
+  cleanOwnerRuleIds = null,
+  ownerRuleIds = null,
+  generated = null,
+  entries = {},
+  signal,
+}) {
+  const scopedChapterSet = Array.isArray(chapterIds) && chapterIds.length ? new Set(chapterIds) : null;
+  if (!scopedChapterSet) {
+    if (generated !== undefined) {
+      await saveGeneratedTemplates({ workspaceStore, openXmlHelperService, generated, signal });
+    }
+    workspaceStore.saveBidTemplateFieldValues(entries || {});
+    return;
+  }
+
+  const effectiveCleanRuleIds = cleanOwnerRuleIds ?? ownerRuleIds ?? [];
+  const cleanOwnerSet = new Set(
+    (Array.isArray(effectiveCleanRuleIds) ? effectiveCleanRuleIds : [effectiveCleanRuleIds])
+      .map(v => String(v || '').trim())
+      .filter(Boolean),
+  );
+
+  return enqueueTemplateWrite(async () => {
+    workspaceStore.ensureBidTemplateBlank();
+    const blankLayout = await readTemplateLayout({
+      openXmlHelperService,
+      input: workspaceStore.getBidTemplateBlankRelativePath(),
+      signal,
+    });
+    const currentPayload = workspaceStore.readBidTemplateFields();
+    const fieldsById = new Map((currentPayload.fields || []).map(field => [field.id, field]));
+    const extractedChapters = (currentPayload.chapters || []).filter(ch => !ch.generated);
+    const extractedChapterIdSet = new Set(extractedChapters.map(ch => ch.id));
+
+    const scopedExtractedFieldIds = new Set();
+    for (const ch of extractedChapters) {
+      if (!scopedChapterSet.has(ch.id)) continue;
+      const chBlocks = blankLayout.blocks.filter(b => b.index >= ch.start_block && b.index < ch.end_block);
+      collectLayoutFieldIds(chBlocks, scopedExtractedFieldIds);
+    }
+
+    const retainedGenChapters = (currentPayload.chapters || []).filter((ch) => {
+      if (!ch.generated) return false;
+      if (scopedChapterSet.has(ch.generated.after)) return false;
+      if (ch.generated.owner_rule_id && cleanOwnerSet.has(ch.generated.owner_rule_id)) return false;
+      if (!ch.generated.owner_rule_id && cleanOwnerSet.has('template-fill') && !extractedChapterIdSet.has(ch.generated.after)) {
+        return false;
+      }
+      return true;
+    });
+    const retainedSpecs = retainedGenChapters.map(ch => ({
+      id: ch.id,
+      mode: ch.generated.mode,
+      after: ch.generated.after,
+      basis: ch.generated.basis,
+      ownerRuleId: ch.generated.owner_rule_id || null,
+      ...(ch.heading ? { title: ch.title } : {}),
+      section: ch.title,
+      blocks: ch.generated.blocks || [],
+      fieldIds: ch.generated.field_ids || collectGeneratedBlockFieldIds(ch.generated.blocks || []),
+      retained: true,
+    }));
+    const normalizedOwnerRuleId = String(recordOwnerRuleId || '').trim() || null;
+    const incomingSpecs = (generated?.chapters || []).map(ch => ({
+      id: ch.id,
+      mode: ch.mode,
+      after: ch.after,
+      basis: ch.basis,
+      ownerRuleId: normalizedOwnerRuleId || ch.owner_rule_id || null,
+      ...(ch.title ? { title: ch.title } : {}),
+      section: ch.title || ch.section,
+      blocks: ch.blocks || [],
+      fieldIds: collectGeneratedBlockFieldIds(ch.blocks || []),
+      retained: false,
+    }));
+    const allGenSpecs = [...retainedSpecs, ...incomingSpecs];
+
+    const retainedFieldIds = new Set(retainedSpecs.flatMap(spec => spec.fieldIds));
+    const retainedGenFields = [...retainedFieldIds].map(id => fieldsById.get(id)).filter(Boolean);
+    const incomingGenFields = generated?.fields || [];
+    const allGenFieldsForAppend = [
+      ...retainedGenFields.map(f => ({
+        id: f.id,
+        name: f.name,
+        subject: f.subject,
+        section: f.section,
+        fill_by: f.fill_by,
+        kind: f.kind,
+      })),
+      ...incomingGenFields.map(({ generated: _g, ...f }) => f),
+    ];
+
+    let finalGenChapters = [];
+    let appendedDetails = new Map();
+    if (allGenSpecs.length > 0) {
+      const appended = await appendGeneratedChapters({
+        openXmlHelperService,
+        input: workspaceStore.getBidTemplateBlankRelativePath(),
+        output: workspaceStore.getBidTemplateGeneratedBaseRelativePath(),
+        chapters: allGenSpecs.map(({ id, title, blocks }) => ({ id, ...(title ? { title } : {}), blocks })),
+        fields: allGenFieldsForAppend,
+        signal,
+      });
+      const ranges = new Map(appended.chapters.map(item => [item.id, item]));
+      appendedDetails = new Map(appended.fields.map(field => [field.id, field]));
+      finalGenChapters = allGenSpecs.map(spec => ({
+        id: spec.id,
+        title: spec.title || spec.section,
+        auto_fill: true,
+        ...(spec.title ? { heading: true } : {}),
+        generated: {
+          mode: spec.mode,
+          after: spec.after,
+          basis: spec.basis,
+          ...(spec.ownerRuleId ? { owner_rule_id: spec.ownerRuleId } : {}),
+          blocks: spec.blocks,
+          field_ids: spec.fieldIds,
+        },
+        start_block: ranges.get(spec.id).start_block,
+        end_block: ranges.get(spec.id).end_block,
+      }));
+    } else {
+      const baseAbsPath = workspaceStore.resolveWorkspaceFilePath(workspaceStore.getBidTemplateGeneratedBaseRelativePath());
+      fs.rmSync(baseAbsPath, { force: true });
+    }
+
+    const cleanField = field => Object.fromEntries(Object.entries(field).filter(([k]) => !UNIT_STATE_KEYS.includes(k)));
+    const nextExtractedFields = (currentPayload.fields || [])
+      .filter(field => !field.generated)
+      .map((field) => {
+        if (!scopedExtractedFieldIds.has(field.id) && !Object.hasOwn(entries || {}, field.id)) {
+          return field;
+        }
+        return { ...cleanField(field), ...(entries?.[field.id] || {}) };
+      });
+
+    const nextRetainedGenFields = retainedGenFields.map((field) => {
+      const detail = appendedDetails.get(field.id);
+      return {
+        ...field,
+        generated: true,
+        ...(detail?.signature ? { signature: true } : {}),
+        ...(detail?.context ? { context: detail.context } : {}),
+      };
+    });
+    const nextIncomingGenFields = incomingGenFields.map((field) => {
+      const detail = appendedDetails.get(field.id);
+      return {
+        ...cleanField(field),
+        generated: true,
+        ...(detail?.signature ? { signature: true } : {}),
+        ...(detail?.context ? { context: detail.context } : {}),
+        ...(entries?.[field.id] || {}),
+      };
+    });
+
+    workspaceStore.writeBidTemplateFieldsPayload({
+      ...currentPayload,
+      chapters: [...extractedChapters, ...finalGenChapters],
+      fields: [...nextExtractedFields, ...nextRetainedGenFields, ...nextIncomingGenFields],
+    });
+  });
+}
+
+// 局部重置指定章节切片的商务模版填写状态与附加生成章节，保留其他商务章节已填数据。
+async function resetScopedBusinessTemplateFill({ workspaceStore, openXmlHelperService, chapterIds, ownerRuleIds = null, signal }) {
+  if (!workspaceStore.hasBidTemplate?.() || !Array.isArray(chapterIds) || !chapterIds.length) return;
+  await commitScopedBusinessFill({
+    workspaceStore,
+    openXmlHelperService,
+    chapterIds,
+    ownerRuleIds,
+    generated: { chapters: [], fields: [] },
+    entries: {},
+    signal,
   });
 }
 
@@ -915,6 +1193,9 @@ function initialRulePageState() {
 async function executeDirect({
   options = {},
   catalog,
+  projectContext,
+  ruleId = null,
+  targetNodeIds = null,
   workspaceStore,
   credentialLibraryService,
   openXmlHelperService,
@@ -927,33 +1208,74 @@ async function executeDirect({
   onRulePageState = () => {},
 }) {
   const action = options.action;
+  const scopedNodeIds = Array.isArray(targetNodeIds) && targetNodeIds.length
+    ? targetNodeIds
+    : (Array.isArray(projectContext?.targetNodes) && projectContext.targetNodes.length
+        ? projectContext.targetNodes.map(n => n.id)
+        : null);
 
-  if (action === 'check-empty-fill-shortcut') {
+  if (action === 'check-scoped-empty-fill-shortcut' || action === 'check-empty-fill-shortcut') {
     workspaceStore.ensureBidTemplateBlank();
-    const scope = await loadBusinessFillScope({ workspaceStore, openXmlHelperService, signal });
+    const chapterIds = action === 'check-scoped-empty-fill-shortcut' ? scopedNodeIds : null;
+    const scope = await loadBusinessFillScope({ workspaceStore, openXmlHelperService, chapterIds, signal });
     const units = buildFillUnits(scope.fields);
     stageBag.businessScope = scope;
     stageBag.businessUnits = units;
     if (!units.length && !scope.chapters.some(ch => ch.auto_fill !== false && isTitleOnlyChapter(ch.blocks))) {
-      const runtimeFacts = catalog.read('runtime.facts');
-      await renderBusinessTemplate({
-        workspaceStore,
-        credentialLibraryService,
-        openXmlHelperService,
-        fields: scope.fields,
-        runtimeFacts,
-        signal,
-      });
-      const stats = summarizeFillStats(scope.fields);
-      onBusinessFillState({
-        ...stats,
-        phase: 'completed',
-        status: 'success',
-        error: null,
-        updated_at: new Date().toISOString(),
-      });
       return { skipTask: true };
     }
+    return {};
+  }
+
+  if (action === 'commit-scoped-fill') {
+    if (!validatedValue?.entries) return {};
+    const isSingleSection = projectContext?.mode === 'single-section';
+    await commitScopedBusinessFill({
+      workspaceStore,
+      openXmlHelperService,
+      chapterIds: scopedNodeIds,
+      recordOwnerRuleId: ruleId,
+      cleanOwnerRuleIds: isSingleSection || !ruleId ? [] : [ruleId],
+      generated: validatedValue.generated,
+      entries: validatedValue.entries,
+      signal,
+    });
+    return {};
+  }
+
+  if (action === 'prepare-business-review') {
+    workspaceStore.ensureBidTemplateBlank();
+    const preferredNodeIds = Array.isArray(options.preferredNodeIds) && options.preferredNodeIds.length
+      ? options.preferredNodeIds
+      : null;
+    let preferredFieldIds = null;
+    if (preferredNodeIds) {
+      const prefScope = await loadBusinessFillScope({
+        workspaceStore,
+        openXmlHelperService,
+        chapterIds: preferredNodeIds,
+        signal,
+      });
+      preferredFieldIds = new Set(prefScope.fields.map(f => f.id));
+    }
+    const currentFields = workspaceStore.readBidTemplateFields().fields || [];
+    const unified = unifySharedScalarFieldValues(currentFields, { preferredFieldIds });
+    if (unified.syncedFieldCount > 0) {
+      workspaceStore.saveBidTemplateFieldValues(unified.entriesPatch, {
+        scopedFieldIds: Object.keys(unified.entriesPatch),
+      });
+    }
+    const scope = await loadBusinessFillScope({ workspaceStore, openXmlHelperService, signal });
+    stageBag.businessScope = scope;
+    const stats = summarizeFillStats(scope.fields);
+    const skipReview = options.skipReview === true;
+    onBusinessFillState({
+      ...stats,
+      phase: skipReview ? 'rendering' : 'reviewing',
+      status: 'running',
+      error: null,
+      updated_at: new Date().toISOString(),
+    });
     return {};
   }
 
@@ -1120,6 +1442,7 @@ module.exports = {
   buildFillUnits,
   hasFilledValue,
   readUnitState,
+  unifySharedScalarFieldValues,
   groupTableUnits,
   buildFieldsInput,
   formatFieldsInputJson,
@@ -1129,10 +1452,14 @@ module.exports = {
   buildConfirmedEntries,
   applyRuntimeFactsToFields,
   collectLayoutFieldIds,
+  collectActiveBidTemplateChapterIds,
   loadBusinessFillScope,
+  renderScopedChaptersMarkdown,
   isTitleOnlyChapter,
   buildChapterInputs,
   saveGeneratedTemplates,
+  commitScopedBusinessFill,
+  resetScopedBusinessTemplateFill,
   arrangeReviewChapters,
   loadBusinessFillReview,
   previewBusinessChapter,

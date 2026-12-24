@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
+const contentRules = require('./contentRules/index.cjs');
+const { collectActiveBidTemplateChapterIds, isEffectiveHtmlBodyLeaf } = require('./technicalPlanOutline.cjs');
 const { hasRulePageChapters } = require('./contentTools/openxmlBusinessTemplateTool.cjs');
 
 // 判断后台受管任务是否处于活跃执行或正在暂停状态。
@@ -8,7 +9,7 @@ function isActiveTaskStatus(status) {
   return status === 'running' || status === 'pausing';
 }
 
-// 正文生成（含全文、增量、暂停继续、失败重试、单节修改）与规则页码重编的入口单次校验器。
+// 正文生成（含全文、增量、暂停继续、失败重试、单节修改）与规则页码重编的入口单次校验器（零专项分类名硬编码）。
 function validateContentPreflight({
   mode = 'normal',
   payload = {},
@@ -18,7 +19,6 @@ function validateContentPreflight({
   templateStore,
   activeTasks = [],
   orchestratorService,
-  specializedModes = new Set(['engineering-appendix', 'priced-boq', 'itemized-pricing', 'bid-opening-summary']),
 }) {
   const resume = Boolean(payload?.resume);
   const regenerate = !resume && !payload?.retryFailedSections && !payload?.retry_failed_sections && Boolean(payload?.regenerate || payload?.developerRestart);
@@ -61,8 +61,49 @@ function validateContentPreflight({
     throw new Error('缺少目录字数控制配置，请先重新确认目录字数设置');
   }
 
-  const htmlBodyLeaves = leaves.filter(({ item }) => isHtmlBodyMode(item?.content_mode));
+  const builtinDecls = contentRules.getBuiltinDeclarations().categories;
+  const builtinModes = new Set(builtinDecls.map(d => d.contentMode));
+  const hasSpecializedInOutline = leaves.some(
+    ({ item }) => item?.content_mode && !builtinModes.has(item.content_mode) && item.content_mode !== 'unclassified',
+  );
+
   const hasBidTemplate = catalog.has('bid_template.base_docx');
+  const activeBusinessChapterIds = hasBidTemplate
+    ? new Set(collectActiveBidTemplateChapterIds(catalog.read('bid_template.fields'), outline))
+    : new Set();
+  const htmlBodyLeaves = leaves.filter(({ item }) => isEffectiveHtmlBodyLeaf(item, activeBusinessChapterIds));
+
+  // 单节修改目标预解析与专项模块完好性校验
+  let singleTargetLeaf = null;
+  let singleTargetIsHtml = false;
+  if (mode === 'single-section') {
+    const targetId = String(payload?.targetItemId || runtime?.target_item_id || '').trim();
+    const matched = leaves.find(({ item }) => item.id === targetId);
+    if (!matched) {
+      throw new Error('未找到要修改的正文或附表小节');
+    }
+    singleTargetLeaf = matched.item;
+    const isSpecialized = Boolean(singleTargetLeaf.content_mode && !builtinModes.has(singleTargetLeaf.content_mode));
+    if (isSpecialized) {
+      orchestratorService.verifyOrchestratorReady();
+    }
+    const guideDecl = isSpecialized
+      ? orchestratorService.getGuideDeclarations().find(d => d.contentMode === singleTargetLeaf.content_mode)
+      : null;
+    singleTargetIsHtml = isEffectiveHtmlBodyLeaf(singleTargetLeaf, activeBusinessChapterIds);
+    const singleTargetIsAdaptiveTemplate = Boolean(
+      guideDecl?.outputKind === 'adaptive-business' && activeBusinessChapterIds.has(singleTargetLeaf.id),
+    );
+    if (!singleTargetIsHtml && !singleTargetIsAdaptiveTemplate) {
+      throw new Error('未找到要修改的正文或专项小节');
+    }
+    const htmlFile = path.join(workspaceStore.getContentBodyDir(), '正文', `${encodeURIComponent(singleTargetLeaf.id)}.html`);
+    if (singleTargetIsHtml && !isSpecialized && !fs.existsSync(htmlFile)) {
+      throw new Error(`小节 ${singleTargetLeaf.number} ${singleTargetLeaf.title} 的正文 HTML 不存在，无法修改`);
+    }
+  } else if (mode === 'normal' && hasSpecializedInOutline) {
+    orchestratorService.verifyOrchestratorReady();
+  }
 
   // 6. 可执行目标非空校验
   if (mode === 'rule-page-only') {
@@ -75,10 +116,14 @@ function validateContentPreflight({
     }
   }
 
-  const hasHtmlTargets = mode === 'single-section' || (mode === 'normal' && htmlBodyLeaves.length > 0);
+  const hasHtmlTargets = mode === 'single-section'
+    ? singleTargetIsHtml
+    : (mode === 'normal' && htmlBodyLeaves.length > 0);
+  const requiresGlobalFacts = hasHtmlTargets
+    || (mode === 'single-section' && Boolean(singleTargetLeaf && !builtinModes.has(singleTargetLeaf.content_mode)));
 
-  // 7. 全局事实完成校验（仅在存在 HTML 正文/附表/清单目标时必需；纯商务模版或单独重编规则页码不依赖全局事实）
-  if (hasHtmlTargets && !catalog.has('facts.global')) {
+  // 7. 全局事实完成校验
+  if (requiresGlobalFacts && !catalog.has('facts.global')) {
     throw new Error('请先完成全局事实设定，再生成正文');
   }
 
@@ -99,34 +144,12 @@ function validateContentPreflight({
     workspaceStore.assertOriginalImageFiles(markdown);
   }
 
-  // 10. 单节目标与专项指南模块完好性校验
-  let singleTargetLeaf = null;
-  if (mode === 'single-section') {
-    const targetId = String(payload?.targetItemId || runtime?.target_item_id || '').trim();
-    const matched = leaves.find(({ item }) => item.id === targetId);
-    if (!matched || !isHtmlBodyMode(matched.item.content_mode)) {
-      throw new Error('未找到要修改的正文或附表小节');
-    }
-    singleTargetLeaf = matched.item;
-    const isSpecialized = specializedModes.has(singleTargetLeaf.content_mode);
-    const htmlFile = path.join(workspaceStore.getContentBodyDir(), '正文', `${encodeURIComponent(singleTargetLeaf.id)}.html`);
-    if (!isSpecialized && !fs.existsSync(htmlFile)) {
-      throw new Error(`小节 ${singleTargetLeaf.number} ${singleTargetLeaf.title} 的正文 HTML 不存在，无法修改`);
-    }
-  }
-
-  const usesSpecializedGuide = mode === 'single-section'
-    ? Boolean(singleTargetLeaf && specializedModes.has(singleTargetLeaf.content_mode))
-    : (mode === 'normal' && htmlBodyLeaves.some(({ item }) => specializedModes.has(item.content_mode)));
-  if (usesSpecializedGuide) {
-    orchestratorService.verifyOrchestratorReady();
-  }
-
   return {
     outline,
     leaves,
     htmlBodyLeaves,
     hasBidTemplate,
+    activeBusinessChapterIds,
     singleTargetLeaf,
   };
 }

@@ -1,6 +1,11 @@
 const { collectTemplateItems } = require('./outlineFormatExtraction.cjs');
 const { formatProgressTitle } = require('./outlineGenerationTaskV2.cjs');
-const { UNCLASSIFIED_CONTENT_MODE, collectOutlineLeaves, isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
+const {
+  UNCLASSIFIED_CONTENT_MODE,
+  collectActiveBidTemplateChapterIds,
+  collectOutlineLeaves,
+  isHtmlBodyMode,
+} = require('./technicalPlanOutline.cjs');
 const { runTemplateExtractionTask } = require('./templateExtractionTask.cjs');
 
 // 按当前目录计算应进入投标模版的条目：关联已知原文位置，并跳过确认在招标原件中无现成格式的节点。
@@ -90,11 +95,12 @@ async function runBidTemplateExtractionTask({ agentService, aiService, workspace
   });
 
   const bidTemplateExists = workspaceStore.hasBidTemplate();
+  const latestOutline = workspaceStore.loadTechnicalPlan()?.outlineData?.outline || [];
   checkpointTask({ status: 'success', progress: 100, error: undefined, logs: [...logs, '投标模版已重新提取'] }, {}, {
     technicalPlanPatch: {
       bidTemplateExists,
       bidTemplateChapterIds: bidTemplateExists
-        ? (workspaceStore.readBidTemplateFields().chapters || []).map((chapter) => chapter.id).filter(Boolean)
+        ? collectActiveBidTemplateChapterIds(workspaceStore.readBidTemplateFields(), latestOutline)
         : [],
       contentGenerationRuntime: workspaceStore.readContentGenerationRuntime(),
     },

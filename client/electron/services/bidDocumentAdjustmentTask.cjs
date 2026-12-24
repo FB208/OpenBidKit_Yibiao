@@ -6,7 +6,7 @@ const toolRegistry = require('./contentTools/registry.cjs');
 const { imageToolNames } = require('./contentTools/sectionImageListerTool.cjs');
 const { resolveImageKinds } = require('./contentImageKinds.cjs');
 const { NATIVE_AGENT_TOOLS } = require('./agent/agentToolEnvironment.cjs');
-const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
+const { isEffectiveHtmlBodyLeaf } = require('./technicalPlanOutline.cjs');
 
 // 正文首次生成后的人工要求、小节修改补写和导出修复共用独立持久会话；收尾只刷新实际改动。
 async function runBidDocumentAdjustmentTask({ app, agentService, aiService, workspaceStore, openXmlHelperService,
@@ -88,7 +88,12 @@ async function runBidDocumentAdjustmentTask({ app, agentService, aiService, work
           onActivity: activity,
           contentBodyDir: context.bodyDir,
           codingImageOptimization: context.plan.contentGenerationOptions?.codingImageOptimization === true,
-          getSections: () => adjustmentSections(workspaceStore.loadTechnicalPlan().outlineData?.outline).filter(item => isHtmlBodyMode(item.content_mode)),
+          getSections: () => {
+            const latestPlan = workspaceStore.loadTechnicalPlan();
+            return adjustmentSections(latestPlan.outlineData?.outline).filter(
+              item => isEffectiveHtmlBodyLeaf(item, latestPlan.bidTemplateChapterIds),
+            );
+          },
           failTask: error => { if (!controller.signal.aborted) controller.abort(error); },
         },
         toolContext,

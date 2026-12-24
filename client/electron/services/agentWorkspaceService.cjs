@@ -4,7 +4,7 @@ const { GLOBAL_FACTS_AGENT_TASK_KEY } = require('./globalFactsAgentV2Config.cjs'
 const { BID_DOCUMENT_ADJUSTMENT_KEY } = require('./bidDocumentAdjustmentContext.cjs');
 const { isContentTaskKey } = require('./contentTools/agentSessionRuntimeTool.cjs');
 const { FEASIBILITY_OUTLINE_AGENT_TASK_KEY } = require('./feasibilityOutlineAgentConfig.cjs');
-const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
+const { isEffectiveHtmlBodyLeaf } = require('./technicalPlanOutline.cjs');
 
 function now() {
   return new Date().toISOString();
@@ -19,7 +19,7 @@ function hasGeneratedBody(items, plan = {}) {
   return Boolean(plan.contentGenerationTask?.stats?.content?.generation_completed) || (items || []).some(item => (
     item?.children?.length
       ? hasGeneratedBody(item.children, plan)
-      : Boolean(String(item?.content || '').trim()) || (isHtmlBodyMode(item?.content_mode) && (
+      : Boolean(String(item?.content || '').trim()) || (isEffectiveHtmlBodyLeaf(item, plan.bidTemplateChapterIds) && (
         plan.contentGenerationSections?.[item.id]?.status === 'success'
         || Object.hasOwn(plan.contentGenerationRuntime?.section_words || {}, item.id)
         || plan.contentGenerationRuntime?.html_output?.word_sections.some(section => section.section_id === item.id)

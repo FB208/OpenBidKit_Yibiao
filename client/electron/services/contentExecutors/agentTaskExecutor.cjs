@@ -245,6 +245,8 @@ async function executeAgentTask({
       options: hook.options || {},
       catalog,
       projectContext,
+      ruleId: task.ruleId,
+      targetNodeIds: task.targetNodeIds,
       contentBodyDir,
       sessionWorkspaceDir,
       aiService,
@@ -338,6 +340,9 @@ async function executeAgentTask({
           catalog,
           workspaceStore,
           openXmlHelperService,
+          targetNodeIds: task.targetNodeIds,
+          ruleId: task.ruleId,
+          mode: projectContext.mode,
           stageBag,
           signal,
         })

@@ -47,9 +47,9 @@ export function findIdleListUnitKeys(units: BusinessFillReviewUnit[], isUnitFill
   return idle;
 }
 
-/** 待处理：未填写、不是未使用的空行，也不是线下签章位置；与导出时带“待填写”标记的格子一致。 */
+/** 待处理：未填写、不是选填留空或未使用的空行，也不是线下签章位置；与导出时带“待填写”标记的格子一致。 */
 export function isPending(unit: BusinessFillReviewUnit, draft: UnitDraft, idle: boolean) {
-  return !isFilled(unit, draft) && !idle && !unit.signature;
+  return !isFilled(unit, draft) && !idle && !unit.signature && !unit.blank;
 }
 
 /** 填写项当前状态的说明，已填写时为空（值含页码引用时说明导出时换成页码）。 */
@@ -59,6 +59,7 @@ export function describeUnitState(unit: BusinessFillReviewUnit, draft: UnitDraft
   if (unit.link) return `按“${unit.link.source_name}”自动换算大写，${unit.link.source_name}须填写金额数字`;
   if (isFilled(unit, draft)) return /\{\{\s*页码/.test(draft.value) ? '导出时把 {{页码:编号}} 换成该小节的实际页码' : '';
   if (idle) return unit.entry ? '未使用的条目，输入内容即启用' : '未使用的空行，输入内容即启用';
+  if (unit.blank) return '选填项未涉及，留空（输入内容即填写）';
   if (unit.unresolved_reason) return unit.unresolved_reason;
   return unit.fill_by === 'manual' ? '待人工填写' : '待填写';
 }
@@ -241,7 +242,7 @@ function BusinessFillDocument({
     const idle = idleKeys.has(unit.key);
     const state = unit.signature ? 'is-signature'
       : filled ? 'is-filled'
-        : idle ? 'is-blank'
+        : (idle || unit.blank) ? 'is-blank'
           : unit.fill_by === 'manual' ? 'is-manual' : 'is-unresolved';
     const note = describeUnitState(unit, draft, idle);
     const count = occurrences.get(unit.key) || 0;

@@ -8,7 +8,7 @@ const mime = require('mime-types');
 const { compactLogError, createDeveloperLogger, textMetrics } = require('../utils/developerLog.cjs');
 const { getGeneratedImagesDir, getImportedImagesDir } = require('../utils/paths.cjs');
 const { renderMarkdownHtml } = require('../utils/renderMarkdownHtml.cjs');
-const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
+const { isEffectiveHtmlBodyLeaf } = require('./technicalPlanOutline.cjs');
 const {
   renderChromePngs,
   loadChromeModule,
@@ -2343,15 +2343,15 @@ function buildOutlineHeadingParagraph(item, context, level) {
   return paragraph([textRun(displayTitle, runOptions)], paraOptions);
 }
 
-/** 展开目录并计算样式范围；只有全部后代都为 AI 生成时，父标题才套用模板。 */
-function collectOutlineExportEntries(items, aiOnly, level = 1, prefix = '') {
+/** 展开目录并计算样式范围；只有全部后代都为生成正文时，父标题才套用模板。 */
+function collectOutlineExportEntries(items, aiOnly, level = 1, prefix = '', activeBusinessChapterIds = null) {
   return (items || []).flatMap((source, index) => {
     const number = prefix ? `${prefix}.${index + 1}` : String(index + 1);
     const item = { ...source, number };
-    const descendants = collectOutlineExportEntries(item.children, aiOnly, level + 1, number);
+    const descendants = collectOutlineExportEntries(item.children, aiOnly, level + 1, number, activeBusinessChapterIds);
     const useTemplate = !aiOnly || (descendants.length
       ? descendants.every((entry) => entry.useTemplate)
-      : isHtmlBodyMode(item.content_mode));
+      : isEffectiveHtmlBodyLeaf(item, activeBusinessChapterIds));
     return [{
       item,
       level,

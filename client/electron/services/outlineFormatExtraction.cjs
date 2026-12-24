@@ -4,7 +4,13 @@ const cheerio = require('cheerio');
 const { numberMarkdownLines } = require('../utils/markdownLineView.cjs');
 const { buildBidSectionContextHint } = require('../utils/bidSectionContext.cjs');
 const { AGENT_BLOCKS_FILE, readTenderBlockOutline } = require('./pi/piOpenXmlTool.cjs');
-const { collectOutlineLeaves, isHtmlBodyMode, numberOutline } = require('./technicalPlanOutline.cjs');
+const {
+  APPENDIX_SPEC_CONTENT_MODES,
+  collectOutlineLeaves,
+  isAutoFillTemplateMode,
+  isHtmlBodyMode,
+  numberOutline,
+} = require('./technicalPlanOutline.cjs');
 
 // 完整投标文件和商务标独立成册的一级目录依据：招标文件格式章节，或找不到格式章节时的响应文件要求。
 const FORMAT_TEMPLATE_BASIS = 'format-template';
@@ -21,6 +27,7 @@ const BUSINESS_DEFAULT_CONTENT_MODES = new Set([
   'priced-boq',
   'bid-opening-summary',
   'itemized-pricing',
+  'energy-eco-list',
   'rule-page',
   'directory-generate',
   'manual-fill',
@@ -30,7 +37,9 @@ const PRICED_BOQ_RULE = '“已标价工程量清单”（content_mode=priced-bo
 // 开标一览表的判断口径：生成和调整目录提示词共用。
 const BID_OPENING_SUMMARY_RULE = '“开标一览表”（content_mode=bid-opening-summary）指非工程量清单计价模式下的唱标与总价汇总章节（如开标一览表、报价一览表、唱标表、投标报价汇总表等，包括仅汇总填报总价/交货期/质保期的汇总式开标一览表，也包括列出货物名称、品牌型号、数量及分项总价的明细式开标一览表），不要归为 template-fill。独立的投标函/投标书/响应函正文仍归为 template-fill。';
 // 开标分项一览表的判断口径：生成和调整目录提示词共用。
-const ITEMIZED_PRICING_RULE = '“开标分项一览表”（content_mode=itemized-pricing）指货物、信息化集成或服务类响应文件中对投标总价进行逐项单价与合价分解的明细报价章节（如开标分项一览表、分项报价表、分项报价明细表、报价明细表、服务费用测算明细表等，含招标文件提供固定表头或要求格式自拟的分项报价表），不要归为 template-fill 或 manual-fill。不涉及报价金额的纯设备技术配置表（如投标产品配置清单）或节能环保认证清单仍按原规则归为 template-fill。';
+const ITEMIZED_PRICING_RULE = '“开标分项一览表”（content_mode=itemized-pricing）指货物、信息化集成或服务类响应文件中对投标总价进行逐项单价与合价分解的明细报价章节（如开标分项一览表、分项报价表、分项报价明细表、报价明细表、服务费用测算明细表等，含招标文件提供固定表头或要求格式自拟的分项报价表），不要归为 template-fill 或 manual-fill。不涉及单价合价分解的纯设备技术配置表（如投标产品配置清单）归为 template-fill，政府采购节能环保产品清单归为 energy-eco-list。';
+// 节能环保清单的判断口径：生成和调整目录提示词共用。
+const ENERGY_ECO_LIST_RULE = '“节能环保清单”（content_mode=energy-eco-list）指政府采购响应文件中申报节能产品、环境标志产品（环保产品）认证证书编号、获证产品金额及占投标总价比重的政策优惠明细章节（如节能环保清单、节能环保产品明细表、节能产品及环境标志产品清单、政府采购节能环保产品汇总表等，不论招标文件提供固定样表还是仅列标题要求自拟，均归为 energy-eco-list，不要归为 template-fill 或 itemized-pricing）。中小企业声明函、残疾人福利性单位声明函、监狱企业证明仍归为 template-fill。';
 // 工程附表的判断口径：生成和调整目录提示词共用。
 const ENGINEERING_APPENDIX_RULE = '“工程附表”（content_mode=engineering-appendix）指附属于施工组织设计或技术实施部分的工程施工图表、资源计划表与工程图纸条目（如拟投入本工程的主要施工设备表、拟配备的试验和检测仪器设备表、劳动力计划表、计划开竣工日期和施工进度网络图或横道图/施工总体计划表、工程管理曲线/S曲线图、分项工程进度率计划斜率图、分项工程生产率和施工周期表、施工总平面图/临时设施布置图、临时用地表、主要材料或周转材料进场计划表、外供水电需求计划表等；不论原文有几张表、使用“附表X”还是独立标题，每个独立附表条目拆为单独的 engineering-appendix 叶子节点）。企业过往业绩表、项目管理机构及人员简历表、资格审查表、报价清单表等商务资信与报价表单不属于工程附表。';
 // 投标文件目录的判断口径，生成和调整目录的提示词共用。
@@ -39,8 +48,8 @@ const DIRECTORY_GENERATE_RULE = '“目录生成”（content_mode=directory-gen
 const RULE_PAGE_RULE = '“规则和页码”（content_mode=rule-page）指每一行对应招标文件一条评审标准或技术/商务条款要求、需逐条应答或标注页码的表格，如评分因素页码检索表、商务或技术要求点对点应答表、偏离表，不论是否标注本投标文件页码；唱标汇总类的开标一览表/报价一览表用 bid-opening-summary，逐项填报产品/服务单价合价的开标分项一览表/分项报价明细表用 itemized-pricing，建设工程类的已标价工程量清单用 priced-boq。rule-page 叶子必须填写 rule_basis，表示这张表应答的部分：应答技术要求或技术评分项的填 technical，应答商务要求或商务评分项的填 business，同时涵盖技术和商务的（如列出全部评分项的页码检索表、技术商务合在一起的偏离表）填 both；其他叶子不填写 rule_basis。';
 // 通用模板填写与人工填写的边界口径：含仅给出章节标题的证照/报告/证明/补充资料章节均归入 template-fill；生成和调整目录提示词共用。
 const TEMPLATE_FILL_RULE = '“通用模板填写”（content_mode=template-fill）涵盖全部商务、资格审查与资信证明条目：既包括有固定表单格式的投标函/投标书/响应函、法定代表人身份证明、授权委托书、承诺书、声明函、人员简历表、业绩表、产品配置表，也包括招标文件仅给出章节标题（无预印表格或填空句）、要求投标人附上证照/财务状况报告/纳税与社保证明/信用记录/资质认证/检测报告等扫描件或自行出具商务声明承诺、补充证明材料的章节（由商务模版流程自动从企业资信库匹配图片或生成正文，缺失时保留标准待填写占位），不得因原文只有标题无预印表单而归为 manual-fill。“人工填写”（content_mode=manual-fill）仅用于既非技术方案正文、也无法通过企业资信库图文或商务表单编制的外部独立非标交付物（如须由外部专业软件导出的独立 CAD 图纸册、实物样品或光盘介质提交确认单等）。';
-// 统一 9 项叶子分类规则，生成与调整目录提示词共用。
-const LEAF_CATEGORY_RULE = `每个最终叶子节点必须填写 content_mode（共 9 类），父节点只包含 children，不得包含 content_mode：需要投标人自行编写的技术方案正文、实施方案及无法归入其他特定专项分类的条目统一填 ai-generate（通用AI生成）；所有商务、资格审查与资信证明材料（含固定表单及原文仅给标题要求附证照/报告/纳税社保证明/业绩人员证明/其他资料的章节）填 template-fill（通用模板填写）；建设工程类的已标价工程量清单、工程预算书、工程量清单计价表章节填 priced-boq（已标价工程量清单）；货物/信息化/服务类的开标一览表、报价一览表、唱标表填 bid-opening-summary（开标一览表）；货物/信息化/服务类的开标分项一览表、分项报价表、分项报价明细表、报价明细表填 itemized-pricing（开标分项一览表）；工程施工附表与工程图纸条目填 engineering-appendix（工程附表）；按招标文件评审标准或技术/商务条款逐条列出的页码检索/点对点应答/偏离表填 rule-page（规则和页码）；投标文件自身的目录页填 directory-generate（目录生成）；无法通过资信库图文或商务表单编制的外部独立非标交付物填 manual-fill（人工填写）。${TEMPLATE_FILL_RULE}${PRICED_BOQ_RULE}${BID_OPENING_SUMMARY_RULE}${ITEMIZED_PRICING_RULE}${ENGINEERING_APPENDIX_RULE}${DIRECTORY_GENERATE_RULE}${RULE_PAGE_RULE}`;
+// 统一 10 项叶子分类规则，生成与调整目录提示词共用。
+const LEAF_CATEGORY_RULE = `每个最终叶子节点必须填写 content_mode（共 10 类），父节点只包含 children，不得包含 content_mode：需要投标人自行编写的技术方案正文、实施方案及无法归入其他特定专项分类的条目统一填 ai-generate（通用AI生成）；常规商务、资格审查与资信证明材料（含固定表单及原文仅给标题要求附证照/报告/纳税社保证明/业绩人员证明/其他资料的章节）填 template-fill（通用模板填写）；建设工程类的已标价工程量清单、工程预算书、工程量清单计价表章节填 priced-boq（已标价工程量清单）；货物/信息化/服务类的开标一览表、报价一览表、唱标表填 bid-opening-summary（开标一览表）；货物/信息化/服务类的开标分项一览表、分项报价表、分项报价明细表、报价明细表填 itemized-pricing（开标分项一览表）；政府采购节能产品、环境标志产品（节能环保清单/明细表）章节填 energy-eco-list（节能环保清单）；工程施工附表与工程图纸条目填 engineering-appendix（工程附表）；按招标文件评审标准或技术/商务条款逐条列出的页码检索/点对点应答/偏离表填 rule-page（规则和页码）；投标文件自身的目录页填 directory-generate（目录生成）；无法通过资信库图文或商务表单编制的外部独立非标交付物填 manual-fill（人工填写）。${TEMPLATE_FILL_RULE}${PRICED_BOQ_RULE}${BID_OPENING_SUMMARY_RULE}${ITEMIZED_PRICING_RULE}${ENERGY_ECO_LIST_RULE}${ENGINEERING_APPENDIX_RULE}${DIRECTORY_GENERATE_RULE}${RULE_PAGE_RULE}`;
 
 function normalizeSourcePath(value) {
   return String(value || '').trim().replace(/\\/g, '/');
@@ -373,12 +382,12 @@ function collectTemplateItems(items) {
     .filter(({ item }) => item.content_mode !== 'directory-generate' && !isHtmlBodyMode(item.content_mode))
     .filter(({ item }) => (item.source
       ? normalizeSourcePath(item.source.source) !== MARKDOWN_STRUCTURE_FILE
-      : ['template-fill', 'rule-page'].includes(item.content_mode)))
+      : isAutoFillTemplateMode(item.content_mode)))
     .map(({ item, path }) => ({
       id: item.id,
       title: item.title,
       path: path.join(' / '),
-      auto_fill: ['template-fill', 'rule-page'].includes(item.content_mode),
+      auto_fill: isAutoFillTemplateMode(item.content_mode),
       ...(item.content_mode === 'rule-page' ? { rule_page: true } : {}),
       ...(item.source ? { source: item.source } : {}),
     }));
@@ -571,10 +580,9 @@ function parseMarkdownAppendixSlice(lines) {
  * Word 原件直接读取 word/document.xml 对应块号区间；非 Word 原件按行号切取 Markdown。
  */
 function extractAppendixSpecs(selectedOutline, tenderStructure, workspaceStore) {
-  const specModes = new Set(['engineering-appendix', 'priced-boq', 'bid-opening-summary', 'itemized-pricing']);
   const appendixLeaves = collectOutlineLeaves(selectedOutline)
     .map(({ item }) => item)
-    .filter((item) => specModes.has(item.content_mode));
+    .filter((item) => APPENDIX_SPEC_CONTENT_MODES.has(item.content_mode));
   if (!appendixLeaves.length || !tenderStructure?.units?.size) return {};
 
   const docxCache = new Map();
@@ -680,6 +688,7 @@ module.exports = {
   PRICED_BOQ_RULE,
   BID_OPENING_SUMMARY_RULE,
   ITEMIZED_PRICING_RULE,
+  ENERGY_ECO_LIST_RULE,
   ENGINEERING_APPENDIX_RULE,
   DIRECTORY_GENERATE_RULE,
   RULE_PAGE_RULE,

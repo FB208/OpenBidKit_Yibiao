@@ -42,7 +42,7 @@ const { runFeasibilityOutlineAdjustmentTask } = require('./feasibilityOutlineAdj
 const { normalizeLogs } = require('./taskLogStore.cjs');
 const { runBidDocumentAdjustmentTask } = require('./bidDocumentAdjustmentTask.cjs');
 const { readExportFailure } = require('./bidDocumentExportFailure.cjs');
-const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
+const { ADAPTIVE_BUSINESS_CONTENT_MODES, isEffectiveHtmlBodyLeaf } = require('./technicalPlanOutline.cjs');
 
 const taskDefinitions = {
   'bid-document-adjustment': {
@@ -312,7 +312,7 @@ function clearOutlineContentByIds(items, interruptedIds) {
 // 未成功或尚无确认字数的 HTML 正文/附表叶子仍待正文任务生成。
 function collectPendingSectionIds(technicalPlan, items = technicalPlan.outlineData?.outline || []) {
   return items.flatMap(item => item.children?.length ? collectPendingSectionIds(technicalPlan, item.children)
-    : isHtmlBodyMode(item.content_mode)
+    : isEffectiveHtmlBodyLeaf(item, technicalPlan.bidTemplateChapterIds)
       && (technicalPlan.contentGenerationSections?.[item.id]?.status !== 'success'
         || !Object.hasOwn(technicalPlan.contentGenerationRuntime?.section_words || {}, item.id)) ? [item.id] : []);
 }
@@ -1909,6 +1909,9 @@ function createTaskService({ app, technicalPlanExport, templateStore, aiService,
           agentService.deletePersistentTask(TEMPLATE_EXTRACTION_AGENT_TASK_KEY);
           agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:template-fill`);
           agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:rule-page`);
+          for (const adaptiveMode of ADAPTIVE_BUSINESS_CONTENT_MODES) {
+            agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:${adaptiveMode}`);
+          }
           technicalPlanStore.resetBidTemplateAndBusinessState();
         },
       });

@@ -7,7 +7,7 @@ const { collectOutlineExportEntries, formatPendingMark, getPendingContentModeMes
 const { findHtmlStructureIssues } = require('../utils/htmlStructure.cjs');
 const { fillTableOfContents } = require('./technicalPlanToc.cjs');
 const { captureExportFailure } = require('./bidDocumentExportFailure.cjs');
-const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
+const { collectActiveBidTemplateChapterIds, isEffectiveHtmlBodyLeaf } = require('./technicalPlanOutline.cjs');
 
 /** 转义程序插入的项目名、目录标题和占位提示。 */
 function escapeHtml(text) {
@@ -80,8 +80,13 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
     /** 导出前逐节检查原始 HTML，汇总结构问题及稳定文件定位。 */
     inspect(snapshot) {
       const issues = [];
-      for (const { item } of collectOutlineExportEntries(snapshot.outline, snapshot.export_template_scope === 'ai-only')) {
-        if (item.children?.length || !isHtmlBodyMode(item.content_mode)) continue;
+      const activeBusinessIds = new Set(
+        technicalPlanStore.hasBidTemplate()
+          ? collectActiveBidTemplateChapterIds(technicalPlanStore.readBidTemplateFields(), snapshot.outline)
+          : [],
+      );
+      for (const { item } of collectOutlineExportEntries(snapshot.outline, snapshot.export_template_scope === 'ai-only', 1, '', activeBusinessIds)) {
+        if (item.children?.length || !isEffectiveHtmlBodyLeaf(item, activeBusinessIds)) continue;
         if (item.content_mode === 'priced-boq' && snapshot.externalBoqDocxInput) continue;
         const file = aiSectionFile(item);
         const section = readAiSection(snapshot.workspaceDir, file);
@@ -125,12 +130,28 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
       };
       try {
         signal?.throwIfAborted();
-        const entries = collectOutlineExportEntries(snapshot.outline, snapshot.export_template_scope === 'ai-only');
-        const templateChapters = new Map((technicalPlanStore.hasBidTemplate() ? technicalPlanStore.readBidTemplateFields().chapters || [] : [])
+        const templatePayload = technicalPlanStore.hasBidTemplate() ? technicalPlanStore.readBidTemplateFields() : null;
+        const activeBusinessChapterIds = new Set(
+          templatePayload ? collectActiveBidTemplateChapterIds(templatePayload, snapshot.outline) : [],
+        );
+        const entries = collectOutlineExportEntries(
+          snapshot.outline,
+          snapshot.export_template_scope === 'ai-only',
+          1,
+          '',
+          activeBusinessChapterIds,
+        );
+        const templateChapters = new Map((templatePayload?.chapters || [])
           .filter(chapter => chapter.id)
           .map(chapter => [chapter.id, chapter]));
         const businessIds = new Set(entries
-          .filter(({ item }) => !item.children?.length && !isHtmlBodyMode(item.content_mode) && item.content_mode !== 'directory-generate' && templateChapters.has(item.id) && !templateChapters.get(item.id).generated)
+          .filter(({ item }) => (
+            !item.children?.length
+            && !isEffectiveHtmlBodyLeaf(item, activeBusinessChapterIds)
+            && item.content_mode !== 'directory-generate'
+            && templateChapters.has(item.id)
+            && !templateChapters.get(item.id).generated
+          ))
           .map(({ item }) => item.id));
         const externalDocxIds = new Set(snapshot.externalBoqDocxInput
           ? entries.filter(({ item }) => !item.children?.length && item.content_mode === 'priced-boq').map(({ item }) => item.id)
@@ -259,7 +280,7 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
           let body = '';
           try {
             if (!item.children?.length) {
-              if (isHtmlBodyMode(item.content_mode)) {
+              if (isEffectiveHtmlBodyLeaf(item, activeBusinessChapterIds)) {
                 const file = aiSectionFile(item);
                 const section = readAiSection(snapshot.workspaceDir, file);
                 if (section.reason) {
@@ -312,7 +333,7 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
         developerLogger?.write('export.technical_plan.html.assembled', { section_count: entries.length, skipped_section_count: warnings.length, business_chapter_count: businessIds.size, external_chapter_count: externalChapters.length, html_chars: html.length, image_count: cheerio.load(html)('img').length });
         failureDetails = { phase: 'business', html,
           sections: entries.map(({ item }) => ({ id: item.id, number: item.number, title: item.title,
-            file: isHtmlBodyMode(item.content_mode) ? aiSectionFile(item) : undefined })),
+            file: isEffectiveHtmlBodyLeaf(item, activeBusinessChapterIds) ? aiSectionFile(item) : undefined })),
           ranges: ranges.map(range => range.business || range.external || { pageKind: range.pageKind, useTemplate: range.useTemplate }) };
         let business = null;
         if (businessIds.size || usedGenerated.length) {

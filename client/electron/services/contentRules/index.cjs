@@ -1,6 +1,7 @@
 const originalRestoreRule = require('./fixedFlows/originalRestoreRule.cjs');
 const consistencyAuditRule = require('./fixedFlows/consistencyAuditRule.cjs');
 const tableCleanupRule = require('./fixedFlows/tableCleanupRule.cjs');
+const businessRenderRule = require('./fixedFlows/businessRenderRule.cjs');
 const layoutCheckRule = require('./fixedFlows/layoutCheckRule.cjs');
 const wordConvertRule = require('./fixedFlows/wordConvertRule.cjs');
 
@@ -9,11 +10,12 @@ const templateFillRule = require('./builtinCategories/templateFillRule.cjs');
 const rulePageRule = require('./builtinCategories/rulePageRule.cjs');
 const exportOnlyRules = require('./builtinCategories/exportOnlyRules.cjs');
 
-// 5 项有序固定流程规则模块（顺序决定拓扑衔接先后）。
+// 6 项有序固定流程规则模块（顺序决定拓扑衔接先后）。
 const FIXED_FLOW_RULES = [
   originalRestoreRule,
   consistencyAuditRule,
   tableCleanupRule,
+  businessRenderRule,
   layoutCheckRule,
   wordConvertRule,
 ];

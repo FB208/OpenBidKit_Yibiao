@@ -13,7 +13,14 @@ const { MARKDOWN_MISSING_RESULT } = require('./bidAnalysisTask.cjs');
 const { CREDENTIAL_IMAGE_FIELD_LABELS } = require('./credentialLibraryService.cjs');
 const { resolveImageKinds, renderImageKindText, buildImageTypeTable, filterTemplateSample } = require('./contentImageKinds.cjs');
 const { collectRulePageChapterIds } = require('./rulePageTables.cjs');
-const { buildOutlineInput, collectOutlineLeaves, isHtmlBodyMode, numberOutline } = require('./technicalPlanOutline.cjs');
+const {
+  APPENDIX_SPEC_CONTENT_MODES,
+  buildOutlineInput,
+  collectActiveBidTemplateChapterIds,
+  collectOutlineLeaves,
+  isEffectiveHtmlBodyLeaf,
+  numberOutline,
+} = require('./technicalPlanOutline.cjs');
 const { MARKDOWN_STRUCTURE_FILE, extractAppendixSpecs } = require('./outlineFormatExtraction.cjs');
 const { collectCompletedBodyDigest } = require('./contentTools/bodyDigestAndProseConverterTool.cjs');
 const {
@@ -32,6 +39,7 @@ const {
   collectScoringReferenceFiles,
   formatFieldsInputJson,
   loadBusinessFillScope,
+  renderScopedChaptersMarkdown,
   saveGeneratedTemplates,
 } = require('./contentTools/openxmlBusinessTemplateTool.cjs');
 const {
@@ -320,10 +328,9 @@ function createMaterialCatalog({
   function loadOrExtractAppendixSpecs(plan) {
     const storedSpecs = workspaceStore.readAppendixSpecs ? workspaceStore.readAppendixSpecs() : {};
     const outline = plan?.outlineData?.outline || [];
-    const specModes = new Set(['engineering-appendix', 'priced-boq', 'itemized-pricing', 'bid-opening-summary']);
     const appendixLeaves = collectOutlineLeaves(outline)
       .map(({ item }) => item)
-      .filter(item => specModes.has(item.content_mode));
+      .filter(item => APPENDIX_SPEC_CONTENT_MODES.has(item.content_mode));
     if (!appendixLeaves.length) return storedSpecs;
 
     const outlineRuntime = workspaceStore.readOriginalOutlineRuntime?.() || {};
@@ -663,10 +670,13 @@ function createMaterialCatalog({
           }
           copied.add(assetRef);
         }
-        const { leaves } = definitions['outline.tree'].read();
+        const { outline, leaves } = definitions['outline.tree'].read();
+        const activeBusinessChapterIds = workspaceStore.hasBidTemplate?.()
+          ? new Set(collectActiveBidTemplateChapterIds(workspaceStore.readBidTemplateFields(), outline))
+          : new Set();
         const targetIdSet = Array.isArray(options.targetNodeIds) && options.targetNodeIds.length
           ? new Set(options.targetNodeIds)
-          : new Set(leaves.filter(({ item }) => isHtmlBodyMode(item.content_mode)).map(({ item }) => item.id));
+          : new Set(leaves.filter(({ item }) => isEffectiveHtmlBodyLeaf(item, activeBusinessChapterIds)).map(({ item }) => item.id));
         const targetContexts = leaves.filter(({ item }) => targetIdSet.has(item.id));
         const targetsText = targetContexts.map(({ item, parentChapters, siblingChapters }) => {
           const parentPath = (parentChapters || []).map(p => `${p.number} ${p.title || '未命名章节'}`).join(' > ') || '无';
@@ -732,18 +742,28 @@ function createMaterialCatalog({
           }];
         }
         workspaceStore.ensureBidTemplateBlank();
+        const scopedChapterIds = Array.isArray(options.targetNodeIds) && options.targetNodeIds.length
+          ? options.targetNodeIds
+          : null;
         const scope = await loadBusinessFillScope({
           workspaceStore,
           openXmlHelperService,
+          chapterIds: scopedChapterIds,
           signal: options.signal,
         });
         const units = buildFillUnits(scope.fields);
         const { outline } = definitions['outline.tree'].read();
         const chapters = buildChapterInputs(scope.chapters, outline, scope.fields);
-        return [{
-          path: FIELDS_INPUT_FILE,
-          content: formatFieldsInputJson(buildFieldsInput(units, chapters)),
-        }];
+        return [
+          {
+            path: FIELDS_INPUT_FILE,
+            content: formatFieldsInputJson(buildFieldsInput(units, chapters)),
+          },
+          {
+            path: '材料/本章模版版式原文.md',
+            content: renderScopedChaptersMarkdown(scope),
+          },
+        ];
       },
       persist: async (payload = {}, options = {}) => {
         if (Object.hasOwn(payload, 'generated')) {
@@ -859,8 +879,11 @@ function createMaterialCatalog({
         if (Array.isArray(options.targetNodeIds) && options.targetNodeIds.length > 0) {
           const wantedIds = new Set(options.targetNodeIds);
           const hasUploadedBoq = Boolean(workspaceStore.getPricedBoqSourceInfo?.());
+          const activeBusinessChapterIds = workspaceStore.hasBidTemplate?.()
+            ? new Set(collectActiveBidTemplateChapterIds(workspaceStore.readBidTemplateFields(), outline))
+            : new Set();
           const auditTargets = leaves
-            .filter(({ item }) => wantedIds.has(item.id) && isHtmlBodyMode(item.content_mode))
+            .filter(({ item }) => wantedIds.has(item.id) && isEffectiveHtmlBodyLeaf(item, activeBusinessChapterIds))
             .map(({ item, parentChapters }) => {
               const isExternalBoq = Boolean(hasUploadedBoq && item.content_mode === 'priced-boq');
               return {
@@ -986,8 +1009,12 @@ function createMaterialCatalog({
       const wordControl = plan.outlineWordControlSnapshot || plan.outlineWordControlOptions || { minimumWords: 0, maximumWords: 0, sectionWords: 0 };
       const outline = numberOutline(plan.outlineData?.outline || []);
       const hasBidTemplate = Boolean(workspaceStore.hasBidTemplate?.());
+      const templatePayload = hasBidTemplate ? workspaceStore.readBidTemplateFields() : null;
+      const activeBusinessChapterSet = hasBidTemplate
+        ? new Set(collectActiveBidTemplateChapterIds(templatePayload, outline))
+        : new Set();
       const hasRulePageChapters = hasBidTemplate
-        && collectRulePageChapterIds(outline, workspaceStore.readBidTemplateFields()).length > 0;
+        && collectRulePageChapterIds(outline, templatePayload).length > 0;
       const boqInfo = workspaceStore.getPricedBoqSourceInfo?.() || null;
       const { drafts } = readRestoredDraftsMap();
       const hasRestoredDrafts = definitions['runtime.restored_drafts'].has();
@@ -1015,6 +1042,7 @@ function createMaterialCatalog({
           file: `正文/${encodeURIComponent(nodeId)}.html`,
           ...(item.rule_basis ? { ruleBasis: item.rule_basis } : {}),
           hasRestoredDraft: Boolean(hasRestoredDrafts && drafts[nodeId]),
+          hasTemplateForm: activeBusinessChapterSet.has(nodeId),
         };
       });
 
