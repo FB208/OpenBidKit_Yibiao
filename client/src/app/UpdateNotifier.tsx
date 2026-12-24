@@ -144,6 +144,7 @@ function UpdateNotifier({ noticeEnabled }: UpdateNotifierProps) {
         <Dialog.Overlay className="remote-notice-modal" />
         <Dialog.Content
           className={`remote-notice-card${remoteNotice?.noticeType === 'image' ? ' remote-notice-card--media' : ''}`}
+          onOpenAutoFocus={(event) => event.preventDefault()}
           onEscapeKeyDown={(event) => event.preventDefault()}
           onPointerDownOutside={(event) => event.preventDefault()}
         >
@@ -159,6 +160,7 @@ function UpdateNotifier({ noticeEnabled }: UpdateNotifierProps) {
               allowRawHtml={true}
               imageMode="preview"
               imageClassName="remote-notice-image"
+              showImageLoadStatus
               onPreviewImage={(src, alt) => setPreviewImage({ src, alt: alt || '公告图片' })}
             >
               {remoteNotice?.content || ''}

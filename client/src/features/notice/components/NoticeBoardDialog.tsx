@@ -60,6 +60,7 @@ function NoticeBoardDialog({ open, onOpenChange, onLoaded }: NoticeBoardDialogPr
                 allowRawHtml={true}
                 imageMode="preview"
                 imageClassName="remote-notice-image"
+                showImageLoadStatus
                 onPreviewImage={(src, alt) => setPreviewImage({ src, alt: alt || '公告图片' })}
               >
                 {entry.content}

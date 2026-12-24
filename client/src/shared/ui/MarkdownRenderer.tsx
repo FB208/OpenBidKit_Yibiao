@@ -1,5 +1,6 @@
-import { useMemo, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react';
 import { renderMarkdownHtml } from '../markdown/renderMarkdownHtml';
+import InlineSpinner from './InlineSpinner';
 
 type MarkdownImageMode = 'default' | 'preview' | 'lazy';
 type MarkdownLinkMode = 'default' | 'external' | 'text';
@@ -10,10 +11,104 @@ interface MarkdownRendererProps {
   enableGfm?: boolean;
   imageMode?: MarkdownImageMode;
   imageClassName?: string;
+  showImageLoadStatus?: boolean;
   linkMode?: MarkdownLinkMode;
   linkTextClassName?: string;
   previewImageTitle?: string;
   onPreviewImage?: (src: string, alt: string) => void;
+}
+
+interface MarkdownStatusImageProps {
+  src: string;
+  alt: string;
+  width?: string;
+  height?: string;
+  className?: string;
+  style?: CSSProperties;
+  imageMode: MarkdownImageMode;
+  previewEnabled: boolean;
+  previewImageTitle: string;
+  onPreview?: () => void;
+  onKeyDown?: (event: KeyboardEvent<HTMLImageElement>) => void;
+}
+
+// 渲染带加载中与加载失败占位的 Markdown 图片，适用于远程公告等网络图片场景。
+function MarkdownStatusImage({
+  src,
+  alt,
+  width,
+  height,
+  className,
+  style,
+  imageMode,
+  previewEnabled,
+  previewImageTitle,
+  onPreview,
+  onKeyDown,
+}: MarkdownStatusImageProps) {
+  const imgRef = useRef<HTMLImageElement>(null);
+  const [status, setStatus] = useState<'loading' | 'loaded' | 'error'>(src ? 'loading' : 'error');
+  const [retryCount, setRetryCount] = useState(0);
+
+  useLayoutEffect(() => {
+    if (!src) {
+      setStatus('error');
+      return;
+    }
+    const image = imgRef.current;
+    if (image?.complete && image.naturalWidth > 0) {
+      setStatus('loaded');
+      return;
+    }
+    setStatus('loading');
+  }, [src, retryCount]);
+
+  if (status === 'error') {
+    return (
+      <span className="markdown-image-status is-error">
+        <span>图片加载失败</span>
+        {src ? (
+          <button
+            type="button"
+            className="text-button markdown-image-retry"
+            onClick={() => setRetryCount((count) => count + 1)}
+          >
+            重试
+          </button>
+        ) : null}
+      </span>
+    );
+  }
+
+  return (
+    <>
+      {status === 'loading' ? (
+        <span className="markdown-image-status">
+          <InlineSpinner />
+          <span>正在加载图片…</span>
+        </span>
+      ) : null}
+      <img
+        key={`${src}:${retryCount}`}
+        ref={imgRef}
+        src={src}
+        alt={alt}
+        width={width}
+        height={height}
+        className={[className, status === 'loading' ? 'markdown-image-hidden' : ''].filter(Boolean).join(' ') || undefined}
+        style={style}
+        loading={imageMode === 'lazy' ? 'lazy' : undefined}
+        decoding={imageMode === 'lazy' ? 'async' : undefined}
+        role={status === 'loaded' && previewEnabled ? 'button' : undefined}
+        tabIndex={status === 'loaded' && previewEnabled ? 0 : undefined}
+        title={status === 'loaded' && previewEnabled ? previewImageTitle : undefined}
+        onClick={status === 'loaded' && previewEnabled ? onPreview : undefined}
+        onKeyDown={status === 'loaded' && previewEnabled ? onKeyDown : undefined}
+        onLoad={() => setStatus('loaded')}
+        onError={() => setStatus('error')}
+      />
+    </>
+  );
 }
 
 function normalizeExternalUrl(value: string | undefined) {
@@ -62,6 +157,7 @@ function MarkdownRenderer({
   enableGfm = true,
   imageMode = 'default',
   imageClassName,
+  showImageLoadStatus = false,
   linkMode = 'external',
   linkTextClassName,
   previewImageTitle = '点击放大查看',
@@ -127,6 +223,25 @@ function MarkdownRenderer({
           event.preventDefault();
           handlePreview();
         };
+
+        if (showImageLoadStatus) {
+          return (
+            <MarkdownStatusImage
+              key={key}
+              src={src}
+              alt={alt}
+              width={element.getAttribute('width') || undefined}
+              height={element.getAttribute('height') || undefined}
+              className={mergedClassName}
+              style={style}
+              imageMode={imageMode}
+              previewEnabled={previewEnabled}
+              previewImageTitle={previewImageTitle}
+              onPreview={previewEnabled ? handlePreview : undefined}
+              onKeyDown={previewEnabled ? handleKeyDown : undefined}
+            />
+          );
+        }
 
         return (
           <img
@@ -219,7 +334,7 @@ function MarkdownRenderer({
     };
 
     return Array.from(root?.childNodes || []).map((node, index) => renderNode(node, index));
-  }, [enableGfm, html, imageClassName, imageMode, linkMode, linkTextClassName, onPreviewImage, previewImageTitle]);
+  }, [enableGfm, html, imageClassName, imageMode, linkMode, linkTextClassName, onPreviewImage, previewImageTitle, showImageLoadStatus]);
 
   return <>{content}</>;
 }

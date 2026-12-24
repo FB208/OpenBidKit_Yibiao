@@ -292,7 +292,13 @@
   border: 1px solid rgba(228, 233, 240, 0.9);
   border-radius: var(--yb-radius-xl);
   box-shadow: var(--yb-shadow-modal);
+  outline: none;
   transform: translate(-50%, -50%);
+}
+
+/* 文字公告内容区保底高度，避免正文过短或图片加载中时弹窗过扁、裁断全屏按钮。 */
+.remote-notice-card .markdown-fullscreen-frame {
+  min-height: 200px;
 }
 
 /* 图片公告与历史公告共用媒体展示，长内容只在弹窗内部滚动。 */

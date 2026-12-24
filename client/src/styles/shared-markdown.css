@@ -354,6 +354,39 @@
   cursor: zoom-in;
 }
 
+.markdown-image-hidden {
+  position: absolute;
+  width: 0;
+  height: 0;
+  margin: 0 !important;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.markdown-image-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 10px 14px;
+  margin: 12px 0;
+  color: var(--yb-text-soft);
+  font-size: 13px;
+  background: var(--yb-bg-soft);
+  border: 1px solid var(--yb-border-soft);
+  border-radius: var(--yb-radius-md);
+}
+
+.markdown-image-status.is-error {
+  color: var(--yb-text-muted);
+}
+
+.markdown-image-retry {
+  padding: 0 4px;
+  font-size: 13px;
+}
+
 .image-preview-modal {
   position: fixed;
   inset: 0;
