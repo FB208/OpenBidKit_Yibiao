@@ -13,7 +13,7 @@ function buildAuditStagePrompt(projectContext) {
 - 一致性审计覆盖全部成功生成的通用 AI 正文、工程附表、未上传自动拟价生成的已标价工程量清单，以及开标分项一览表和开标一览表。发现通用正文与结构化小节存在工期、施工段、人员峰值、机械台数、临时用地面积、设备采购数量或报价口径矛盾时，**允许且应当按统一结论连同 \`专项数据/\` 下的结构化数据一起联动修改**（不得将结构化小节跳过或擅自终止任务）：
   1. 若需修改工程附表数值：必须调用 \`appendix-table-calculator\` 重新精确计算行列合计并刷新 \`专项数据/engineering-appendix.json\`，再调用 \`restricted-html-builder\` 重建对应附表 HTML（若涉及图纸同步调用 \`local-coding-rerenderer\`）；
   2. 若需修改未上传自动生成的《已标价工程量清单》单价或子目：必须先修改 \`专项数据/priced-boq-input.json\`，调用 \`boq-price-calculator\`（\`mode="calculate_boq"\`）重新执行整数分核算产出新的 \`专项数据/priced-boq-computed.json\` 与 \`bid_total_amount\` 动态事实，再调用 \`restricted-html-builder\` 重建清单 HTML；
-  3. 若需修改《开标分项一览表》或《开标一览表》的品目、品牌型号或单价：必须先修改 \`专项数据/itemized-pricing-input.json\` 并调用 \`boq-price-calculator\`（\`mode="calculate_price_schedule"\`，纯汇总一口价且无分项表时调用 \`mode="normalize_uploaded_total"\`）重新核算产出新的 \`专项数据/itemized-pricing-computed.json\` 与 \`bid_total_amount\` 动态事实，再调用 \`restricted-html-builder\` 同步重建《开标分项一览表》与《开标一览表》HTML（规划调度器在审计完成后会自动将新 \`bid_total_amount\` 重代入刷新商务模版 Word 报价字段）。`;
+  3. 若需修改《开标分项一览表》或《开标一览表》的品目、品牌型号或单价：必须先修改 \`专项数据/itemized-pricing-input.json\` 并调用 \`boq-price-calculator\`（\`mode="calculate_price_schedule"\`，纯汇总一口价且无分项表时调用 \`mode="normalize_uploaded_total"\`）重新核算产出新的 \`专项数据/itemized-pricing-computed.json\` 与 \`bid_total_amount\` 动态事实，再调用 \`restricted-html-builder\` 同步重建《开标分项一览表》与《开标一览表》HTML（保持《开标一览表》原有的大类汇总/整包汇总或明细层级与分项表分类小计 \`category_subtotals\`、总价 100% 一致；规划调度器在审计完成后会自动将新 \`bid_total_amount\` 重代入刷新商务模版 Word 报价字段）。`;
 
   return `现在执行全文一致性审计，一次完成跨节核查与修复。程序已并发提取本轮各成功小节的事实与问题写入《${LEDGER_FILE}》。
 
