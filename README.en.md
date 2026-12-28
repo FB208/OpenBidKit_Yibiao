@@ -89,6 +89,22 @@
   </tr>
   <tr>
     <td width="320" align="center" valign="middle">
+      <a href="https://s.markup.com.cn/a6api" target="_blank">
+        <img src="./assets/readme/sponsors/a6api.webp" width="300" alt="A6 Token Exchange" />
+      </a>
+    </td>
+    <td valign="middle">
+      <strong><a href="https://s.markup.com.cn/a6api">[AI Token Exchange · The Pinduoduo of Tokens]</a></strong><br />
+      🛒 <strong>10,000+ Providers Competing, One-Stop Price Comparison</strong><br />
+      GPT pricing as low as 0.01×. Smart routing automatically picks fast, cost-effective channels — access models across the network with a single API key.<br />
+      🛡 <strong>Authentic Channels, 10× Compensation for Counterfeits</strong><br />
+      Strict enforcement against diluted models, fakes, and inflated token counts — low prices without compromising quality.<br />
+      🎁 <strong><a href="https://s.markup.com.cn/a6api">Click Here - 10 Million Free Tokens Daily</a></strong><br />
+      Auto-refreshed every day for daily use. Invite 1 friend to register and get another 10 million tokens that never expire!
+    </td>
+  </tr>
+  <tr>
+    <td width="320" align="center" valign="middle">
       <a href="https://www.qiniu.com/" target="_blank">
         <img src="./assets/readme/sponsors/qiniu-en.webp" width="300" alt="Qiniu Cloud" />
       </a>

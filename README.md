@@ -89,6 +89,22 @@
   </tr>
   <tr>
     <td width="320" align="center" valign="middle">
+      <a href="https://s.markup.com.cn/a6api" target="_blank">
+        <img src="./assets/readme/sponsors/a6api.webp" width="300" alt="A6 Token 交易所" />
+      </a>
+    </td>
+    <td valign="middle">
+      <strong><a href="https://s.markup.com.cn/a6api">【AI Token 交易平台 · Token界拼多多】</a></strong><br />
+      🛒 <strong>万家竞价，一站比价</strong><br />
+      GPT 倍率低至 0.01。智能路由自动挑又快又省的渠道，一个 Key 用全网模型<br />
+      🛡 <strong>保真渠道，假一赔十</strong><br />
+      严查掺水、假冒和 Token 虚标，价格低，品质不打折。<br />
+      🎁 <strong><a href="https://s.markup.com.cn/a6api">点此直达 - 每天免费 1000 万 Token</a></strong><br />
+      每天自动刷新，天天能用。每邀请 1 位好友注册，再送 1000 万，永不过期！
+    </td>
+  </tr>
+  <tr>
+    <td width="320" align="center" valign="middle">
       <a href="https://www.qiniu.com/" target="_blank">
         <img src="./assets/readme/sponsors/qiniu.webp" width="300" alt="七牛云" />
       </a>
