@@ -133,6 +133,15 @@
       Sichuan Lixiang Accounting Firm Co., Ltd., established Jan. 25, 1995. Services: audit reports; mergers, divisions and liquidations; final accounts and nonprofit audits; annual filings; capital verification; performance evaluation; tenure and exit audits; accounting advisory; forensic accounting; accounting, tax and management consulting; accounting training; tech project acceptance; and investment feasibility studies. Nationwide service! Tel/WeChat: 18782234757. Email: 18782234757@163.com. Website: <a href="https://s.markup.com.cn/sjbg">https://bidpower.cc.cd</a>
     </td>
   </tr>
+  <tr>
+    <td width="320" align="center" valign="middle">
+      <img src="./assets/readme/sponsors/dxbs.webp" width="300" alt="Haili Bid Writing - Professional Bid Writing Service" />
+    </td>
+    <td valign="middle">
+      <strong>Professional Bid Writing Service</strong>: 15 years of bidding experience, proficient in end-to-end workflows for military procurement, State Grid, government procurement, e-bidding, and blind bids. Rush orders accepted with overnight turnaround to meet deadlines; written from an evaluator's perspective with three-tier review for strict quality control—guaranteeing both quality and on-time delivery for high scores with zero disqualification.<br />
+      📞 <strong>Tel</strong>: 15075282003 ｜ <strong>WeChat</strong>: m416563994 ｜ <strong>QQ</strong>: 404624070 
+    </td>
+  </tr>
 </table>
 
 <br />

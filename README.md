@@ -133,6 +133,15 @@
       四川利翔会计师事务所有限责任公司成立于1995年1月25日。专注各种审计报告，企业合并、分立、清算；决算审计；民办非；企业年报；验资；绩效评价；任中、离任审计；会计顾问；司法会计鉴证；提供会计、税务、管理咨询；会计培训；科技项目验收；企业投资项目可行性研究方案等。业务全国可接！联系电话：18782234757，微信同号。邮箱：18782234757@163.com。网址：<a href="https://s.markup.com.cn/sjbg">https://bidpower.cc.cd</a>
     </td>
   </tr>
+  <tr>
+    <td width="320" align="center" valign="middle">
+      <img src="./assets/readme/sponsors/dxbs.webp" width="300" alt="海立制标 - 专职代写标书" />
+    </td>
+    <td valign="middle">
+      <strong>专职代写标书</strong>：15年标书经验，精通军队采购、国家电网、政府采购、电子标与暗标全流程操盘；急单加急可接、连夜赶工不误期，评标专家视角写标，三级审核严把质量关，标书质量与交付时效双保障，又能拿高分、不废标。<br />
+      📞 <strong>电话</strong>：15075282003 ｜ <strong>微信号</strong>：m416563994 ｜ <strong>QQ号</strong>：404624070
+    </td>
+  </tr>
 </table>
 
 <br />
