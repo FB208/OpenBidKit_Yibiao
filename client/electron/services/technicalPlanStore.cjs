@@ -47,6 +47,8 @@ const tenderSourceFilesDirRelativePath = path.join('technical-plan', 'tender-fil
 const tenderOriginalsDirRelativePath = path.join('technical-plan', 'tender-originals').replace(/\\/g, '/');
 const bidTemplateRelativePath = path.join('technical-plan', 'bid-template.docx').replace(/\\/g, '/');
 const bidTemplateSourceRelativePath = path.join('technical-plan', 'bid-template-source.docx').replace(/\\/g, '/');
+const bidTemplateScanRelativePath = path.join('technical-plan', 'bid-template-scan.json').replace(/\\/g, '/');
+const bidTemplateTextRelativePath = path.join('technical-plan', 'bid-template-text.txt').replace(/\\/g, '/');
 const bidTemplateFieldsRelativePath = path.join('technical-plan', 'bid-template-fields.json').replace(/\\/g, '/');
 const bidTemplateBlankRelativePath = path.join('technical-plan', 'bid-template-blank.docx').replace(/\\/g, '/');
 // 提取底稿末尾追加商务生成模板后的底稿，只在商务填写生成了模板时存在。
@@ -641,6 +643,9 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
   const tenderOriginalsDir = getTechnicalPlanTenderOriginalsDir(app);
   const bidTemplatePath = getTechnicalPlanBidTemplatePath(app);
   const bidTemplateSourcePath = getTechnicalPlanBidTemplateSourcePath(app);
+  const bidTemplateScanPath = path.join(path.dirname(bidTemplatePath), 'bid-template-scan.json');
+  const bidTemplateTextPath = path.join(path.dirname(bidTemplatePath), 'bid-template-text.txt');
+  const businessChaptersDir = path.join(path.dirname(bidTemplatePath), 'business-chapters');
   const bidTemplateFieldsPath = getTechnicalPlanBidTemplateFieldsPath(app);
   const bidTemplateBlankPath = getTechnicalPlanBidTemplateBlankPath(app);
   // 规则和页码的编制结果，回填商务模版时与字段值一起写入；随模版和正文失效。
@@ -1155,6 +1160,9 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       bidTemplatePath,
       bidTemplateSourcePath,
       path.join(sourcePathParts.dir, `${sourcePathParts.name}.chapters.json`),
+      bidTemplateScanPath,
+      bidTemplateTextPath,
+      businessChaptersDir,
       bidTemplateFieldsPath,
       bidTemplateBlankPath,
       rulePageTablesPath,
@@ -1166,6 +1174,8 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     if (fs.existsSync(templateDir)) {
       const tempPrefixes = [
         `${path.basename(bidTemplatePath)}.`,
+        `${path.basename(bidTemplateScanPath)}.`,
+        `${path.basename(bidTemplateTextPath)}.`,
         `${path.basename(bidTemplateFieldsPath)}.`,
         `${path.basename(bidTemplateBlankPath)}.`,
         `${path.basename(rulePageTablesPath)}.`,
@@ -1226,6 +1236,114 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     }
   }
 
+  function hasBidTemplate() {
+    return fs.existsSync(bidTemplateSourcePath) && fs.existsSync(bidTemplateScanPath);
+  }
+
+  // 判断正文阶段是否已汇总组装出带内容控件的空白底稿与最终字段清单。
+  function hasAssembledBidTemplate() {
+    return fs.existsSync(bidTemplateBlankPath) && fs.existsSync(bidTemplateFieldsPath);
+  }
+
+  // 判断正文阶段是否已回填生成最终商务预览文档。
+  function hasRenderedBidTemplate() {
+    return fs.existsSync(bidTemplatePath) && fs.existsSync(bidTemplateFieldsPath);
+  }
+
+  // 读取预扫描产出的章节与初始候选结构。
+  function readBidTemplateScan() {
+    return JSON.parse(fs.readFileSync(bidTemplateScanPath, 'utf-8'));
+  }
+
+  // 原子保存预扫描产出的章节与初始候选结构。
+  function writeBidTemplateScan(payload) {
+    fs.mkdirSync(path.dirname(bidTemplateScanPath), { recursive: true });
+    writeBidTemplateFile(bidTemplateScanPath, tempPath => fs.writeFileSync(tempPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf-8'));
+    return payload;
+  }
+
+  // 读取带定位号的模版预扫描全文。
+  function readBidTemplateText() {
+    return fs.readFileSync(bidTemplateTextPath, 'utf-8');
+  }
+
+  // 原子保存带定位号的模版预扫描全文。
+  function writeBidTemplateText(text) {
+    fs.mkdirSync(path.dirname(bidTemplateTextPath), { recursive: true });
+    writeBidTemplateFile(bidTemplateTextPath, tempPath => fs.writeFileSync(tempPath, String(text ?? ''), 'utf-8'));
+  }
+
+  // 统一读取当前商务章节元数据：已组装底稿后读字段清单，未进入正文汇总前读预扫描摘要。
+  function readBidTemplateChapterMetadata() {
+    if (hasAssembledBidTemplate()) return readBidTemplateFields();
+    if (hasBidTemplate()) return readBidTemplateScan();
+    return { chapters: [], fields: [] };
+  }
+
+  // 获取可供外部 Word 打开查看的模版路径：优先打开已回填文档，未回填前打开抽章源底稿。
+  function getOpenableBidTemplatePath() {
+    if (fs.existsSync(bidTemplatePath)) return bidTemplatePath;
+    if (fs.existsSync(bidTemplateSourcePath)) return bidTemplateSourcePath;
+    return '';
+  }
+
+  function businessChapterArtifactPath(key) {
+    return path.join(businessChaptersDir, `${encodeURIComponent(String(key || '').trim())}.json`);
+  }
+
+  // 读取单个章节或跨轨挂载附件的商务编译产物 JSON。
+  function readBusinessChapterArtifact(key) {
+    const filePath = businessChapterArtifactPath(key);
+    if (!fs.existsSync(filePath)) return null;
+    return JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+  }
+
+  // 原子写入单个章节或跨轨挂载附件的商务编译产物 JSON。
+  function writeBusinessChapterArtifact(key, payload) {
+    fs.mkdirSync(businessChaptersDir, { recursive: true });
+    const filePath = businessChapterArtifactPath(key);
+    writeBidTemplateFile(filePath, tempPath => fs.writeFileSync(tempPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf-8'));
+    return payload;
+  }
+
+  // 读取 workspace/technical-plan/business-chapters/ 下的全部章节产物。
+  function readBusinessChapterArtifacts() {
+    if (!fs.existsSync(businessChaptersDir)) return [];
+    const results = [];
+    for (const entry of fs.readdirSync(businessChaptersDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      const key = decodeURIComponent(entry.name.slice(0, -5));
+      const data = safeJsonParse(fs.readFileSync(path.join(businessChaptersDir, entry.name), 'utf-8'), null);
+      if (data && typeof data === 'object') {
+        results.push({ key, filePath: path.join(businessChaptersDir, entry.name), data });
+      }
+    }
+    return results;
+  }
+
+  // 按键集合或断言函数删除匹配的商务单章产物文件。
+  function removeBusinessChapterArtifacts(filter = null) {
+    if (!fs.existsSync(businessChaptersDir)) return 0;
+    const keySet = Array.isArray(filter) || filter instanceof Set
+      ? new Set([...filter].map(v => String(v || '').trim()))
+      : null;
+    let removed = 0;
+    for (const item of readBusinessChapterArtifacts()) {
+      const shouldRemove = filter === null
+        ? true
+        : keySet
+          ? keySet.has(item.key)
+          : typeof filter === 'function'
+            ? Boolean(filter(item.data, item.key))
+            : false;
+      if (shouldRemove) {
+        fs.rmSync(item.filePath, { force: true });
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   function readBidTemplateFields() {
     return JSON.parse(fs.readFileSync(bidTemplateFieldsPath, 'utf-8'));
   }
@@ -1250,9 +1368,10 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     }
   }
 
-  // 底稿在首次填写前从刚提取的模版复制；已有填写值说明模版不再是空白，不能充当底稿。
+  // 底稿由正文汇总组装阶段直接写出；若仅存最终模版则复制保底。
   function ensureBidTemplateBlank() {
     if (fs.existsSync(bidTemplateBlankPath)) return;
+    if (!fs.existsSync(bidTemplatePath) || !fs.existsSync(bidTemplateFieldsPath)) return;
     if (hasBidTemplateFillValues(readBidTemplateFields())) {
       throw new Error('商务模版缺少空白底稿，请重新生成目录');
     }
@@ -1265,11 +1384,11 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     return payload;
   }
 
-  // 读取当前有效商务模版章节 ID 列表（双模态商务专项无实际表单字段时不计入）。
+  // 读取当前有效商务模版章节 ID 列表（双模态商务专项无实质表单正文时不计入）。
   function getActiveBidTemplateChapterIds(outline = null) {
-    if (!fs.existsSync(bidTemplatePath) || !fs.existsSync(bidTemplateFieldsPath)) return [];
+    if (!hasBidTemplate()) return [];
     const resolvedOutline = outline ?? (loadOutlineData(readMetaRow())?.outline || []);
-    return collectActiveBidTemplateChapterIds(readBidTemplateFields(), resolvedOutline);
+    return collectActiveBidTemplateChapterIds(readBidTemplateChapterMetadata(), resolvedOutline);
   }
 
   // entries 按字段 id 给出 value / selected / image_id / unresolved_reason / blank 之一；传 scopedFieldIds 时仅更新指定切片内字段，保留他章已填值。
@@ -1317,34 +1436,40 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     writeBidTemplateFile(bidTemplateFieldsPath, tempPath => fs.writeFileSync(tempPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf-8'));
   }
 
-  // 编制结果失效（目录变更、重新编制）时暂存删除；商务模版 Word 不重写，预览和导出按结果缺失处理。
+  // 编制结果失效（目录变更、重新编制）时暂存删除规则表及规则章节单章产物。
   function stageRulePageReset(changes) {
     if (fs.existsSync(rulePageTablesPath)) stageContentFileRemoval(changes, rulePageTablesPath);
+    for (const item of readBusinessChapterArtifacts()) {
+      if (item.data?.is_rule_page === true) {
+        stageContentFileRemoval(changes, item.filePath);
+      }
+    }
   }
 
-  // 重置商务模版填写状态与生成底稿；keepRulePage 为 true 时仅清理商务填写自身产物，保留已编制的规则表结果文件。
+  // 重置正文期生成的商务组装底稿、回填文档及单章产物（保留 STEP 04 抽章源底稿与预扫描文件）。
   function stageBusinessTemplateReset(changes, { keepRulePage = false } = {}) {
-    if (!fs.existsSync(bidTemplateFieldsPath)) return false;
-    const payload = readBidTemplateFields();
-    const hasGeneratedChapters = fs.existsSync(bidTemplateBasePath) || (payload.chapters || []).some(chapter => chapter.generated);
-    const hasRuleTables = !keepRulePage && fs.existsSync(rulePageTablesPath);
-    if (!hasBidTemplateFillValues(payload) && !hasGeneratedChapters && !hasRuleTables) return false;
-    if (!fs.existsSync(bidTemplateBlankPath)) throw new Error('商务模版缺少空白底稿，请重新生成目录');
+    const chapterArtifacts = readBusinessChapterArtifacts()
+      .filter(item => !keepRulePage || item.data?.is_rule_page !== true);
+    const hasAssembledFiles = [
+      bidTemplatePath,
+      bidTemplateFieldsPath,
+      bidTemplateBlankPath,
+      bidTemplateBasePath,
+      ...(!keepRulePage ? [rulePageTablesPath] : []),
+    ].some(filePath => fs.existsSync(filePath));
+    if (!chapterArtifacts.length && !hasAssembledFiles) return false;
     try {
       stageContentFileRemoval(changes, bidTemplatePath);
       stageContentFileRemoval(changes, bidTemplateFieldsPath);
-      if (!keepRulePage) stageRulePageReset(changes);
+      stageContentFileRemoval(changes, bidTemplateBlankPath);
       stageContentFileRemoval(changes, bidTemplateBasePath);
+      if (!keepRulePage) stageContentFileRemoval(changes, rulePageTablesPath);
+      for (const item of chapterArtifacts) {
+        stageContentFileRemoval(changes, item.filePath);
+      }
     } catch (error) {
       throw toBidTemplateLockError(error);
     }
-    changes.created.push(bidTemplatePath);
-    fs.copyFileSync(bidTemplateBlankPath, bidTemplatePath);
-    changes.created.push(bidTemplateFieldsPath);
-    // 商务生成模板随填写值一起失效，清单恢复为提取部分。
-    const extracted = withoutGeneratedTemplates(payload);
-    const blankPayload = { ...extracted, fields: extracted.fields.map(withoutBidTemplateFillValues) };
-    fs.writeFileSync(bidTemplateFieldsPath, `${JSON.stringify(blankPayload, null, 2)}\n`, 'utf-8');
     return true;
   }
 
@@ -2303,7 +2428,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       importedAt: meta.priced_boq_imported_at || undefined,
       updatedAt: meta.updated_at,
     } : null;
-    const bidTemplateExists = fs.existsSync(bidTemplatePath) && fs.existsSync(bidTemplateFieldsPath);
+    const bidTemplateExists = hasBidTemplate();
 
     return {
       ...initialState,
@@ -2349,7 +2474,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       bidTemplateExists,
       // 正文页据此判断非纯 HTML 小节是否有可预览的有效商务模版章节。
       bidTemplateChapterIds: bidTemplateExists
-        ? collectActiveBidTemplateChapterIds(readBidTemplateFields(), outlineData?.outline)
+        ? collectActiveBidTemplateChapterIds(readBidTemplateChapterMetadata(), outlineData?.outline)
         : [],
       contentGenerationSections: loadContentSections(outlineData),
       contentGenerationPlans: loadContentPlans(),
@@ -3429,6 +3554,12 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     getBidTemplateSourceRelativePath() {
       return bidTemplateSourceRelativePath;
     },
+    getBidTemplateScanRelativePath() {
+      return bidTemplateScanRelativePath;
+    },
+    getBidTemplateTextRelativePath() {
+      return bidTemplateTextRelativePath;
+    },
     getBidTemplateFieldsRelativePath() {
       return bidTemplateFieldsRelativePath;
     },
@@ -3443,6 +3574,19 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     getBidTemplateBaseRelativePath() {
       return fs.existsSync(bidTemplateBasePath) ? bidTemplateBaseRelativePath : bidTemplateBlankRelativePath;
     },
+    getBusinessChaptersDir() {
+      return businessChaptersDir;
+    },
+    readBidTemplateScan,
+    writeBidTemplateScan,
+    readBidTemplateText,
+    writeBidTemplateText,
+    readBidTemplateChapterMetadata,
+    getOpenableBidTemplatePath,
+    readBusinessChapterArtifact,
+    writeBusinessChapterArtifact,
+    readBusinessChapterArtifacts,
+    removeBusinessChapterArtifacts,
     readBidTemplateFields,
     writeBidTemplateFieldsPayload,
     getActiveBidTemplateChapterIds,
@@ -3462,14 +3606,23 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       return runtime;
     },
     resetBusinessTemplateFill: createContentWordTransaction(changes => stageBusinessTemplateReset(changes, { keepRulePage: true })),
-    hasBidTemplate() {
-      return fs.existsSync(bidTemplatePath) && fs.existsSync(bidTemplateFieldsPath);
-    },
+    hasBidTemplate,
+    hasAssembledBidTemplate,
+    hasRenderedBidTemplate,
     getBidTemplatePath() {
       return bidTemplatePath;
     },
     getBidTemplateSourcePath() {
       return bidTemplateSourcePath;
+    },
+    getBidTemplateScanPath() {
+      return bidTemplateScanPath;
+    },
+    getBidTemplateTextPath() {
+      return bidTemplateTextPath;
+    },
+    getBidTemplateBlankPath() {
+      return bidTemplateBlankPath;
     },
     getBidTemplateFieldsPath() {
       return bidTemplateFieldsPath;

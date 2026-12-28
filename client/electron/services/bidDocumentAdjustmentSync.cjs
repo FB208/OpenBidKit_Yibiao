@@ -132,7 +132,7 @@ async function synchronizeAdjustment({ workspaceStore, agentService, openXmlHelp
   };
   publish();
   if (convert && formatIssues.length) throw new Error(formatIssues.join('\n'));
-  if (workspaceStore.hasBidTemplate() && (outlineChanged || [...changed].some(file => path.dirname(file) === workspaceStore.getContentWordOutputDir()))) {
+  if (workspaceStore.hasAssembledBidTemplate?.() && (outlineChanged || [...changed].some(file => path.dirname(file) === workspaceStore.getContentWordOutputDir()))) {
     await renderBusinessTemplate({ workspaceStore, credentialLibraryService, openXmlHelperService,
       fields: workspaceStore.readBidTemplateFields().fields || [], signal });
     signal.throwIfAborted();

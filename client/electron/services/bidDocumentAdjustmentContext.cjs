@@ -32,6 +32,8 @@ async function buildAdjustmentContext({ app, workspaceStore }) {
     招标文件: available(path.join(projectDir, 'tender.md')),
     商务有效底稿: available(path.join(workspaceRoot, workspaceStore.getBidTemplateBaseRelativePath())),
     商务提取底稿: available(path.join(workspaceRoot, workspaceStore.getBidTemplateBlankRelativePath())),
+    商务源底稿: available(workspaceStore.getBidTemplateSourcePath()),
+    商务预扫描清单: available(workspaceStore.getBidTemplateScanPath?.() || ''),
     商务字段和章节定位: available(workspaceStore.getBidTemplateFieldsPath()),
     商务预览文档: available(workspaceStore.getBidTemplatePath()),
     规则和页码表: available(path.join(projectDir, 'rule-page-tables.json')),

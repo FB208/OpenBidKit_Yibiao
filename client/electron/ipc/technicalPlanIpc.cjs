@@ -46,7 +46,7 @@ function registerTechnicalPlanIpc({ technicalPlanStore, taskService, agentServic
   ipcMain.handle('technical-plan:save-business-fill-review', (_event, payload) => taskService.saveBusinessFillReview(payload));
   ipcMain.handle('technical-plan:inspect-bid-template', () => inspectBidTemplate(technicalPlanStore));
   ipcMain.handle('technical-plan:open-bid-template', async () => {
-    const filePath = technicalPlanStore.getBidTemplatePath?.();
+    const filePath = technicalPlanStore.getOpenableBidTemplatePath?.() || technicalPlanStore.getBidTemplatePath?.();
     if (!filePath || !technicalPlanStore.hasBidTemplate?.()) {
       return { success: false, message: '还没有投标模版，请先生成目录' };
     }

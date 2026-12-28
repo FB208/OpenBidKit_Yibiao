@@ -82,7 +82,7 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
       const issues = [];
       const activeBusinessIds = new Set(
         technicalPlanStore.hasBidTemplate()
-          ? collectActiveBidTemplateChapterIds(technicalPlanStore.readBidTemplateFields(), snapshot.outline)
+          ? collectActiveBidTemplateChapterIds(technicalPlanStore.readBidTemplateChapterMetadata(), snapshot.outline)
           : [],
       );
       for (const { item } of collectOutlineExportEntries(snapshot.outline, snapshot.export_template_scope === 'ai-only', 1, '', activeBusinessIds)) {
@@ -130,7 +130,9 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
       };
       try {
         signal?.throwIfAborted();
-        const templatePayload = technicalPlanStore.hasBidTemplate() ? technicalPlanStore.readBidTemplateFields() : null;
+        const hasTemplate = technicalPlanStore.hasBidTemplate();
+        const assembled = Boolean(technicalPlanStore.hasAssembledBidTemplate?.());
+        const templatePayload = hasTemplate ? technicalPlanStore.readBidTemplateChapterMetadata() : null;
         const activeBusinessChapterIds = new Set(
           templatePayload ? collectActiveBidTemplateChapterIds(templatePayload, snapshot.outline) : [],
         );
@@ -192,10 +194,10 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
                 : String(sectionTemplate);
         }
         // 页码引用：被引用小节的起点为自身条目，终点为子树最后一个条目；HTML 范围写锚点标记，商务章节带锚点属性，由转换器换成书签。
-        const rulePageTables = technicalPlanStore.hasBidTemplate() ? technicalPlanStore.readRulePageTables() : null;
+        const rulePageTables = assembled ? technicalPlanStore.readRulePageTables() : null;
         // 被引用的小节来自规则表结果和商务字段值中的页码引用。
         const referencedIds = collectReferencedNodeIds(rulePageTables);
-        if (technicalPlanStore.hasBidTemplate()) {
+        if (assembled) {
           collectPageRefNodeIds((technicalPlanStore.readBidTemplateFields().fields || []).map(field => field.value).filter(value => typeof value === 'string'), referencedIds);
         }
         const anchorStarts = new Map();
@@ -337,8 +339,18 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
           ranges: ranges.map(range => range.business || range.external || { pageKind: range.pageKind, useTemplate: range.useTemplate }) };
         let business = null;
         if (businessIds.size || usedGenerated.length) {
-          onProgress?.({ phase: 'running', progress: 52, message: '正在按已确认的字段值生成商务模版。', warnings: [], ...stats });
-          business = await renderBusinessTemplateForExport({ workspaceStore: technicalPlanStore, credentialLibraryService, openXmlHelperService, signal, onFailure: captureFailure });
+          if (assembled) {
+            onProgress?.({ phase: 'running', progress: 52, message: '正在按已确认的字段值生成商务模版。', warnings: [], ...stats });
+            business = await renderBusinessTemplateForExport({ workspaceStore: technicalPlanStore, credentialLibraryService, openXmlHelperService, signal, onFailure: captureFailure });
+          } else {
+            onProgress?.({ phase: 'running', progress: 52, message: '正在读取原始投标模版章节。', warnings: [], ...stats });
+            business = {
+              input: technicalPlanStore.getBidTemplateSourceRelativePath(),
+              fields: [],
+              missingImages: new Set(),
+              cleanup() {},
+            };
+          }
         }
         onProgress?.({ phase: 'running', progress: 55, message: '正在按当前模板转换整本 Word。', warnings: [], ...stats });
         let result;

@@ -1,67 +1,106 @@
 const {
+  CHAPTER_CANDIDATES_INPUT_FILE,
+  CHAPTER_TEXT_INPUT_FILE,
+  FILLED_PREVIEW_OUTPUT_FILE,
   FILL_OUTPUT_FILE,
-  FIELDS_INPUT_FILE,
   OUTLINE_INPUT_FILE,
   BUSINESS_TEMPLATE_FILL_JSON_SCHEMA,
   TOOL_ID: VALIDATOR_TOOL_ID,
+  buildUnifiedSlotClassificationGuide,
 } = require('../../contentTools/businessAndRuleValidatorTool.cjs');
 
 const CONTENT_MODE = 'template-fill';
 
-// 构造商务模版填空阶段 1 提示词（含 runtime.facts 的 fact_ref 动态事实变量绑定规则）。
+// 构造通用商务模版一体化挖槽、动态扩行、取值与跨轨附后证明提示词。
 function buildBusinessTemplateFillPrompt() {
+  const slotGuide = buildUnifiedSlotClassificationGuide({ allowRuleFillBy: false });
   return `请只在当前工作目录内工作。已有材料足以判断时自主执行，不要调用 ask-user。
 
-任务：为投标文件商务模版的待填字段取值，并为招标文件要求、但模版中没有格式的内容写出商务生成模板，结果写入当前工作区根目录下的 ${FILL_OUTPUT_FILE}（注意：该输出文件位于工作区根目录，不在 \`材料/\` 子目录下）。程序会校验结果并在用户确认后写入 Word，你不直接读写任何 Word 文件，也不修改输入文件。
+任务：通读本任务负责的投标文件通用商务章节模版正文与初始候选，一次性完成“**语义挖槽与格式说明清理（\`template\`） + 字段取值与附后证明生成（\`fill\`）**”，将完整结果写入当前工作区根目录下的 \`${FILL_OUTPUT_FILE}\`（注意：位于工作区根目录，不在 \`材料/\` 子目录下）。程序会在 C# 沙盒中校验槽位与填值完整性并输出填后真实预览文本，确认后统一回填 Word；你不直接编辑任何 Word 文件，也不修改输入材料。
 
-输入材料（直接按下方路径用 \`read\` 读取，无需先运行 \`ls\` 或目录扫描命令）：
-- ${FIELDS_INPUT_FILE}：fields 为普通字段（同名填同一值；跨多章复用的同名字段以 sections 列出所在全部章节，各章同名槽位会自动同步回填，切勿对已包含在 sections 中的章节再用 generated 重复追加该附件），tables 为逐行填写的清单表或可重复条目（entries=true），chapters 按目录顺序列出商务章节（title_only=true 表示该章除标题外无正文与槽位；auto_fill=false 表示该章由用户人工填写；manual_fields 列出该章已预留的人工槽位名称）。
-- 材料/企业资信库.json：投标人资信库（基本信息、资质、员工、业绩、财务信息、其他资料及可用图片 id）。
-- 材料/招标文件原文.md：当前标段招标文件全文。
-- 材料/招标关键信息与评分要求.md：已解析的响应文件要求、商务评分要求、资格审查与关键节点摘要。
-- ${OUTLINE_INPUT_FILE}：本投标文件完整目录（带编号、处理方式和说明，供 generated 指定 after 位置及页码引用）。
-- 材料/全局事实设定.md：本次投标已确定的全局事实。
-- 材料/项目属性与生成配置.json：含单/多标段设置（\`bidSectionMode\`）与已选标段/包号快照（\`selectedBidSection\`）。
-- 材料/运行时动态事实.json：上游任务动态产出的权威事实字典（如报价清单产出的 \`bid_total_amount\`）。
+## 输入材料（直接按相对路径用 \`read\` 读取，无需先运行 \`ls\` 扫描）
+- \`${CHAPTER_TEXT_INPUT_FILE}\`：本任务负责章节的完整模版正文（带段落定位号、连续空格符号 \`␣\` 和预扫描初始候选 \`〔c_…〕\`）。
+- \`${CHAPTER_CANDIDATES_INPUT_FILE}\`：本任务负责章节的结构信息（\`chapters\`，其中 \`title_only=true\` 表示仅有标题无实质表单；\`auto_fill=false\` 表示纯人工章）与初始候选清单（\`candidates\`）。
+- \`材料/企业资信库.json\`：投标人资信库（基本信息、资质、员工、业绩、财务信息、其他资料及全部可用图片 \`image_id\`）。
+- \`材料/招标文件原文.md\`、\`材料/招标关键信息与评分要求.md\`（及按需存在的 \`材料/商务评分要求.md\`、\`材料/技术评分要求.md\`）：务必同时核查资格审查、符合性检查（含带 \`★\` 的强制证明/证书要求）、商务评分与技术评分中要求的全部证明扫描件！
+- \`${OUTLINE_INPUT_FILE}\`：本投标文件完整目录（带目录编号、处理方式和说明，供 \`fill.generated\` 指定 \`after\` 挂载位置及页码引用）。
+- \`材料/全局事实设定.md\`：本次投标已确定的全局事实（含统一核定的投标签署/授权委托代表姓名与真实职务、项目团队人员名单等）。
+- \`材料/项目属性与生成配置.json\`：单/多标段设置（\`bidSectionMode\`）与已选标段/包号快照（\`selectedBidSection\`）。
+- \`材料/运行时动态事实.json\`：上游任务动态产出的权威事实字典（如报价清单产出的 \`bid_total_amount\`）及（如存在的）\`材料/已核定分项报价台账.json\`。
 
-取值与事实变量绑定规则：
-1. 企业信息只取资信库原样使用；人员、证书、业绩只能选资信库真实记录（全局事实已指定的人员在资信库存在时选同一人，不在时列入 unresolved）。
-2. tables 从第一行起连续填写有真实记录的行，剩余未使用的行不要写入 rows 或 unresolved（程序会自动留空）；一条可用记录都没有时只把第一行整行列入 unresolved。
-3. 项目信息以全局事实设定为准，未提及时取招标文件原文；对于“项目包号 / 投标包号 / 标段号”字段，结合 \`材料/项目属性与生成配置.json\` 判断：\`bidSectionMode="multiple"\` 且有 \`selectedBidSection\` 时填写当前所选标段/包在招标文件中的正式编号，\`bidSectionMode="single"\` 且招标原文未划分包号时统一填写 \`"/"\`（不要列入 unresolved）。
-4. 勾选项（choice）与择一（select）只能从 options 中原样选择；附件（attachment）用 image_id 从资信库图片中选择对应记录图片。
-5. **动态事实绑定 \`fact_ref\`（极其重要）**：
-   - 先检查 \`材料/运行时动态事实.json\` 中是否存在 \`bid_total_amount\`：
-   - 若存在 \`bid_total_amount\`（不论 \`status\` 为 \`"ready"\` 还是 \`"placeholder"\`），对于投标函/响应函、开标一览表/报价一览表等所有对应**投标总价（投标总报价、响应总报价）**的字段，**严禁列入 unresolved，也不要手抄死数字**！必须使用 \`fact_ref\` 声明动态事实变量绑定：
-     - 小写投标总价字段写：\`{"name":"字段名","fact_ref":{"fact_key":"bid_total_amount","form":"amount"}}\`（表格单元格写在对应 \`rows[*].values\` 中）；
-     - 大写投标总价字段写：\`{"name":"大写字段名","fact_ref":{"fact_key":"bid_total_amount","form":"uppercase"}}\`（或在主小写总价字段写 \`fact_ref\`，其余同值/大写总价位置用 \`links\` 声明 \`same\` / \`uppercase\` 指向该来源字段，程序会自动同步代入当前真实金额与中文大写，并在后续清单单节重算或审计改价时自动精准重回填，绝不误改业绩合同额等无关金额字段）。
-   - 若 \`材料/运行时动态事实.json\` 中没有 \`bid_total_amount\`，或其他必填但无明确依据的分项金额、签署日期及未知事项，一律列入 \`unresolved\` 并写明原因（程序统一标为【待填写：…】），严禁编造或自写“暂缺/待补充”。
-   - **选填留空 \`blank\` 的严格适用边界**：仅当招标文件或原表填报说明明确规定“如不适用可不填 / 若无则无需填写以下内容”，或属于非强制政策优惠选填明细且资信库与全局事实无对应依据时，才可将对应字段或空表首行写入 \`blank\` 数组（程序自动留白，不标红）；凡属投标必填实质性字段（企业基础信息、法定代表人/授权代表、项目信息、必填业绩人员与报价等）缺失时，严禁滥用 \`blank\` 掩盖，必须列入 \`unresolved\`！
-6. 有 context 时取值须能直接放入原句空位，不重复原句填写处前后已有的单位或文字。
-7. 同一项内容（如各落款签署日期）多处不同名出现时，选一处填写或列入 unresolved，其余位置在 \`links\` 中声明 \`form: "same"\` 或 \`"uppercase"\`（声明为 target 的字段不再重复写进 values、rows 或 unresolved）。
-8. \`generated\` 商务生成模板：仅针对招标文件明确要求附上证明材料而模版无附件位、明确要求出具承诺/声明而无格式、或 \`title_only=true\` 的章节编写：
-   - **严禁重复造章与触碰人工章**：某章在 \`fields\`、\`tables\` 或 \`chapters[*].manual_fields\` 中已有对应材料的填写位/附件位时，只填写对应字段（人工槽位留给用户），严禁再用 \`generated\` 为同一材料重复追加章节；\`auto_fill=false\`（或目录中标记为人工填写）的章节严禁作为 \`generated[*].after\` 的目标。
-   - **\`title_only=true\` 章节必须用 \`mode="body"\`**：凡在 \`chapters\` 中标记为 \`title_only=true\` 的章节，补充该章的证照/报告/证明附件或声明正文必须使用 \`mode="body"\`（直接作为该章正文紧接原章节标题下方，不写 \`title\`，也不要在 \`blocks\` 首段重复写章节标题；同一章需附多张图片时在 \`blocks\` 中依次列出多个 \`attachment\` 块；资信库缺失对应图片时仍照常定义该 \`attachment\` 字段并列入 \`unresolved\`，由程序在该章标题下统一标红提示），严禁对 \`title_only=true\` 章节使用 \`mode="attach"\` 另起下级子标题。
-   - **\`mode="attach"\` 仅用于非 \`title_only\` 章节的附后证明**：仅当已有正文/表格的章节（如业绩一览表、人员简历表）本身无附件位且招标要求附后证明，或需在非 \`title_only\` 叶子后补充无独立目录项的承诺/声明时，才使用 \`mode="attach"\`（挂在 \`after\` 指定的目录叶子编号之后，必填 \`title\`）。
-   - \`blocks\` 每项必须且只能包含 \`{"text":"...{{字段名}}..."}\` 或 \`{"attachment":"字段名"}\` 之一。
-   - 引用已有同名普通字段时直接复用同名（不必列入 \`fields\`）；引用新字段名时必须在 \`generated[*].fields\` 中定义，且**每项严格只含 4 个属性**：\`{"name":"新字段名","subject":"所属对象","kind":"text"|"attachment","fill_by":"ai"|"manual"}\`（签字/盖章位置 \`fill_by\` 填 \`"manual"\`，其余填 \`"ai"\`，严禁多写 \`value\` / \`image_id\` 等额外属性）；新定义的 \`fill_by="ai"\` 字段一律在顶层 \`values\` 或 \`unresolved\` 中给出取值或原因（不得写进 \`rows\`）。
-9. 需要写本投标文件某节页码时写 \`{{页码:目录编号}}\` 或 \`{{页码文字:目录编号}}\`，编号取自 ${OUTLINE_INPUT_FILE}；涉及多节时必须写成多个独立标签以顿号分隔（如 \`{{页码文字:5}}、{{页码文字:6}}\`，严禁合写为 \`{{页码文字:5、6}}\`）。
-10. **输出 JSON 严格结构（${FILL_OUTPUT_FILE}，禁止未声明属性，所有字符串禁止为空 \`""\`）**：
+${slotGuide}
+
+### \`fill\` 取值、动态事实绑定与跨轨附后证明（\`generated\`）规范
+1. **真实资信与全局签署代表对齐**：
+   - 企业信息只取资信库原样使用；人员、证书、业绩只能选资信库真实记录；
+   - **签署/授权委托代表与职务统一**：凡《法定代表人授权书》及各商务表单涉及授权委托代表（投标人代表）姓名、身份证号、职务时，必须与 \`材料/全局事实设定.md\` 中核定的统一授权委托代表及职务完全一致（对应人员在资信库存在时取其真实信息，不在时列入 \`unresolved\`）。
+2. **项目与包号口径**：项目名称、编号以全局事实与招标原文为准；“项目包号 / 投标包号 / 标段号”结合 \`材料/项目属性与生成配置.json\` 填写：\`bidSectionMode="multiple"\` 且有 \`selectedBidSection\` 时填所选包正式编号，\`bidSectionMode="single"\` 且招标未划分包号时统一填 \`"/"\`（严禁列入 \`unresolved\` 或 \`blank\`）。
+3. **清单表与动态扩行**：\`fill.rows\` 从首条数据行起连续填写有真实记录的行（若真实记录数超过原表预印空行数，直接按递增行号继续写完所有行，程序自动克隆扩行；剩余未使用的原表空行不要写进 \`rows\`，导出自动剔除；整张必填表一条可用记录都没有时只把首条数据行整行列入 \`unresolved\`）。
+4. **动态事实绑定 \`fact_ref\`**：
+   - 若 \`材料/运行时动态事实.json\` 存在 \`bid_total_amount\`，凡属投标总价小写/大写字段，必须绑定 \`{"name":"字段名","fact_ref":{"fact_key":"bid_total_amount","form":"amount"|"amount_wan"|"uppercase"}}\`（单位为元用 \`amount\`、单位为万元用 \`amount_wan\`、大写用 \`uppercase\`，或用 \`links\` 联动），严禁手抄死数字或列入 \`unresolved\`。
+   - \`blank\` 仅限招标明确允许“不适用可不填”的非必填选填项；一切必填实质性字段（企业基础信息、法定代表人/授权代表、必填证件业绩等）缺失时严禁写入 \`blank\`，必须写入 \`unresolved\` 并注明原因（程序统一标为 \`【待填写：…】\`）。
+5. **\`fill.generated\` 证明材料查漏补缺与跨轨挂载（极其重要）**：
+   - 逐项核对资格要求、符合性要求（特别是带 \`★\` 的强制证明，如 3C 强制认证证书、型式检验报告、营业执照、财务/纳税/社保、信用截图）、\`材料/商务评分要求.md\` 以及 \`材料/技术评分要求.md\` 中要求提供**扫描件/复印件/社保证明/学历职称证/业绩合同发票**的条款：
+     - **已有原模版槽位的**：直接在 \`template\` 中将该附件位归为 \`fill_by="ai"\` 并在 \`fill.values\` 填资信库 \`image_id\`（无图列入 \`unresolved\`），严禁再用 \`generated\` 重复造章；
+     - **纯标题空壳商务章（\`title_only=true\`，或原章仅含标题与待删除格式说明、已将说明列入 \`template.removals\` 清理后）**：必须使用 \`mode="body"\`（\`after\` 填该商务章在 \`${OUTLINE_INPUT_FILE}\` 中的目录编号，**不写 \`title\`**），在 \`blocks\` 中放入所需文字段或 \`{"attachment":"字段名"}\`；
+     - **已有正文的商务章无附件槽（如业绩表、人员表后需附合同/证书扫描件）**：使用 \`mode="attach"\`（\`after\` 填该章目录编号，**必填非空 \`title\`**）；
+     - **跨轨挂载至纯 HTML 技术小节（解决团队/认证图片未附入问题）**：若招标或 \`材料/技术评分要求.md\` 要求提供项目经理/技术团队人员的身份证、学历证、职称证、社保证明或某项产品认证/检测报告扫描件，而投标目录中没有单独的商务人员/证书章节、该内容归在某个通用 AI 技术小节下（例如《项目实施团队配置》小节），**请直接使用 \`mode="attach"\`、\`after\` 填该技术小节在 \`${OUTLINE_INPUT_FILE}\` 中的目录叶子编号（严禁填专项双模态章或人工填写章编号），将该人员/证书在 \`材料/企业资信库.json\` 中的真实图片附在该技术小节之后**！
+     - **缺证必标红提示**：凡招标强制要求（\`★\` 项/资格项）或明确要求附证明材料的评分项，在 \`材料/企业资信库.json\` 中确实没有对应图片时，**仍须照常建立该 \`attachment\` 字段（原章无槽时经 \`generated\` 建立）并将其列入 \`fill.unresolved\`**，使导出 Word 在对应章节清晰标出 \`【待填写：××证明材料（原因）】\`，严禁静默漏附！
+   - \`generated[*].fields\` 中新定义的字段每项**严格只含 4 个属性**：\`{"name":"字段名","subject":"所属对象","kind":"text"|"attachment","fill_by":"ai"|"manual"}\`，并在顶层 \`fill.values\` 或 \`fill.unresolved\` 中给出取值或缺件原因。
+6. 页码引用只写 \`{{页码:目录编号}}\` 或 \`{{页码文字:目录编号}}\`（多节用多个独立标签以顿号分隔）。
+
+## 输出 JSON 结构（\`${FILL_OUTPUT_FILE}\`，顶层为 \`template\` 与 \`fill\`，禁止未声明属性与空字符串 \`""\`）
 \`\`\`json
-{"values":[{"name":"普通文字字段","value":"非空取值"},{"name":"勾选项或择一","selected":["原样选项"]},{"name":"附件字段","image_id":"资信库图片id"},{"name":"投标总价","fact_ref":{"fact_key":"bid_total_amount","form":"amount"}}],"rows":[{"table_id":"t1","row":2,"values":[{"name":"列名","value":"非空取值"},{"name":"附件列名","image_id":"图片id"}]}],"unresolved":[{"name":"普通字段或新生成字段","reason":"缺失原因"},{"table_id":"t1","row":2,"name":"某列","reason":"该格缺失原因"},{"table_id":"空表t2","row":2,"reason":"无可用记录"}],"blank":[{"name":"明确允许不填的选填字段","reason":"选填留空依据"},{"table_id":"非必填选填空表t4","row":2,"reason":"非强制优惠无适用记录留空"}],"links":[{"target":{"table_id":"t3","row":2,"name":"列名"},"source":{"name":"普通字段"},"form":"same"},{"target":{"name":"大写总价字段"},"source":{"name":"投标总价"},"form":"uppercase"}],"generated":[{"mode":"attach","after":"9","title":"主要项目业绩证明材料","basis":"评分标准“供应商实施能力”","blocks":[{"attachment":"业绩1合同复印件"}],"fields":[{"name":"业绩1合同复印件","subject":"某业绩项目","kind":"attachment","fill_by":"ai"}]}]}
+{
+  "template": {
+    "fields": [
+      { "name": "项目名称", "subject": "本项目", "fill_by": "ai", "candidate_ids": ["c_01"] },
+      { "name": "投标文件正副本标注", "subject": "本投标文件", "fill_by": "ai", "candidate_ids": ["p_copy"] },
+      { "name": "法定代表人签字", "subject": "法定代表人", "fill_by": "manual", "candidate_ids": ["c_09"] }
+    ],
+    "ignored_candidate_ids": [],
+    "positions": [
+      { "id": "p_copy", "at": "b1", "op": "choose", "text": "正本（副本）", "options": ["正本", "副本"] }
+    ],
+    "removals": [
+      { "at": "b5", "text": "附件1：", "kind": "heading-number" }
+    ]
+  },
+  "fill": {
+    "values": [
+      { "name": "项目名称", "value": "××项目" },
+      { "name": "投标文件正副本标注", "selected": ["正本"] },
+      { "name": "项目经理身份证正面", "image_id": "img_xxx" }
+    ],
+    "rows": [],
+    "unresolved": [
+      { "name": "核心设备3C认证证书", "reason": "招标★实质性要求提供3C证书扫描件，资信库暂无对应图片" }
+    ],
+    "generated": [
+      {
+        "mode": "attach",
+        "after": "10.3",
+        "title": "项目经理及实施团队人员资信证明材料",
+        "basis": "技术评分标准“项目实施团队配置”要求提供身份证、学历、职称及社保证明",
+        "blocks": [{ "attachment": "项目经理身份证正面" }],
+        "fields": [{ "name": "项目经理身份证正面", "subject": "项目经理", "kind": "attachment", "fill_by": "ai" }]
+      }
+    ]
+  }
+}
 \`\`\`
-- 顶层必填 \`values\`、\`rows\`、\`unresolved\`（无表格时 \`rows\` 填 \`[]\`；\`blank\`、\`links\`、\`generated\` 无内容时可省略或填 \`[]\`）。
-- 每个普通 AI 字段（除已声明为 \`links[*].target\` 的位置外）必须且只能在 \`values\`、\`blank\` 或 \`unresolved\` 中出现一次；写入 \`rows\` 的行每列必须在 \`rows[*].values\` 给出取值或按单元格（带 \`table_id\`、\`row\`、\`name\`、\`reason\`）列入 \`blank\` / \`unresolved\`，未使用的剩余行不要写入 \`rows\`、\`blank\` 或 \`unresolved\`；整张表无任何可用记录时只在 \`unresolved\`（必填表）或 \`blank\`（非必填选填表）写首行 \`{"table_id":"...","row":首行号,"reason":"..."}\`（不写 \`name\`）。
-11. 写入根目录下的 ${FILL_OUTPUT_FILE} 后，直接设置 \`task_complete=true\` 调用 \`${VALIDATOR_TOOL_ID}\`（\`{"file_path":"${FILL_OUTPUT_FILE}"}\`）一次完成业务校验与提交（不要自写临时校验脚本；若校验存在阻塞问题，系统会自动拦截退回供你定向修正，无需先传 \`task_complete=false\` 试探）。`;
+
+写入根目录下的 \`${FILL_OUTPUT_FILE}\` 后，直接设置 \`task_complete=true\` 调用 \`${VALIDATOR_TOOL_ID}\`（\`{"file_path":"${FILL_OUTPUT_FILE}"}\`）完成 C# 沙盒与填值契约校验，工具会同时返回 \`${FILLED_PREVIEW_OUTPUT_FILE}\` 供自检核对。`;
 }
 
-// 基础分类声明：商务模版填空（目录含报价清单分类时排在其后并消费 bid_total_amount 事实，无报价分类时由调度器自动消解直启）。
+// 基础分类声明：通用商务模版填空（排在报价分类之后、规则和页码分类之前）。
 const declaration = {
   contentMode: CONTENT_MODE,
   label: '通用模板填写',
   ruleSource: 'builtin',
   executorType: 'agent',
   afterModes: ['priced-boq', 'itemized-pricing', 'bid-opening-summary'],
-  beforeModes: [],
+  beforeModes: ['rule-page'],
   requiredFacts: ['bid_total_amount'],
   producedFacts: [],
   outputKind: 'business-template',
@@ -73,7 +112,7 @@ const declaration = {
   },
 };
 
-// 返回通用商务模版填空单阶段执行规则（按章切片取值与落盘，确认与 Word 回填统一交下游 flow:business-render）。
+// 返回通用商务模版填空执行规则（按章独立写出章节与跨轨附件 JSON，底稿组装与回填统一交下游 flow:business-render）。
 function getExecutionRules() {
   return {
     ruleId: CONTENT_MODE,
@@ -98,7 +137,7 @@ function getExecutionRules() {
     stages: [
       {
         stage: 'fill',
-        label: '商务模版字段取值与生成模板',
+        label: '商务模版一体化挖槽取值与证明挂载',
         prompt: buildBusinessTemplateFillPrompt(),
         beforeStageTool: {
           toolId: 'openxml-business-template-tool',
@@ -111,7 +150,7 @@ function getExecutionRules() {
         validationConfig: {
           enabled: true,
           hardRuleKeys: ['business_fill_schema', 'business_fill_contract'],
-          agentReviewKeys: [],
+          agentReviewKeys: ['template_fill_self_review'],
           maxRepairRounds: 2,
         },
       },
@@ -119,7 +158,7 @@ function getExecutionRules() {
   };
 }
 
-// 返回商务模版填空验收规则。
+// 返回商务模版填空验收规则（含填值后真实效果文本同会话语义自检）。
 function getValidationRules(req) {
   const hardRules = {};
   if (req.hardRuleKeys.includes('business_fill_schema')) {
@@ -135,7 +174,18 @@ function getValidationRules(req) {
       businessValidationKind: 'business-fill',
     };
   }
-  return { hardRules, agentReviews: [] };
+  const agentReviews = [];
+  if ((req.agentReviewKeys || []).includes('template_fill_self_review')) {
+    agentReviews.push({
+      key: 'template_fill_self_review',
+      prompt: `硬结构与 C# 沙盒校验已通过。请审阅刚刚生成的 \`${FILLED_PREVIEW_OUTPUT_FILE}\`（此前工具返回中若已内联 \`filled_preview_text\` 则直接核对，超长时用 \`read\` 读取该文件），执行最终效果自检：
+1. **无漏挖空位与无叠字残字**：逐章通读预览文本，确认原模版中所有无下划线空格、括号待填位、拆散的年月日均已挖槽填入通顺完整内容，无“项目项目”“有限公司公司”重复词，无半截日期或误删法定声明文字；单图位置未误塞入多张重复图片。
+2. **签署代表与包号一致性**：确认授权委托书及各表落款的授权代表姓名、职务与 \`材料/全局事实设定.md\` 完全一致，单标段无包号已填 \`/\`。
+3. **资信证明应附尽附与缺证标红**：对照资格要求、\`★\` 实质性要求及商务/技术评分要求，确认资信库已有的企业证照、业绩证明及项目经理/团队人员证件图片均已挂入对应商务章节或通过 \`mode="attach"\` 挂入对应技术小节之后；缺失的强制或评分证明材料均已列入 \`fill.unresolved\` 呈现 \`【待填写：…】\` 提示。
+如需修正，修改 \`${FILL_OUTPUT_FILE}\` 后再次调用 \`${VALIDATOR_TOOL_ID}\`（\`task_complete=true\`）校验通过；确认完全无误后简要说明通过并结束。`,
+    });
+  }
+  return { hardRules, agentReviews };
 }
 
 module.exports = {

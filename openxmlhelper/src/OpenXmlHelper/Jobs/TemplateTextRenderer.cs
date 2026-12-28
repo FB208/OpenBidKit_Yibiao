@@ -29,7 +29,7 @@ static class TemplateTextRenderer
     /// <summary>模版正文：候选在原位标出；每章开头写章节 id 和按目录标题认定的默认标题段。</summary>
     public static string Render(TemplateFieldCandidateFile scan)
     {
-        var headings = scan.Chapters.Select(chapter => TemplateHeadings.FindDefault(scan, chapter, [])).ToList();
+        var headings = scan.ChapterRanges.Select(chapter => TemplateHeadings.FindDefault(scan, chapter, [])).ToList();
         var intro = $"投标模版正文：每行一个段落，格式为“定位号  文字”。{LocatorNote}\n"
             + $"〔c_…〕为已识别的候选插入点，〔c_…：原文〕为覆盖该原文的候选；{MarkNote}补充位置和去掉的原文中，连续的空格（␣）或下划线不论多少个都只写一个，程序按整段匹配。〔不可标记〕的段落不能补充位置或去掉文字。\n"
             + "每章标题行给出章节 id 和程序按目录标题认定的默认标题段（导出时加章节编号的段落），“无”表示导出时按目录标题插入一段。\n";
@@ -151,7 +151,7 @@ static class TemplateTextRenderer
             if (line is null) continue;
             if (!ReferenceEquals(chapter, currentChapter))
             {
-                var index = scan.Chapters.FindIndex(range => range.StartBlock == chapter.StartBlock);
+                var index = scan.ChapterRanges.FindIndex(range => range.StartBlock == chapter.StartBlock);
                 builder.Append('\n').Append(header(chapter, index)).Append('\n');
                 currentChapter = chapter;
             }

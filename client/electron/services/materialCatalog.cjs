@@ -30,22 +30,22 @@ const {
   splitNumberedView,
 } = require('./contentTools/originalRangeRestorerTool.cjs');
 const {
+  RULE_BASIS_KEYS,
   RULE_PAGE_TABLES_VERSION,
-  buildChapterInputs,
-  buildFieldsInput,
-  buildFillUnits,
-  buildTablesInput,
-  collectRuleTableSpecs,
-  collectScoringReferenceFiles,
-  formatFieldsInputJson,
-  loadBusinessFillScope,
-  renderScopedChaptersMarkdown,
-  saveGeneratedTemplates,
+  SCORING_REFERENCES: BUSINESS_SCORING_REFERENCES,
+  describeRuleBasis,
+  summarizeBusinessChapterArtifacts,
 } = require('./contentTools/openxmlBusinessTemplateTool.cjs');
 const {
-  FIELDS_INPUT_FILE,
-  TABLES_INPUT_FILE,
+  BUSINESS_SUMMARY_INPUT_FILE,
+  CHAPTER_CANDIDATES_INPUT_FILE,
+  CHAPTER_TEXT_INPUT_FILE,
 } = require('./contentTools/businessAndRuleValidatorTool.cjs');
+const {
+  sliceCandidates,
+  sliceTemplateText,
+  splitTemplateText,
+} = require('./templateExtractionTask.cjs');
 
 const RESOURCE_DIR = path.join(__dirname, '../resources/content-generation');
 const PROJECT_TYPE_LABELS = { service: '服务', goods: '货物', construction: '工程' };
@@ -672,7 +672,7 @@ function createMaterialCatalog({
         }
         const { outline, leaves } = definitions['outline.tree'].read();
         const activeBusinessChapterIds = workspaceStore.hasBidTemplate?.()
-          ? new Set(collectActiveBidTemplateChapterIds(workspaceStore.readBidTemplateFields(), outline))
+          ? new Set(collectActiveBidTemplateChapterIds(workspaceStore.readBidTemplateChapterMetadata(), outline))
           : new Set();
         const targetIdSet = Array.isArray(options.targetNodeIds) && options.targetNodeIds.length
           ? new Set(options.targetNodeIds)
@@ -731,52 +731,51 @@ function createMaterialCatalog({
     },
     'bid_template.fields': {
       has: () => Boolean(workspaceStore.hasBidTemplate?.()),
-      getPath: () => workspaceStore.getBidTemplateFieldsPath(),
-      read: () => (workspaceStore.hasBidTemplate?.() ? workspaceStore.readBidTemplateFields() : { chapters: [], fields: [] }),
+      getPath: () => workspaceStore.getBidTemplateScanPath?.() || workspaceStore.getBidTemplateFieldsPath(),
+      read: () => (workspaceStore.hasBidTemplate?.() ? workspaceStore.readBidTemplateChapterMetadata() : { chapters: [], fields: [] }),
       collectFiles: async (options = {}) => {
         if (!workspaceStore.hasBidTemplate?.()) return [];
-        if (!openXmlHelperService) {
-          return [{
-            path: FIELDS_INPUT_FILE,
-            content: `${JSON.stringify(workspaceStore.readBidTemplateFields(), null, 2)}\n`,
-          }];
-        }
-        workspaceStore.ensureBidTemplateBlank();
-        const scopedChapterIds = Array.isArray(options.targetNodeIds) && options.targetNodeIds.length
+        const scan = workspaceStore.readBidTemplateScan();
+        const fullText = workspaceStore.readBidTemplateText();
+        const { outline, leaves } = definitions['outline.tree'].read();
+        const leafById = new Map(leaves.map(({ item }) => [item.id, item]));
+        const activeIds = new Set(collectActiveBidTemplateChapterIds(scan, outline));
+        const requestedIds = Array.isArray(options.targetNodeIds) && options.targetNodeIds.length
           ? options.targetNodeIds
-          : null;
-        const scope = await loadBusinessFillScope({
-          workspaceStore,
-          openXmlHelperService,
-          chapterIds: scopedChapterIds,
-          signal: options.signal,
+          : [...activeIds].filter(id => !(scan.chapters || []).find(ch => ch.id === id)?.rule_page);
+        const targetIds = requestedIds.filter(id => (scan.chapters || []).some(ch => ch.id === id));
+        const parts = splitTemplateText(fullText);
+        const slicedText = sliceTemplateText(parts, targetIds);
+        const slicedScan = sliceCandidates(scan, targetIds);
+        const chaptersInfo = (slicedScan.chapters || []).map((ch) => {
+          const leaf = leafById.get(ch.id);
+          const autoFill = ch.auto_fill !== false;
+          return {
+            chapter_id: ch.id,
+            number: leaf?.number || '',
+            title: ch.title,
+            content_mode: leaf?.content_mode || '',
+            auto_fill: autoFill,
+            ...(autoFill && !ch.has_body_content ? { title_only: true } : {}),
+            has_table: Boolean(ch.has_table),
+            candidate_count: Number(ch.candidate_count || 0),
+            default_heading_locator: ch.default_heading_locator || null,
+          };
         });
-        const units = buildFillUnits(scope.fields);
-        const { outline } = definitions['outline.tree'].read();
-        const chapters = buildChapterInputs(scope.chapters, outline, scope.fields);
         return [
           {
-            path: FIELDS_INPUT_FILE,
-            content: formatFieldsInputJson(buildFieldsInput(units, chapters)),
+            path: CHAPTER_TEXT_INPUT_FILE,
+            content: `${slicedText}\n`,
           },
           {
-            path: '材料/本章模版版式原文.md',
-            content: renderScopedChaptersMarkdown(scope),
+            path: CHAPTER_CANDIDATES_INPUT_FILE,
+            content: `${JSON.stringify({
+              chapters: chaptersInfo,
+              contexts: slicedScan.contexts || [],
+              candidates: slicedScan.candidates || [],
+            }, null, 2)}\n`,
           },
         ];
-      },
-      persist: async (payload = {}, options = {}) => {
-        if (Object.hasOwn(payload, 'generated')) {
-          await saveGeneratedTemplates({
-            workspaceStore,
-            openXmlHelperService,
-            generated: payload.generated,
-            signal: options.signal,
-          });
-        }
-        if (payload.entries) {
-          workspaceStore.saveBidTemplateFieldValues(payload.entries);
-        }
       },
     },
     'bid_template.rule_tables': {
@@ -784,22 +783,54 @@ function createMaterialCatalog({
       getPath: () => '',
       read: () => workspaceStore.readRulePageTables?.() || null,
       collectFiles: async (options = {}) => {
-        if (!workspaceStore.hasBidTemplate?.() || !openXmlHelperService) return [];
-        workspaceStore.ensureBidTemplateBlank();
-        const scope = await loadBusinessFillScope({
-          workspaceStore,
-          openXmlHelperService,
-          signal: options.signal,
-        });
-        const { outline } = definitions['outline.tree'].read();
+        if (!workspaceStore.hasBidTemplate?.()) return [];
+        const scan = workspaceStore.readBidTemplateScan();
+        const fullText = workspaceStore.readBidTemplateText();
+        const { outline, leaves } = definitions['outline.tree'].read();
         const analysis = definitions['tender.analysis'].read();
-        const specs = collectRuleTableSpecs(scope, outline);
-        const files = [{
-          path: TABLES_INPUT_FILE,
-          content: `${JSON.stringify(buildTablesInput(specs, analysis.scoringReferences), null, 2)}\n`,
-        }];
-        for (const refFile of collectScoringReferenceFiles(specs, analysis.scoringReferences)) {
-          files.push(refFile);
+        const leafById = new Map(leaves.map(({ item }) => [item.id, item]));
+        const allRuleIds = collectRulePageChapterIds(outline, scan);
+        const requestedIds = Array.isArray(options.targetNodeIds) && options.targetNodeIds.length
+          ? options.targetNodeIds.filter(id => allRuleIds.includes(id))
+          : allRuleIds;
+        const parts = splitTemplateText(fullText);
+        const slicedText = sliceTemplateText(parts, requestedIds);
+        const slicedScan = sliceCandidates(scan, requestedIds);
+        const refKeys = new Set();
+        const chaptersInfo = (slicedScan.chapters || []).map((ch) => {
+          const leaf = leafById.get(ch.id);
+          const ruleBasis = leaf?.rule_basis || null;
+          for (const key of RULE_BASIS_KEYS[ruleBasis] || []) refKeys.add(key);
+          return {
+            chapter_id: ch.id,
+            number: leaf?.number || '',
+            title: ch.title,
+            rule_page: true,
+            rule_basis: ruleBasis,
+            basis_note: describeRuleBasis(ruleBasis, analysis.scoringReferences),
+            has_table: Boolean(ch.has_table),
+            candidate_count: Number(ch.candidate_count || 0),
+            default_heading_locator: ch.default_heading_locator || null,
+          };
+        });
+        const files = [
+          {
+            path: CHAPTER_TEXT_INPUT_FILE,
+            content: `${slicedText}\n`,
+          },
+          {
+            path: CHAPTER_CANDIDATES_INPUT_FILE,
+            content: `${JSON.stringify({
+              chapters: chaptersInfo,
+              contexts: slicedScan.contexts || [],
+              candidates: slicedScan.candidates || [],
+            }, null, 2)}\n`,
+          },
+        ];
+        for (const [key, reference] of Object.entries(BUSINESS_SCORING_REFERENCES)) {
+          if (refKeys.has(key) && analysis.scoringReferences[key]) {
+            files.push({ path: reference.file, content: `${analysis.scoringReferences[key]}\n` });
+          }
         }
         return files;
       },
@@ -880,7 +911,7 @@ function createMaterialCatalog({
           const wantedIds = new Set(options.targetNodeIds);
           const hasUploadedBoq = Boolean(workspaceStore.getPricedBoqSourceInfo?.());
           const activeBusinessChapterIds = workspaceStore.hasBidTemplate?.()
-            ? new Set(collectActiveBidTemplateChapterIds(workspaceStore.readBidTemplateFields(), outline))
+            ? new Set(collectActiveBidTemplateChapterIds(workspaceStore.readBidTemplateChapterMetadata(), outline))
             : new Set();
           const auditTargets = leaves
             .filter(({ item }) => wantedIds.has(item.id) && isEffectiveHtmlBodyLeaf(item, activeBusinessChapterIds))
@@ -932,12 +963,29 @@ function createMaterialCatalog({
         return files;
       },
     },
+    'runtime.business_summary': {
+      has: () => Boolean(workspaceStore.readBusinessChapterArtifacts?.()?.length),
+      getPath: () => workspaceStore.getBusinessChaptersDir?.() || '',
+      read: () => {
+        const { outline } = definitions['outline.tree'].read();
+        return summarizeBusinessChapterArtifacts({ workspaceStore, outline });
+      },
+      collectFiles: () => {
+        const summary = definitions['runtime.business_summary'].read();
+        return [
+          {
+            path: BUSINESS_SUMMARY_INPUT_FILE,
+            content: `${JSON.stringify(summary, null, 2)}\n`,
+          },
+        ];
+      },
+    },
     'runtime.business_outputs': {
       has: () => Boolean(workspaceStore.hasBidTemplate?.()),
       getPath: () => workspaceStore.getBidTemplatePath(),
       read: () => ({
         bidTemplatePath: workspaceStore.getBidTemplatePath(),
-        fields: workspaceStore.hasBidTemplate?.() ? workspaceStore.readBidTemplateFields() : null,
+        fields: workspaceStore.hasAssembledBidTemplate?.() ? workspaceStore.readBidTemplateFields() : null,
         rulePageTables: workspaceStore.readRulePageTables?.() || null,
       }),
       collectFiles: () => [],
@@ -1009,7 +1057,7 @@ function createMaterialCatalog({
       const wordControl = plan.outlineWordControlSnapshot || plan.outlineWordControlOptions || { minimumWords: 0, maximumWords: 0, sectionWords: 0 };
       const outline = numberOutline(plan.outlineData?.outline || []);
       const hasBidTemplate = Boolean(workspaceStore.hasBidTemplate?.());
-      const templatePayload = hasBidTemplate ? workspaceStore.readBidTemplateFields() : null;
+      const templatePayload = hasBidTemplate ? workspaceStore.readBidTemplateChapterMetadata() : null;
       const activeBusinessChapterSet = hasBidTemplate
         ? new Set(collectActiveBidTemplateChapterIds(templatePayload, outline))
         : new Set();

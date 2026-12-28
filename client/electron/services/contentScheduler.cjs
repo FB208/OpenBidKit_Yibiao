@@ -556,18 +556,7 @@ async function runContentSchedule({
     && runtime.business_fill?.phase === 'rendering';
 
   if (regenerate && pendingBizCatTasks.length > 0 && !built.resumed) {
-    const wasTemplateDocReset = workspaceStore.resetBusinessTemplateFill();
-    workspaceStore.ensureBidTemplateBlank?.();
-    if (wasTemplateDocReset && !hasPendingRpTask && workspaceStore.readRulePageTables()) {
-      await renderBusinessTemplate({
-        workspaceStore,
-        credentialLibraryService,
-        openXmlHelperService,
-        fields: workspaceStore.readBidTemplateFields().fields || [],
-        runtimeFacts: runtime.runtimeFacts,
-        signal: taskControl?.signal,
-      });
-    }
+    workspaceStore.resetBusinessTemplateFill();
     runtime.business_fill = {
       phase: 'filling',
       status: 'running',
@@ -579,7 +568,6 @@ async function runContentSchedule({
       updated_at: nowIso(),
     };
   } else if (!regenerate && pendingBizCatTasks.length > 0 && !built.resumed) {
-    workspaceStore.ensureBidTemplateBlank?.();
     const scopedResetChapterIds = [...new Set(pendingBizCatTasks.flatMap(t => t.targetNodeIds || []))];
     const scopedOwnerRuleIds = mode === 'single-section'
       ? []
@@ -599,16 +587,13 @@ async function runContentSchedule({
       updated_at: nowIso(),
     };
   } else if (hasBizFlowOrCat && (built.resumed || isBizRenderRetry) && runtime.business_fill && runtime.business_fill.phase !== 'completed') {
-    workspaceStore.ensureBidTemplateBlank?.();
     runtime.business_fill = { ...runtime.business_fill, status: 'running', error: null, updated_at: nowIso() };
   }
 
   if (hasPendingRpTask && !built.resumed) {
     workspaceStore.resetRulePageTables();
-    workspaceStore.ensureBidTemplateBlank?.();
     runtime.rule_page = initialRulePageState();
   } else if (hasRpTask && built.resumed && runtime.rule_page && runtime.rule_page.phase !== 'completed') {
-    workspaceStore.ensureBidTemplateBlank?.();
     runtime.rule_page = { ...runtime.rule_page, status: 'running', error: null };
   }
 
@@ -902,6 +887,14 @@ async function runContentSchedule({
           reporter.checkpoint({ status: 'running' }, { contentGenerationRuntime: runtime }, { contentRuntime: runtime });
         };
 
+        const handleRulePageState = (rp) => {
+          runtime = { ...runtime, rule_page: rp, updated_at: nowIso() };
+          if (rp.phase === 'completed') {
+            reporter.appendLog(`规则和页码编制完成：${rp.table_count} 张表，${rp.row_count} 行。`);
+          }
+          reporter.checkpoint({ status: 'running' }, { contentGenerationRuntime: runtime }, { contentRuntime: runtime });
+        };
+
         const waitBusinessReview = () => taskControl.waitForBusinessFillReview({
           signal: loopSignal,
           onAutoAnswerAtChange: (autoAnswerAt) => {
@@ -940,6 +933,7 @@ async function runContentSchedule({
             signal: loopSignal,
             onActivity: ev => reporter.handleTaskActivity(task.label, ev),
             onBusinessFillState: handleBusinessFillState,
+            onRulePageState: handleRulePageState,
             waitForUserReview: async () => {
               const sub = await waitBusinessReview();
               task.status = 'running';
@@ -996,6 +990,7 @@ async function runContentSchedule({
             signal: loopSignal,
             onActivity: ev => reporter.handleTaskActivity(task.label, ev),
             onBusinessFillState: handleBusinessFillState,
+            onRulePageState: handleRulePageState,
             onEnterWaitingReview: async () => {
               task.status = 'waiting_review';
               runtime = { ...runtime, updated_at: nowIso() };
@@ -1118,13 +1113,7 @@ async function runContentSchedule({
               reporter.appendLog(`原方案还原完成：已还原 ${assignments.length} 节，未归属区间 ${unassigned.length} 处，还原率 ${stats?.rate?.toFixed(1) ?? '—'}%。`);
             },
             onBusinessFillState: handleBusinessFillState,
-            onRulePageState: (rp) => {
-              runtime = { ...runtime, rule_page: rp, updated_at: nowIso() };
-              if (rp.phase === 'completed') {
-                reporter.appendLog(`规则和页码编制完成：${rp.table_count} 张表，${rp.row_count} 行。`);
-              }
-              reporter.checkpoint({ status: 'running' }, { contentGenerationRuntime: runtime }, { contentRuntime: runtime });
-            },
+            onRulePageState: handleRulePageState,
             onConsistencyState: (cs) => {
               reporter.contentStats.consistency_status = cs.status;
               reporter.contentStats.consistency_extract_completed = cs.extract_completed || 0;

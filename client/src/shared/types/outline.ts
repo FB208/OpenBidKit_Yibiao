@@ -1,6 +1,9 @@
 export type OutlineContentMode =
   | 'ai-generate'
   | 'template-fill'
+  | 'bid-letter'
+  | 'policy-declaration'
+  | 'product-config-list'
   | 'priced-boq'
   | 'bid-opening-summary'
   | 'itemized-pricing'
@@ -14,6 +17,9 @@ export type OutlineContentMode =
 export const OUTLINE_CONTENT_MODE_LABELS: Record<OutlineContentMode, string> = {
   'ai-generate': '通用AI生成',
   'template-fill': '通用模板填写',
+  'bid-letter': '投标书/投标函',
+  'policy-declaration': '政策类声明函',
+  'product-config-list': '投标产品配置清单',
   'priced-boq': '已标价工程量清单',
   'bid-opening-summary': '开标一览表',
   'itemized-pricing': '开标分项一览表',
@@ -40,9 +46,16 @@ export const HTML_BODY_CONTENT_MODES: ReadonlySet<OutlineContentMode> = new Set<
   'itemized-pricing',
 ]);
 
-export type AdaptiveBusinessOutlineContentMode = 'energy-eco-list';
+export type AdaptiveBusinessOutlineContentMode =
+  | 'bid-letter'
+  | 'policy-declaration'
+  | 'product-config-list'
+  | 'energy-eco-list';
 
 export const ADAPTIVE_BUSINESS_CONTENT_MODES: ReadonlySet<OutlineContentMode> = new Set<AdaptiveBusinessOutlineContentMode>([
+  'bid-letter',
+  'policy-declaration',
+  'product-config-list',
   'energy-eco-list',
 ]);
 

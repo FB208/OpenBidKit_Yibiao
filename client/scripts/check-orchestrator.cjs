@@ -106,14 +106,16 @@ function testMissingAndCorruptedWasmThrows() {
 // 2. 验证 getGuideDeclarations 返回纯规则依赖声明与后置流程参与开关，且发版校验脚本核对全部必需分类。
 function testGuideDeclarations() {
   const verifiedInfo = verifyOrchestratorWasm();
-  assert.ok(verifiedInfo.guideModes.includes('energy-eco-list'), 'verify-orchestrator 发版校验必须核验 energy-eco-list 已注册');
+  for (const requiredMode of ['bid-letter', 'policy-declaration', 'product-config-list', 'energy-eco-list']) {
+    assert.ok(verifiedInfo.guideModes.includes(requiredMode), `verify-orchestrator 发版校验必须核验 ${requiredMode} 已注册`);
+  }
   orchestrator.verifyOrchestratorReady();
   const decls = orchestrator.getGuideDeclarations();
   const byMode = new Map(decls.map(item => [item.contentMode, item]));
   assert.equal(
     byMode.size,
-    5,
-    '当前专项指南应注册 engineering-appendix、priced-boq、itemized-pricing、bid-opening-summary、energy-eco-list 五类声明',
+    8,
+    '当前专项指南应注册全部 8 类声明（含工程附表、3 类报价与 4 类双模态商务专项）',
   );
 
   const appendix = byMode.get('engineering-appendix');
@@ -155,11 +157,31 @@ function testGuideDeclarations() {
   assert.equal(summary.flowFlags.joinAudit, true);
   assert.equal(summary.flowFlags.joinTableCleanup, false);
 
+  const bidLetter = byMode.get('bid-letter');
+  assert.ok(bidLetter);
+  assert.equal(bidLetter.label, '投标书/投标函');
+  assert.equal(bidLetter.outputKind, 'adaptive-business');
+  assert.deepEqual(bidLetter.beforeModes, ['rule-page']);
+  assert.deepEqual(bidLetter.requiredFacts, ['bid_total_amount']);
+
+  const policy = byMode.get('policy-declaration');
+  assert.ok(policy);
+  assert.equal(policy.label, '政策类声明函');
+  assert.equal(policy.outputKind, 'adaptive-business');
+  assert.deepEqual(policy.beforeModes, ['rule-page']);
+
+  const configList = byMode.get('product-config-list');
+  assert.ok(configList);
+  assert.equal(configList.label, '投标产品配置清单');
+  assert.equal(configList.outputKind, 'adaptive-business');
+  assert.deepEqual(configList.beforeModes, ['rule-page']);
+
   const eco = byMode.get('energy-eco-list');
   assert.ok(eco);
   assert.equal(eco.label, '节能环保清单');
   assert.equal(eco.outputKind, 'adaptive-business');
   assert.deepEqual(eco.afterModes, ['priced-boq', 'itemized-pricing', 'bid-opening-summary']);
+  assert.deepEqual(eco.beforeModes, ['rule-page']);
   assert.deepEqual(eco.requiredFacts, ['bid_total_amount']);
   assert.equal(eco.flowFlags.needsRestoredDraft, true);
   assert.equal(eco.flowFlags.joinAudit, true);
@@ -370,20 +392,26 @@ function testClientCatalogAndInspectorHelpers() {
   assert.deepEqual(filterOutlineByMode(rawOutline, 'standalone-business').map(item => item.id), ['1', '4', '5']);
   assert.deepEqual(collectTemplateItems(rawOutline.filter(item => !item.post_award)).map(item => item.id), ['1', '5']);
 
-  // 验证双模态商务章节有效模板表单判定：有字段走模板管线（非 HTML 叶子），仅空标题壳降级走受限 HTML 管线
+  // 验证双模态商务章节有效模板表单判定：基于预扫描客观测量的 has_body_content 保持全程路由恒定（即使不适用声明函忽略全部候选也不会退化为 HTML 叶子）
   const activeWithForm = new Set(collectActiveBidTemplateChapterIds({
-    chapters: [{ id: '1', title: '投标函' }, { id: '5', title: '节能环保清单' }],
-    fields: [{ id: 'f_eco_1', name: '节能产品名称', section: '节能环保清单' }],
+    chapters: [
+      { id: '1', title: '投标函', has_body_content: false },
+      { id: '5', title: '节能环保清单', has_body_content: true },
+    ],
+    fields: [],
   }, rawOutline));
   assert.equal(activeWithForm.has('1'), true, '通用模板填写空标题壳仍留商务模板管线由 generated body 补齐');
-  assert.equal(activeWithForm.has('5'), true, '含实质待填字段的双模态章节走原生商务模板管线');
+  assert.equal(activeWithForm.has('5'), true, 'has_body_content=true 的双模态章节即使 0 字段也稳定走原生商务模板管线');
   assert.equal(isEffectiveHtmlBodyLeaf(rawOutline[3], activeWithForm), false);
 
   const activeTitleOnly = new Set(collectActiveBidTemplateChapterIds({
-    chapters: [{ id: '1', title: '投标函' }, { id: '5', title: '节能环保清单' }],
+    chapters: [
+      { id: '1', title: '投标函', has_body_content: false },
+      { id: '5', title: '节能环保清单', has_body_content: false },
+    ],
     fields: [],
   }, rawOutline));
-  assert.equal(activeTitleOnly.has('5'), false, '无字段无表格的空标题壳双模态章节自动降级为受限 HTML 管线');
+  assert.equal(activeTitleOnly.has('5'), false, 'has_body_content=false 的空标题壳双模态章节自动降级为受限 HTML 管线');
   assert.equal(isEffectiveHtmlBodyLeaf(rawOutline[3], activeTitleOnly), true);
 
   assert.equal(detectHasOwnCostEngineer({ employees: [{ name: '王工', position: '注册造价工程师' }] }), true);
@@ -444,6 +472,7 @@ async function testFactRefResubstitutionIsolation() {
   let renderedValues = null;
   const mockStore = {
     hasBidTemplate: () => true,
+    hasAssembledBidTemplate: () => true,
     readBidTemplateFields: () => ({
       fields: [
         {
@@ -773,10 +802,19 @@ function testEnergyEcoListDualModeRules() {
   const ajv = new Ajv({ allErrors: true, strict: true });
   const validateFill = ajv.compile(tplVal.hardRules.jsonSchemas.business_fill_schema.schema);
   assert.equal(validateFill({
-    values: [{ name: '项目包号', value: '/' }],
-    rows: [],
-    unresolved: [],
-    blank: [{ name: '节能产品名称', reason: '非强制优惠选填项无认证证书佐证留空' }],
+    template: {
+      fields: [
+        { name: '项目包号', subject: '本项目', fill_by: 'ai', candidate_ids: ['c_01'] },
+        { name: '节能产品名称', subject: '节能产品', fill_by: 'ai', candidate_ids: ['c_02'] },
+      ],
+      ignored_candidate_ids: [],
+    },
+    fill: {
+      values: [{ name: '项目包号', value: '/' }],
+      rows: [],
+      unresolved: [],
+      blank: [{ name: '节能产品名称', reason: '非强制优惠选填项无认证证书佐证留空' }],
+    },
   }), true, JSON.stringify(validateFill.errors));
 
   // 分支 B：无原生 Word 模板表单（hasTemplateForm = false）
@@ -810,6 +848,81 @@ function testEnergyEcoListDualModeRules() {
   assert.equal(htmlVal.hardRules.artifactContract.darkBidMonochromeCheck, true);
 }
 
+// 9. 验证新增三类双模态商务专项指南（bid-letter、policy-declaration、product-config-list）在 Word 模板分支与受限 HTML 分支的执行和 Ajv 严格 Schema 校验。
+function testNewAdaptiveBusinessDualModeRules() {
+  const ajv = new Ajv({ allErrors: true, strict: true });
+  for (const ruleId of ['bid-letter', 'policy-declaration', 'product-config-list']) {
+    const tplCtx = makeProjectContext({
+      targetNodes: [{
+        id: `n_${ruleId}_tpl`,
+        number: '2',
+        title: `第二章 ${ruleId}`,
+        description: '测试双模态商务章节',
+        chapterPath: `第二章 ${ruleId}`,
+        file: `正文/n_${ruleId}_tpl.html`,
+        hasRestoredDraft: false,
+        hasTemplateForm: true,
+      }],
+    });
+    const tplExec = orchestrator.getGuideExecutionRules({ ruleId, projectContext: tplCtx });
+    assert.ok(tplExec.requiredMaterials.includes('bid_template.fields'));
+    assert.ok(tplExec.requiredTools.includes('business-and-rule-validator'));
+    const tplStage = tplExec.stages[0];
+    assert.equal(tplStage.stage, 'fill');
+    const tplVal = orchestrator.getGuideValidationRules({
+      ruleId,
+      stage: tplStage.stage,
+      hardRuleKeys: tplStage.validationConfig.hardRuleKeys,
+      agentReviewKeys: tplStage.validationConfig.agentReviewKeys,
+      projectContext: tplCtx,
+    });
+    assertValidJsonSchemas(tplVal, `${ruleId}(template-fill)`);
+    assert.equal(tplVal.hardRules.artifactContract.businessValidationKind, 'business-fill');
+    const validateUnified = ajv.compile(tplVal.hardRules.jsonSchemas.business_fill_schema.schema);
+    assert.equal(validateUnified({
+      template: {
+        fields: [{ name: '投标总报价小写', subject: '本项目', fill_by: 'ai', candidate_ids: ['p_amt'] }],
+        ignored_candidate_ids: [],
+        positions: [{ id: 'p_amt', at: 'b1', op: 'span', before: '￥', text: '␣', after: '元' }],
+        table_expansions: [{ table_id: 't2', template_row: 2, row_count: 23 }],
+      },
+      fill: {
+        values: [{ name: '投标总报价小写', fact_ref: { fact_key: 'bid_total_amount', form: 'amount' } }],
+        rows: [],
+        unresolved: [],
+      },
+    }), true, JSON.stringify(validateUnified.errors));
+
+    const htmlCtx = makeProjectContext({
+      isDarkBid: true,
+      targetNodes: [{
+        id: `n_${ruleId}_html`,
+        number: '2',
+        title: `第二章 ${ruleId}`,
+        description: '测试双模态受限 HTML 分支',
+        chapterPath: `第二章 ${ruleId}`,
+        file: `正文/n_${ruleId}_html.html`,
+        hasRestoredDraft: false,
+        hasTemplateForm: false,
+      }],
+    });
+    const htmlExec = orchestrator.getGuideExecutionRules({ ruleId, projectContext: htmlCtx });
+    assert.ok(htmlExec.requiredTools.includes('restricted-html-builder'));
+    const htmlStage = htmlExec.stages[0];
+    assert.equal(htmlStage.stage, 'generate');
+    const htmlVal = orchestrator.getGuideValidationRules({
+      ruleId,
+      stage: htmlStage.stage,
+      hardRuleKeys: htmlStage.validationConfig.hardRuleKeys,
+      agentReviewKeys: htmlStage.validationConfig.agentReviewKeys,
+      projectContext: htmlCtx,
+    });
+    assertValidJsonSchemas(htmlVal, `${ruleId}(section-html)`, { allowEmpty: true });
+    assert.equal(htmlVal.hardRules.artifactContract.requireSectionHtml, true);
+    assert.equal(htmlVal.hardRules.artifactContract.darkBidMonochromeCheck, true);
+  }
+}
+
 async function main() {
   testMissingAndCorruptedWasmThrows();
   testGuideDeclarations();
@@ -819,7 +932,8 @@ async function main() {
   await testFactRefResubstitutionIsolation();
   testItemizedPricingAndBidOpeningSummaryRules();
   testEnergyEcoListDualModeRules();
-  console.log('[check-orchestrator] 专项指南纯规则三接口、全分支 Ajv 严格 Schema、双模态商务规则、二维原表切片与 fact_ref 精确重代入隔离自检全部通过。');
+  testNewAdaptiveBusinessDualModeRules();
+  console.log('[check-orchestrator] 全部 8 类专项指南纯规则三接口、全分支 Ajv 严格 Schema、双模态商务规则、二维原表切片与 fact_ref 精确重代入隔离自检全部通过。');
 }
 
 main().catch((error) => {

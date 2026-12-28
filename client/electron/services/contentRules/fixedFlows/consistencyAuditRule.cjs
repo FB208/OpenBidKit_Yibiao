@@ -20,7 +20,7 @@ function buildAuditStagePrompt(projectContext) {
 ${structuredSectionClause}
 
 执行步骤：
-1. 阅读 \`材料/全局事实设定.md\` 与《${LEDGER_FILE}》（若台账中有“核对失败的小节”，先调用 \`recheck-sections\` 重核，仍失败则从共享正式产物目录读取该小节 HTML 自行核对并在提交时列入 \`manually_checked_section_ids\`）。
+1. 阅读 \`材料/全局事实设定.md\`、《${LEDGER_FILE}》及（如存在的）\`材料/已编制商务章节与附件摘要.json\`（只读核对商务部分已填人员姓名、签署代表职务与已挂接附件；若台账中有“核对失败的小节”，先调用 \`recheck-sections\` 重核，仍失败则从共享正式产物目录读取该小节 HTML 自行核对并在提交时列入 \`manually_checked_section_ids\`）。
 2. 剔除因适用对象、施工阶段或条件不同产生的合理差异；聚焦真正的前后矛盾（数量、工期期限、频次时限、地点范围、金额、核心技术参数、责任归属不一致）以及与全局事实设定的冲突。核实原文优先调用 \`search-sections\` 按关键词检索段落（工具已自动绑定共享正式产物目录），不要逐节全文读取 HTML 以免撑大上下文。
 3. 确定统一结论：与全局事实冲突的以全局事实为准；全局事实未规定的结合 \`材料/招标关键信息与评分要求.md\` 选定合理统一取值。
 4. 执行修复：
@@ -64,6 +64,7 @@ function getExecutionRules(projectContext) {
       'specs.restricted_html',
       'uploads.priced_boq',
       'runtime.facts',
+      'runtime.business_summary',
       'runtime.section_artifacts',
     ],
     requiredTools: [

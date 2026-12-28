@@ -547,7 +547,7 @@ async function executeAgentTask({
           });
         }
       },
-      validateOutput: (_candidate, meta) => {
+      validateOutput: async (_candidate, meta) => {
         const restoredProtected = contentBodyBaseline.restore();
         if (restoredProtected.length > 0) {
           onLog(`已自动还原受只读基线保护的正文文件：${restoredProtected.join('、')}`);
@@ -589,7 +589,7 @@ async function executeAgentTask({
           issues.push(...factRes.issues);
 
           if (contract.businessValidationKind && schemaRes.valid) {
-            const bizRes = validateBusinessContract({
+            const bizRes = await validateBusinessContract({
               kind: contract.businessValidationKind,
               parsedJsonSchemas: schemaRes.parsedByKey,
               sessionWorkspaceDir: meta.workspace_dir,

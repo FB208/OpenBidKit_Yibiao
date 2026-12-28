@@ -2,21 +2,27 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const Ajv = require('ajv');
-const { convertAgentPageRefs, isRuleField, numberedNodes } = require('../rulePageTables.cjs');
-const { collectActiveBidTemplateChapterIds, collectOutlineLeaves, numberOutline } = require('../technicalPlanOutline.cjs');
-const { toChineseAmount } = require('./boqPriceCalculatorTool.cjs');
 const {
-  FILL_VALUE_KEYS,
-  OPTION_KINDS,
+  TEMPLATE_FIELD_CLASSIFICATION_SCHEMA,
+  applyTemplateClassification,
+  readTemplateLayout,
+} = require('../pi/piOpenXmlTool.cjs');
+const { collectRulePageChapterIds } = require('../rulePageTables.cjs');
+const { collectActiveBidTemplateChapterIds } = require('../technicalPlanOutline.cjs');
+const {
+  COMMON_ENTITY_NAMING_RULE,
+  formatCredentialImageCategories,
+  sliceCandidates,
+} = require('../templateExtractionTask.cjs');
+const {
   buildFillUnits,
-  collectLayoutFieldIds,
+  buildTablesInput,
   collectRuleTableSpecs,
-  groupTableUnits,
-  isTitleOnlyChapter,
-  loadBusinessFillScope,
-  unitLabel,
-  rowLabel,
-  resolveFactRefDisplayValue,
+  inferTableExpansions,
+  readGeneratedTemplates,
+  renderFilledPreviewText,
+  validateBusinessTemplateFillResult,
+  validateRulePageResult,
 } = require('./openxmlBusinessTemplateTool.cjs');
 const {
   assertOriginalRestorationSchema,
@@ -30,8 +36,14 @@ const TOOL_ID = 'business-and-rule-validator';
 const FILL_OUTPUT_FILE = '商务模版填写结果.json';
 const RULE_PAGE_OUTPUT_FILE = '规则表结果.json';
 const OUTLINE_INPUT_FILE = '材料/投标文件目录.md';
-const FIELDS_INPUT_FILE = '材料/商务模版待填字段.json';
-const TABLES_INPUT_FILE = '材料/规则表.json';
+const CHAPTER_TEXT_INPUT_FILE = '材料/本章模版正文.txt';
+const CHAPTER_CANDIDATES_INPUT_FILE = '材料/本章模版候选与章节信息.json';
+const BUSINESS_SUMMARY_INPUT_FILE = '材料/已编制商务章节与附件摘要.json';
+const FILLED_PREVIEW_OUTPUT_FILE = '本章填值后效果预览.txt';
+// 兼容既有常量导入名
+const FIELDS_INPUT_FILE = CHAPTER_CANDIDATES_INPUT_FILE;
+const TABLES_INPUT_FILE = CHAPTER_CANDIDATES_INPUT_FILE;
+const INLINE_FILLED_PREVIEW_MAX_CHARS = 36000;
 
 const nonEmptyString = { type: 'string', minLength: 1 };
 
@@ -41,7 +53,7 @@ const FACT_REF_SCHEMA = {
   required: ['fact_key', 'form'],
   properties: {
     fact_key: nonEmptyString,
-    form: { enum: ['amount', 'uppercase'] },
+    form: { enum: ['amount', 'amount_wan', 'uppercase'] },
   },
 };
 
@@ -104,7 +116,22 @@ const GENERATED_SCHEMA = {
   },
 };
 
-const BUSINESS_TEMPLATE_FILL_JSON_SCHEMA = {
+const TEMPLATE_SLOT_DECISION_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['fields', 'ignored_candidate_ids'],
+  properties: {
+    fields: TEMPLATE_FIELD_CLASSIFICATION_SCHEMA.properties.fields,
+    ignored_candidate_ids: TEMPLATE_FIELD_CLASSIFICATION_SCHEMA.properties.ignored_candidate_ids,
+    positions: TEMPLATE_FIELD_CLASSIFICATION_SCHEMA.properties.positions,
+    removals: TEMPLATE_FIELD_CLASSIFICATION_SCHEMA.properties.removals,
+    headings: TEMPLATE_FIELD_CLASSIFICATION_SCHEMA.properties.headings,
+    repeats: TEMPLATE_FIELD_CLASSIFICATION_SCHEMA.properties.repeats,
+    table_expansions: TEMPLATE_FIELD_CLASSIFICATION_SCHEMA.properties.table_expansions,
+  },
+};
+
+const BUSINESS_FILL_DECISION_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   required: ['values', 'rows', 'unresolved'],
@@ -168,11 +195,23 @@ const BUSINESS_TEMPLATE_FILL_JSON_SCHEMA = {
   },
 };
 
+const BUSINESS_TEMPLATE_FILL_JSON_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['template', 'fill'],
+  properties: {
+    template: TEMPLATE_SLOT_DECISION_SCHEMA,
+    fill: BUSINESS_FILL_DECISION_SCHEMA,
+  },
+};
+
 const RULE_PAGE_RESULT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['tables', 'unresolved'],
+  required: ['template', 'tables', 'unresolved'],
   properties: {
+    template: TEMPLATE_SLOT_DECISION_SCHEMA,
+    fill: BUSINESS_FILL_DECISION_SCHEMA,
     tables: {
       type: 'array',
       items: {
@@ -217,23 +256,42 @@ const RULE_PAGE_RESULT_SCHEMA = {
 };
 
 const ajv = new Ajv({ allErrors: true, strict: true });
-const validateFillSchema = ajv.compile(BUSINESS_TEMPLATE_FILL_JSON_SCHEMA);
+const validateUnifiedFillSchema = ajv.compile(BUSINESS_TEMPLATE_FILL_JSON_SCHEMA);
+const validateLegacyFillDecisionSchema = ajv.compile(BUSINESS_FILL_DECISION_SCHEMA);
 const validateRuleResultSchema = ajv.compile(RULE_PAGE_RESULT_SCHEMA);
-const GENERATED_FIELD_PATTERN = /\{\{\s*(?!页码)([^{}]+?)\s*\}\}/g;
-
-function textOf(value) {
-  return String(value ?? '').trim();
-}
 
 function blockingIssue(file, message, extra = {}) {
   return { severity: 'blocking', file, message, ...extra };
 }
 
-function qualityIssue(file, message, extra = {}) {
-  return { severity: 'quality', file, message, ...extra };
+// 构造统一的模版正文读法与 template 槽位分类规范提示词段落，供内置通用模板填写、规则页码与专项规则复用。
+function buildUnifiedSlotClassificationGuide({ allowRuleFillBy = false } = {}) {
+  const fillByNote = allowRuleFillBy
+    ? '`fill_by` 取 `"rule"`（规则和页码章节中按招标文件逐条列出的表格待填格，或无现成表格时用 `op="table"` 指定的新建表格位置）、`"ai"`（本章表外普通项目/企业/落款待填项）或 `"manual"`（仅限签字、签名、签章、手印、仅需盖章位置）。'
+    : '`fill_by` 只能取 `"ai"` 或 `"manual"`：所有文字、勾选、择一及证件/报告/证明图片附件（资信库支持栏目：' + formatCredentialImageCategories() + '）统一填 `"ai"`；`"manual"` 只用于签字、签名、签章、手印和仅需盖章的位置（严禁使用 `"rule"`）。';
+
+  return `### 模版正文读法与 \`template\` 槽位定义规范
+1. **通读 \`${CHAPTER_TEXT_INPUT_FILE}\` 与 \`${CHAPTER_CANDIDATES_INPUT_FILE}\`**：
+   - 正文每行格式为 \`定位号  文字\`：\`〔c_…〕\` 为预扫描识别的初始候选（下划线、空单元格、标签后空位、勾选项、附件提示等），\`␣\` 表示连续空格中的一个空格，\`⇥\` 表示制表符，\`⏎\` 表示段内换行（锚点可省略），标有 \`〔不可标记〕\` 的段落不能补充位置或删除文字；每章首行给出 \`chapter_id\` 与默认标题段。
+   - **候选全覆盖硬要求**：\`${CHAPTER_CANDIDATES_INPUT_FILE}\` 中 \`candidates\` 列出的每一个 \`candidate_id\`，必须且只能归入 \`template.fields[*].candidate_ids\` 或 \`template.ignored_candidate_ids\` 之一（纯标题空壳章无候选时填 \`"fields": [], "ignored_candidate_ids": []\`）。
+2. **补充槽位 \`template.positions\`（查漏补缺，解决普通空格、括号提示、缺失附件位）**：
+   - 预扫描未标出、但投标人必须填入信息的位置（例如 \`￥␣␣␣元\` 这类无下划线普通空格、\`（填写…）\` 示例文字、标签后无空位、无附件槽的材料格），必须在 \`positions\` 中补充并归入 \`fields\`：
+     - \`op="span"\`：替换一段原文或普通空格（如 \`{"id":"p1","at":"b12","op":"span","before":"￥","text":"␣","after":"元"}\`；连续空格 \`␣\` 或下划线 \`_\` 不论多少个只写一个，程序自动整段匹配）；拆散的“____年__月__日”将原候选放入 \`ignored_candidate_ids\` 后用 \`span\` 合并为一个日期字段（如 \`"text":"_年_月_日"\` 或 \`"␣年␣月␣日"\`）；空位后紧接重复词尾（如 \`_项目\`）用 \`span\` 一并包入字段避免填出“项目项目”；
+     - \`op="insert"\`：无空位处插入（给 \`before\` / \`after\` 唯一定位，不写 \`text\`）；
+     - \`op="choose"\`：从原文并列备选中择一（如封面 \`正本（副本）\`，\`text\` 覆盖备选原文，\`options\` 照抄各备选项）；
+     - \`op="attachment"\`：在写有材料名称的单元格或段落（\`at\`）之后插入图片附件槽（纯标题空壳章 \`title_only=true\` 不要补 \`attachment\`，改在 \`fill.generated\` 中用 \`mode="body"\` 挂载）；${allowRuleFillBy ? '\n     - `op="table"`：规则和页码章节无现成表格时，指向编制说明顶层段落（或标题段）新建规则表，对应字段设 `fill_by="rule"`。' : ''}
+3. **清理格式说明 \`template.removals\` 与章节标题 \`template.headings\`**：
+   - \`removals\`：导出时需删除的非投标格式说明文字（如空位旁 \`（姓名）\` 提示、\`以下为格式要求\` 等不写 \`kind\`；章节标题前原有的 \`附件1：\`、\`格式二\`、\`一、\` 等原有编号写 \`"kind": "heading-number"\`）。**保守删改原则**：法定声明正文、承诺条款、致函抬头、表注一律保留，严禁把声明句中的谓语或关键否定/肯定词删掉！
+   - \`headings\`：默认标题段正确时不必填写；默认标题段误认了长说明句或无合适短标题段时写 \`{"chapter_id":"章节ID","at":"正确顶层段落定位号或null"}\`。
+4. **字段命名与列表动态扩行（\`template.fields\` / \`template.table_expansions\` / \`template.repeats\`）**：
+   - 每个字段写 \`{"name":"主体+属性","subject":"所属对象完整称谓","fill_by":...,"candidate_ids":["c_...或p_..."]}\`（单个合并附件位需连放多张图时才用 \`parts\` 拆分；同一字段多处位置合并写在同一个字段的 \`candidate_ids\` 中，字段名在 \`template.fields\` 中唯一）。
+   - ${COMMON_ENTITY_NAMING_RULE}
+   - ${fillByNote}
+   - **多行清单表与自动动态扩行**：表格同一列各数据行使用**同一个字段名**（表名或行主体 + 列名，不加行号）。若原 Word 表格预印的数据空行数少于实际要填的数据条数（例如原表只印了 1 行空行 \`row=2\`，实际需填 23 行 \`row=2..24\`）：你只需将原表已有的样板数据行（如 \`row=2\`，若首列印有固定序号 \`"1"\` 请一并用 \`op="span", text="1"\` 建为“序号”列字段并把原候选忽略）归类为列字段，然后在 \`fill.rows\` 中直接从 \`row=2\` 连续填到 \`row=24\`（也可显式声明 \`template.table_expansions: [{"table_id":"t...","template_row":2,"row_count":23}]\`，程序会自动将样板行无损克隆扩展至所需行数并保留表底合计/签章行）！
+   - 段落式重复条目（如“1. 标的…”“2. 标的…”）在 \`template.repeats\` 中标出各条起止定位号，未使用的多余示例条目导出时自动删除。`;
 }
 
-// 解析并校验商务模版填写结果 JSON Schema。
+// 解析单段 fill 对象（兼容直接校验纯 fill 结构的单元测试）。
 function parseFillResult(content, outputFile = FILL_OUTPUT_FILE) {
   let payload;
   try {
@@ -242,658 +300,24 @@ function parseFillResult(content, outputFile = FILL_OUTPUT_FILE) {
     if (!(error instanceof SyntaxError)) throw error;
     return { payload: null, issues: [blockingIssue(outputFile, `${outputFile} 不是合法 JSON：${error.message}`)] };
   }
-  if (!validateFillSchema(payload)) {
+  const target = payload && typeof payload === 'object' && payload.fill && payload.template ? payload.fill : payload;
+  if (!validateLegacyFillDecisionSchema(target)) {
     return {
       payload: null,
-      issues: validateFillSchema.errors.map(item => blockingIssue(outputFile, `${outputFile} 结构无效：${item.instancePath || '/'} ${item.message}`, { path: item.instancePath || '/' })),
+      issues: validateLegacyFillDecisionSchema.errors.map(item => blockingIssue(outputFile, `${outputFile} 结构无效：${item.instancePath || '/'} ${item.message}`, { path: item.instancePath || '/' })),
     };
   }
-  return { payload, issues: [] };
+  return { payload: target, issues: [] };
 }
 
-// 校验并展开商务生成模板章节与新定义字段。
-function readGeneratedTemplates(items = [], scope, outline, pageNodes, issues, {
-  outputFile = FILL_OUTPUT_FILE,
-  outlineInputFile = '投标文件目录.md',
-  fieldsInputFile = '商务模版待填字段.json',
-  generatedIdPrefix = 'g',
-  targetNodeIds = null,
-  ruleId = null,
-  mode = 'normal',
-  activeTemplateChapterIds = null,
-} = {}) {
-  const leaves = new Map(collectOutlineLeaves(numberOutline(outline)).map(({ item }) => [item.number, item]));
-  const scopedTargetSet = Array.isArray(targetNodeIds) && targetNodeIds.length
-    ? new Set(targetNodeIds.map(id => String(id).trim()).filter(Boolean))
-    : null;
-  const activeTemplateSet = Array.isArray(activeTemplateChapterIds) && activeTemplateChapterIds.length
-    ? new Set(activeTemplateChapterIds)
-    : null;
-  const strictSelfScope = Boolean(scopedTargetSet && (mode === 'single-section' || (ruleId && ruleId !== 'template-fill')));
-  const scopeChapters = new Map((scope.chapters || []).map(chapter => [chapter.id, chapter]));
-  const scopeFieldsById = new Map((scope.fields || []).map(field => [field.id, field]));
-  const existing = new Map();
-  for (const field of scope.fields || []) {
-    if (!field.table_id && !isRuleField(field) && !existing.has(field.name)) existing.set(field.name, field);
-  }
-  const defined = new Map();
-  for (const item of items) {
-    for (const field of item.fields || []) {
-      const name = field.name.trim();
-      const same = existing.get(name);
-      if (same && same.kind !== field.kind) {
-        issues.push(blockingIssue(outputFile, `generated 的字段“${name}”与模版中的同名字段类型不同（模版为 ${same.kind}），同名字段类型必须一致`));
-      }
-      if (!defined.has(name)) defined.set(name, { name, subject: field.subject.trim(), kind: field.kind, fill_by: field.fill_by });
-    }
-  }
-  const definitionOf = (name) => {
-    const field = existing.get(name);
-    return field ? { name, subject: field.subject, kind: field.kind, fill_by: field.fill_by } : defined.get(name);
-  };
-  const chapters = [];
-  const fields = [];
-  items.forEach((item, index) => {
-    const label = `generated 第 ${index + 1} 项${item.title ? `“${item.title.trim()}”` : ''}`;
-    const node = leaves.get(item.after.trim());
-    const chapter = node ? scopeChapters.get(node.id) : null;
-    const chapterAttachmentNames = new Set();
-    if (chapter && Array.isArray(chapter.blocks)) {
-      for (const fieldId of collectLayoutFieldIds(chapter.blocks)) {
-        const field = scopeFieldsById.get(fieldId);
-        if (field?.kind === 'attachment') chapterAttachmentNames.add(field.name);
-      }
-    }
-    let section = item.title?.trim() || '';
-    if (!node) {
-      issues.push(blockingIssue(outputFile, `${label} 的 after“${item.after}”不是 ${outlineInputFile} 中的目录叶子编号`));
-    } else {
-      const isManualChapter = node.content_mode === 'manual-fill' || chapter?.auto_fill === false;
-      const hasLoadedBlocks = Boolean(chapter && Array.isArray(chapter.blocks));
-      const chapterTitleOnly = hasLoadedBlocks && isTitleOnlyChapter(chapter.blocks);
-      if (isManualChapter) {
-        issues.push(blockingIssue(outputFile, `${label} 的 after“${item.after}”（${node.title}）是人工填写章节，不得向人工填写章节挂载 generated 商务生成模板`));
-      } else if (strictSelfScope && !scopedTargetSet.has(node.id)) {
-        issues.push(blockingIssue(outputFile, `${label} 的 after“${item.after}”（${node.title}）不在当前任务负责的目标章节范围内，仅允许挂载在当前目标章节下`));
-      } else if (scopedTargetSet && ruleId === 'template-fill' && !scopedTargetSet.has(node.id) && activeTemplateSet?.has(node.id)) {
-        issues.push(blockingIssue(outputFile, `${label} 的 after“${item.after}”（${node.title}）由独立专项商务指南负责，请勿在通用模板填写中跨任务挂载`));
-      } else if (item.mode === 'body') {
-        if (!chapter) {
-          issues.push(blockingIssue(outputFile, `${label} 是 body，after“${item.after}”须是商务模版章节（见 ${fieldsInputFile} 的 chapters）`));
-        } else {
-          if (hasLoadedBlocks && !chapterTitleOnly) {
-            issues.push(blockingIssue(outputFile, `${label} 的 after“${item.after}”（${chapter.title}）已有正文或待填字段（非 title_only），请直接填写其既有字段，确需在其后附加额外证明材料时使用 mode="attach"`));
-          }
-          section = chapter.title;
-        }
-      } else if (item.mode === 'attach' && chapterTitleOnly) {
-        issues.push(blockingIssue(outputFile, `${label} 的 after“${item.after}”（${chapter.title}）在 ${fieldsInputFile} 中为 title_only=true（仅有标题无正文），补充该章正文或附件材料必须使用 mode="body"（不写 title），禁止使用 mode="attach" 另建下级子标题`));
-      }
-    }
-    if (item.mode === 'attach' && !item.title) issues.push(blockingIssue(outputFile, `${label} 是 attach，必须写 title`));
-    const addField = (name, kind) => {
-      const definition = definitionOf(name);
-      if (!definition) {
-        issues.push(blockingIssue(outputFile, `${label} 的“${name}”既不是模版中已有的字段，也没有在 fields 中定义`));
-        return null;
-      }
-      if (definition.kind !== kind) {
-        issues.push(blockingIssue(outputFile, `${label} 的“${name}”是${definition.kind === 'attachment' ? '附件' : definition.kind === 'text' ? '文字字段' : '勾选项或择一'}，${kind === 'attachment' ? 'attachment 只能引用附件字段' : '文字段中只能引用文字字段'}`));
-        return null;
-      }
-      const id = `${generatedIdPrefix}${String(fields.length + 1).padStart(4, '0')}`;
-      fields.push({ id, name, subject: definition.subject, section, fill_by: definition.fill_by, kind, generated: true });
-      return id;
-    };
-    const blocks = item.blocks.map((block, blockIndex) => {
-      if (Object.hasOwn(block, 'text') === Object.hasOwn(block, 'attachment')) {
-        issues.push(blockingIssue(outputFile, `${label} 的 blocks 第 ${blockIndex + 1} 项必须且只能写 text 或 attachment 之一`));
-        return { segments: [] };
-      }
-      if (block.attachment) {
-        const attachmentName = block.attachment.trim();
-        if (chapterAttachmentNames.has(attachmentName)) {
-          issues.push(blockingIssue(outputFile, `${label} 引用的附件“${attachmentName}”在章节“${chapter.title}”原模版中已有附件槽位，填写该字段即可自动回填至本章，请勿通过 generated 重复追加`));
-        }
-        const id = addField(attachmentName, 'attachment');
-        return { segments: id ? [{ field_id: id }] : [] };
-      }
-      const segments = [];
-      const pushText = (text) => {
-        if (!text) return;
-        const converted = convertAgentPageRefs(text, pageNodes, outlineInputFile);
-        for (const problem of converted.problems) issues.push(blockingIssue(outputFile, `${label}：${problem}`));
-        segments.push({ text: converted.value });
-      };
-      let last = 0;
-      const text = block.text.replace(/\r\n?/g, '\n');
-      for (const match of text.matchAll(GENERATED_FIELD_PATTERN)) {
-        pushText(text.slice(last, match.index));
-        const id = addField(match[1].trim(), 'text');
-        if (id) segments.push({ field_id: id });
-        last = match.index + match[0].length;
-      }
-      pushText(text.slice(last));
-      return { segments };
-    });
-    chapters.push({
-      id: crypto.randomUUID(),
-      mode: item.mode,
-      after: node?.id,
-      basis: item.basis.trim(),
-      ...(item.mode === 'attach' && item.title ? { title: item.title.trim() } : {}),
-      section,
-      blocks,
-    });
-  });
-  return { chapters, fields };
-}
-
-// 逐项核对商务填写覆盖范围、选填留空 blank、选项、图片、联动与动态事实绑定 fact_ref（同时代入真实显示值 value）。
-function validateBusinessTemplateFillResult(payload, units, imageIds = new Set(), outline = [], scope = null, runtimeFacts = {}, fileNames = {}) {
-  const outputFile = fileNames.outputFile || FILL_OUTPUT_FILE;
-  const outlineInputFile = fileNames.outlineInputFile || '投标文件目录.md';
-  const fieldsInputFile = fileNames.fieldsInputFile || '商务模版待填字段.json';
-  const generatedIdPrefix = fileNames.generatedIdPrefix
-    || (Array.isArray(fileNames.targetNodeIds) && fileNames.targetNodeIds.length
-      ? `g_${crypto.createHash('sha1').update(fileNames.targetNodeIds.map(id => String(id).trim()).filter(Boolean).sort().join(',')).digest('hex').slice(0, 6)}_`
-      : 'g');
-  const issues = [];
-  const pageNodes = numberedNodes(outline);
-  const generated = readGeneratedTemplates(payload.generated, scope || { fields: [], chapters: [] }, outline, pageNodes, issues, {
-    outputFile,
-    outlineInputFile,
-    fieldsInputFile,
-    generatedIdPrefix,
-    targetNodeIds: fileNames.targetNodeIds,
-    ruleId: fileNames.ruleId,
-    mode: fileNames.mode,
-    activeTemplateChapterIds: fileNames.activeTemplateChapterIds,
-  });
-  if (scope && generated.fields.length) units = buildFillUnits([...scope.fields, ...generated.fields]);
-  const scalars = new Map(units.filter(unit => !unit.table_id).map(unit => [unit.name, unit]));
-  const tables = groupTableUnits(units);
-  const decided = new Map();
-  const entries = {};
-  const unresolved = [];
-  const usedRows = new Map([...tables.keys()].map(id => [id, new Set()]));
-  const wholeRows = new Map([...tables.keys()].map(id => [id, new Set()]));
-  const wholeBlankRows = new Map([...tables.keys()].map(id => [id, new Set()]));
-  const cellUnresolved = [];
-  const cellBlank = [];
-  let filledCount = 0;
-  let blankRowCount = 0;
-
-  function decide(unit, label, decision) {
-    if (decided.has(unit.key)) {
-      issues.push(blockingIssue(outputFile, `${label} 重复出现`));
-      return;
-    }
-    decided.set(unit.key, decision);
-    if (decision.blank) {
-      for (const id of unit.field_ids) entries[id] = { blank: true };
-      return;
-    }
-    if (decision.reason) {
-      unresolved.push({ label: unitLabel(unit), reason: decision.reason });
-      for (const id of unit.field_ids) entries[id] = { unresolved_reason: decision.reason, ...(decision.fact_ref ? { fact_ref: decision.fact_ref } : {}) };
-      return;
-    }
-    filledCount += 1;
-    for (const id of unit.field_ids) entries[id] = { ...decision };
-  }
-
-  function checkValue(unit, item, label) {
-    if (Object.hasOwn(item, 'fact_ref')) {
-      if (unit.kind !== 'text') {
-        issues.push(blockingIssue(outputFile, `${label} 不是文字字段，不能绑定 fact_ref`));
-        return null;
-      }
-      if (Object.hasOwn(item, 'selected') || Object.hasOwn(item, 'image_id')) {
-        issues.push(blockingIssue(outputFile, `${label} 声明 fact_ref 时不能同时填写 selected 或 image_id`));
-        return null;
-      }
-      const { fact_key, form } = item.fact_ref;
-      const fact = runtimeFacts?.[fact_key];
-      if (!fact) {
-        issues.push(blockingIssue(outputFile, `${label} 引用的动态事实 ${fact_key} 在当前材料中不存在`));
-        return null;
-      }
-      const resolved = resolveFactRefDisplayValue(item.fact_ref, runtimeFacts);
-      if (!resolved) {
-        issues.push(blockingIssue(outputFile, `${label} 无法从动态事实 ${fact_key} 解析显示值`));
-        return null;
-      }
-      return {
-        value: resolved,
-        fact_ref: { fact_key, form },
-      };
-    }
-
-    const provided = FILL_VALUE_KEYS.filter(key => Object.hasOwn(item, key));
-    if (provided.length !== 1) {
-      issues.push(blockingIssue(outputFile, `${label} 必须且只能填写 value、selected、image_id 或 fact_ref 之一`));
-      return null;
-    }
-    const hasValue = provided[0] === 'value';
-    const hasSelected = provided[0] === 'selected';
-    if (unit.kind === 'attachment') {
-      if (provided[0] !== 'image_id') {
-        issues.push(blockingIssue(outputFile, `${label} 是附件，必须用 image_id 从资信库图片中选择`));
-        return null;
-      }
-      if (!imageIds.has(item.image_id)) {
-        issues.push(blockingIssue(outputFile, `${label} 的图片 ${item.image_id} 不在资信库中`));
-        return null;
-      }
-      return { image_id: item.image_id };
-    }
-    if (OPTION_KINDS.has(unit.kind)) {
-      if (!hasSelected) {
-        issues.push(blockingIssue(outputFile, `${label} 是${unit.kind === 'select' ? '择一' : '勾选项'}，必须用 selected 从 options 中选择`));
-        return null;
-      }
-      const selected = [...new Set(item.selected.map(option => option.trim()))];
-      const invalid = selected.filter(option => !unit.options.includes(option));
-      if (invalid.length) {
-        issues.push(blockingIssue(outputFile, `${label} 的选项不在 options 中：${invalid.join('、')}；可选：${unit.options.join('、')}`));
-        return null;
-      }
-      if (unit.kind === 'select' && selected.length !== 1) {
-        issues.push(blockingIssue(outputFile, `${label} 是择一，selected 只能写一项`));
-        return null;
-      }
-      return { selected };
-    }
-    if (!hasValue) {
-      issues.push(blockingIssue(outputFile, `${label} 是文字字段，必须用 value 填写`));
-      return null;
-    }
-    const converted = convertAgentPageRefs(item.value.replace(/\r\n?/g, '\n'), pageNodes, outlineInputFile);
-    for (const problem of converted.problems) issues.push(blockingIssue(outputFile, `${label}：${problem}`));
-    return converted.problems.length ? null : { value: converted.value };
-  }
-
-  function findTable(tableId, row, context) {
-    const table = tables.get(tableId);
-    if (!table) {
-      issues.push(blockingIssue(outputFile, `${context}：未知表格 ${tableId}`));
-      return null;
-    }
-    if (!table.rows.has(row)) {
-      issues.push(blockingIssue(outputFile, `${context}：表格 ${tableId} 没有第 ${row} 行`));
-      return null;
-    }
-    return table;
-  }
-
-  for (const item of payload.values) {
-    const unit = scalars.get(item.name);
-    if (!unit) {
-      issues.push(blockingIssue(outputFile, `values 中的“${item.name}”不是普通待填字段${tables.size ? '（表格列请写在 rows 中）' : ''}`));
-      continue;
-    }
-    const decision = checkValue(unit, item, `“${item.name}”`);
-    if (decision) decide(unit, `“${item.name}”`, decision);
-  }
-
-  for (const rowItem of payload.rows) {
-    const table = findTable(rowItem.table_id, rowItem.row, 'rows');
-    if (!table) continue;
-    usedRows.get(rowItem.table_id).add(rowItem.row);
-    for (const item of rowItem.values) {
-      const label = `${rowLabel(table, rowItem.row)}“${item.name}”`;
-      if (!table.columns.has(item.name)) {
-        issues.push(blockingIssue(outputFile, `${label} 不是该表格的列`));
-        continue;
-      }
-      const unit = table.cells.get(`${rowItem.row}\u0000${item.name}`);
-      if (!unit) continue;
-      const decision = checkValue(unit, item, label);
-      if (decision) decide(unit, label, decision);
-    }
-  }
-
-  for (const item of payload.unresolved) {
-    const reason = item.reason.trim();
-    if (!Object.hasOwn(item, 'table_id') && !Object.hasOwn(item, 'row')) {
-      const unit = item.name ? scalars.get(item.name) : null;
-      if (!unit) {
-        issues.push(blockingIssue(outputFile, item.name ? `unresolved 中的“${item.name}”不是普通待填字段` : 'unresolved 中有缺少 name 的普通字段'));
-        continue;
-      }
-      decide(unit, `“${item.name}”`, { reason });
-      continue;
-    }
-    if (!Object.hasOwn(item, 'table_id') || !Object.hasOwn(item, 'row')) {
-      issues.push(blockingIssue(outputFile, 'unresolved 中的表格项必须同时填写 table_id 和 row'));
-      continue;
-    }
-    const table = findTable(item.table_id, item.row, 'unresolved');
-    if (!table) continue;
-    if (item.name) {
-      const label = `${rowLabel(table, item.row)}“${item.name}”`;
-      if (!table.columns.has(item.name)) {
-        issues.push(blockingIssue(outputFile, `${label} 不是该表格的列`));
-        continue;
-      }
-      cellUnresolved.push({ table, item, label, reason });
-      continue;
-    }
-    wholeRows.get(item.table_id).add(item.row);
-    for (const unit of [...table.cells.values()].filter(cell => cell.row === item.row)) {
-      decide(unit, `${rowLabel(table, item.row)}“${unit.name}”`, { reason });
-    }
-  }
-
-  for (const { table, item, label, reason } of cellUnresolved) {
-    if (!usedRows.get(table.table_id).has(item.row)) {
-      issues.push(blockingIssue(outputFile, `${label} 所在行没有写入 rows；单元格 unresolved 只用于已填写的行，未使用的行不要写入，程序会留空`));
-      continue;
-    }
-    const unit = table.cells.get(`${item.row}\u0000${item.name}`);
-    if (unit) decide(unit, label, { reason });
-  }
-
-  for (const item of payload.blank || []) {
-    if (!Object.hasOwn(item, 'table_id') && !Object.hasOwn(item, 'row')) {
-      const unit = item.name ? scalars.get(item.name) : null;
-      if (!unit) {
-        issues.push(blockingIssue(outputFile, item.name ? `blank 中的“${item.name}”不是普通待填字段` : 'blank 中有缺少 name 的普通字段'));
-        continue;
-      }
-      decide(unit, `“${item.name}”`, { blank: true });
-      continue;
-    }
-    if (!Object.hasOwn(item, 'table_id') || !Object.hasOwn(item, 'row')) {
-      issues.push(blockingIssue(outputFile, 'blank 中的表格项必须同时填写 table_id 和 row'));
-      continue;
-    }
-    const table = findTable(item.table_id, item.row, 'blank');
-    if (!table) continue;
-    if (item.name) {
-      const label = `${rowLabel(table, item.row)}“${item.name}”`;
-      if (!table.columns.has(item.name)) {
-        issues.push(blockingIssue(outputFile, `${label} 不是该表格的列`));
-        continue;
-      }
-      cellBlank.push({ table, item, label });
-      continue;
-    }
-    wholeBlankRows.get(item.table_id).add(item.row);
-    blankRowCount += 1;
-    for (const unit of [...table.cells.values()].filter(cell => cell.row === item.row)) {
-      decide(unit, `${rowLabel(table, item.row)}“${unit.name}”`, { blank: true });
-    }
-  }
-
-  for (const { table, item, label } of cellBlank) {
-    if (!usedRows.get(table.table_id).has(item.row)) {
-      issues.push(blockingIssue(outputFile, `${label} 所在行没有写入 rows；单元格 blank 只用于已填写的行，未使用的行不要写入，程序会留空`));
-      continue;
-    }
-    const unit = table.cells.get(`${item.row}\u0000${item.name}`);
-    if (unit) decide(unit, label, { blank: true });
-  }
-
-  function findLinkUnit(ref, context) {
-    if (!Object.hasOwn(ref, 'table_id') && !Object.hasOwn(ref, 'row')) {
-      const unit = scalars.get(ref.name);
-      if (!unit) issues.push(blockingIssue(outputFile, `${context}“${ref.name}”不是普通待填字段`));
-      return unit || null;
-    }
-    if (!Object.hasOwn(ref, 'table_id') || !Object.hasOwn(ref, 'row')) {
-      issues.push(blockingIssue(outputFile, `${context}引用表格格子时必须同时填写 table_id 和 row`));
-      return null;
-    }
-    const table = findTable(ref.table_id, ref.row, context);
-    if (!table) return null;
-    const unit = table.cells.get(`${ref.row}\u0000${ref.name}`);
-    if (!unit) {
-      issues.push(blockingIssue(outputFile, `${context}${rowLabel(table, ref.row)}没有“${ref.name}”`));
-      return null;
-    }
-    if (!usedRows.get(table.table_id).has(ref.row)) {
-      issues.push(blockingIssue(outputFile, `${context}${rowLabel(table, ref.row)}没有写入 rows；联动只用于已填写的行`));
-      return null;
-    }
-    return unit;
-  }
-
-  const links = (payload.links || []).map((item, index) => ({
-    item,
-    label: `links 第 ${index + 1} 项`,
-    target: findLinkUnit(item.target, `links 第 ${index + 1} 项 target：`),
-    source: findLinkUnit(item.source, `links 第 ${index + 1} 项 source：`),
-  }));
-  const linkTargets = new Set(links.map(link => link.target?.key).filter(Boolean));
-  for (const { item, label, target, source } of links) {
-    if (!target || !source) continue;
-    if (target.kind !== 'text' || source.kind !== 'text') {
-      issues.push(blockingIssue(outputFile, `${label}：target 和 source 都只能是文字字段`));
-      continue;
-    }
-    if (target.key === source.key) {
-      issues.push(blockingIssue(outputFile, `${label}：target 和 source 是同一个位置`));
-      continue;
-    }
-    if (linkTargets.has(source.key)) {
-      issues.push(blockingIssue(outputFile, `${label}：source“${unitLabel(source)}”是另一条 links 的 target，请改为指向其来源`));
-      continue;
-    }
-    if (decided.has(target.key)) {
-      issues.push(blockingIssue(outputFile, `${label}：“${unitLabel(target)}”已声明联动，不要再写入 values、rows 的值、blank 或 unresolved`));
-      continue;
-    }
-    const link = { source: source.field_ids[0], form: item.form };
-    const sourceDecision = decided.get(source.key);
-    if (sourceDecision?.blank) {
-      decided.set(target.key, { blank: true });
-      for (const id of target.field_ids) entries[id] = { link, blank: true };
-      continue;
-    }
-    const sourceValue = sourceDecision?.value;
-    const derivedFactRef = sourceDecision?.fact_ref
-      ? {
-          fact_key: sourceDecision.fact_ref.fact_key,
-          form: item.form === 'uppercase' ? 'uppercase' : sourceDecision.fact_ref.form,
-        }
-      : null;
-    const derivedFactValue = derivedFactRef ? resolveFactRefDisplayValue(derivedFactRef, runtimeFacts) : null;
-    const uppercaseValue = item.form === 'uppercase' && sourceValue ? (derivedFactValue || toChineseAmount(sourceValue)) : null;
-    const copied = item.form === 'same' && sourceValue
-      ? { value: derivedFactValue || sourceValue, ...(derivedFactRef ? { fact_ref: derivedFactRef } : {}) }
-      : uppercaseValue
-        ? { value: uppercaseValue, ...(derivedFactRef ? { fact_ref: derivedFactRef } : {}) }
-        : null;
-    const reason = item.form === 'same' ? `随“${unitLabel(source)}”填写` : `按“${unitLabel(source)}”换算大写`;
-    decided.set(target.key, copied || { reason });
-    if (copied) filledCount += 1;
-    else unresolved.push({ label: unitLabel(target), reason });
-    for (const id of target.field_ids) entries[id] = { link, ...(copied || { unresolved_reason: reason }) };
-  }
-
-  for (const unit of units.filter(item => !item.table_id && !decided.has(item.key))) {
-    issues.push(blockingIssue(outputFile, `“${unit.name}” 尚未填写、列入 blank 或列入 unresolved`));
-  }
-
-  for (const table of tables.values()) {
-    const orderedRows = [...table.rows].sort((a, b) => a - b);
-    const used = usedRows.get(table.table_id);
-    const whole = wholeRows.get(table.table_id);
-    const wholeBlank = wholeBlankRows.get(table.table_id);
-    if (!used.size && !whole.size && !wholeBlank.size) {
-      issues.push(blockingIssue(outputFile, `表格 ${table.table_id} 一行都没有填写；没有可用记录时，把第 ${orderedRows[0]} 行整行列入 unresolved（非必填选填表无适用项时可列入 blank）`));
-    }
-    const usedOrdered = [...used].sort((a, b) => a - b);
-    if (usedOrdered.some((row, index) => row !== orderedRows[index])) {
-      issues.push(qualityIssue(outputFile, `表格 ${table.table_id} 已填写的行应从第 ${orderedRows[0]} 行起连续使用，当前为第 ${usedOrdered.join('、')} 行`));
-    }
-    if (whole.size && (used.size || wholeBlank.size || [...whole].some(row => row !== orderedRows[0]))) {
-      issues.push(qualityIssue(outputFile, `表格 ${table.table_id} 的整行 unresolved 只用于没有任何记录时的第 ${orderedRows[0]} 行；未使用的行不要写入，程序会留空`));
-    }
-    if (wholeBlank.size && (used.size || whole.size || [...wholeBlank].some(row => row !== orderedRows[0]))) {
-      issues.push(qualityIssue(outputFile, `表格 ${table.table_id} 的整行 blank 只用于整表不适用或无选填记录时的第 ${orderedRows[0]} 行；未使用的行不要写入，程序会留空`));
-    }
-    for (const row of orderedRows) {
-      const cells = [...table.cells.values()].filter(cell => cell.row === row);
-      if (used.has(row)) {
-        const missing = cells.filter(cell => !decided.has(cell.key)).map(cell => cell.name);
-        if (missing.length) issues.push(blockingIssue(outputFile, `${rowLabel(table, row)}缺少：${missing.join('、')}，请填写取值或按单元格列入 blank / unresolved`));
-        continue;
-      }
-      if (whole.has(row) || wholeBlank.has(row)) continue;
-      blankRowCount += 1;
-      for (const cell of cells) {
-        for (const id of cell.field_ids) entries[id] = { blank: true };
-      }
-    }
-  }
-
-  const blocked = issues.some(issue => issue.severity === 'blocking');
-  return {
-    value: blocked ? null : {
-      entries,
-      generated,
-      stats: { field_count: units.length, filled_count: filledCount, unresolved, blank_row_count: blankRowCount },
-    },
-    issues,
-    minimumGoal: '结果文件是完整有效 JSON；每个普通字段（含商务生成模板中的新字段）和已写入 rows 的表格行都有取值或列入 unresolved；文字、勾选项、附件及 fact_ref 合法；商务生成模板的放置位置和引用的字段有效。',
-  };
-}
-
-// 商务模版填写结果统一校验入口。
+// 兼容纯 fill 输入的同步校验入口。
 function checkBusinessTemplateFillResult(content, units, imageIds, outline, scope = null, runtimeFacts = {}, fileNames = {}) {
   const parsed = parseFillResult(content, fileNames.outputFile || FILL_OUTPUT_FILE);
   if (!parsed.payload) return { value: null, issues: parsed.issues, minimumGoal: '结果文件是完整有效 JSON，结构符合 Schema。' };
   return validateBusinessTemplateFillResult(parsed.payload, units, imageIds, outline, scope, runtimeFacts, fileNames);
 }
 
-// 逐表核对规则和页码编制结果的表格覆盖、from/like 行锚点递增与页码引用目录编号合法性。
-function validateRulePageResult(payload, specs, outline, {
-  outputFile = RULE_PAGE_OUTPUT_FILE,
-  tablesInputFile = '规则表.json',
-  outlineInputFile = '投标文件目录.md',
-} = {}) {
-  const issues = [];
-  const nodes = numberedNodes(outline);
-  const specIds = new Set(specs.map(spec => spec.id));
-  for (const table of payload.tables) {
-    if (!specIds.has(table.id)) issues.push(blockingIssue(outputFile, `表格 ${table.id} 不在 ${tablesInputFile} 中`));
-  }
-  for (const item of payload.unresolved) {
-    if (!specIds.has(item.id)) issues.push(blockingIssue(outputFile, `unresolved 中的表格 ${item.id} 不在 ${tablesInputFile} 中`));
-  }
-  const convertCell = (value, label) => {
-    const converted = convertAgentPageRefs(value, nodes, outlineInputFile);
-    for (const problem of converted.problems) issues.push(blockingIssue(outputFile, `${label}：${problem}`));
-    return converted.value;
-  };
-
-  const tables = [];
-  const unresolved = [];
-  let rowCount = 0;
-  for (const spec of specs) {
-    const matched = payload.tables.filter(table => table.id === spec.id);
-    if (matched.length !== 1) {
-      issues.push(blockingIssue(outputFile, matched.length ? `表格 ${spec.id} 出现了 ${matched.length} 次` : `缺少表格 ${spec.id}（${spec.chapter}）`));
-      continue;
-    }
-    const table = matched[0];
-    const reasons = new Map(payload.unresolved
-      .filter(item => item.id === spec.id)
-      .map(item => [`${item.row}\u0000${item.column}`, item.reason]));
-    const resolveCell = (raw, required, rowIndex, name, rowLbl) => {
-      const cellLabel = `${rowLbl}“${name}”`;
-      if (textOf(raw)) return convertCell(String(raw), cellLabel);
-      if (!required) return '';
-      const reason = reasons.get(`${rowIndex + 1}\u0000${name}`);
-      if (!reason) {
-        issues.push(blockingIssue(outputFile, `${cellLabel}没有取值，请填写或列入 unresolved`));
-        return '';
-      }
-      unresolved.push({ label: `${spec.chapter} 第 ${rowIndex + 1} 行 ${name}`, reason });
-      return `【待填写：${reason}】`;
-    };
-    if (spec.kind === 'new' && table.rebuild) issues.push(blockingIssue(outputFile, `表格 ${spec.id} 是新建表，不写 rebuild`));
-    const ownColumns = spec.kind === 'new' || table.rebuild === true;
-    let rows;
-    if (ownColumns) {
-      const columns = table.columns;
-      if (!columns?.length) {
-        issues.push(blockingIssue(outputFile, `表格 ${spec.id} 是${spec.kind === 'new' ? '新建表' : '重建表'}，必须给出 columns（至少两列）`));
-        continue;
-      }
-      if (new Set(columns).size !== columns.length) {
-        issues.push(blockingIssue(outputFile, `表格 ${spec.id} 的 columns 有重复列名`));
-        continue;
-      }
-      rows = table.rows.map((row, index) => {
-        const label = `表格 ${spec.id} 第 ${index + 1} 行`;
-        if (row.from !== undefined || row.like !== undefined) {
-          issues.push(blockingIssue(outputFile, `${label}属于${spec.kind === 'new' ? '新建表' : '重建表'}，不写 from 或 like`));
-          return null;
-        }
-        if (row.group !== undefined) return { group: convertCell(row.group, `${label}分组行`) };
-        const values = row.values || {};
-        const unknown = Object.keys(values).filter(key => !columns.includes(key));
-        if (unknown.length) issues.push(blockingIssue(outputFile, `${label}有不存在的列：${unknown.join('、')}`));
-        return { values: columns.map(column => resolveCell(values[column], true, index, column, label)) };
-      }).filter(Boolean);
-      if (!rows.some(row => row.values)) issues.push(blockingIssue(outputFile, `表格 ${spec.id} 是${spec.kind === 'new' ? '新建表' : '重建表'}，至少要有一行内容`));
-      tables.push({
-        id: spec.id,
-        node_id: spec.node_id,
-        ...(spec.kind === 'list' ? { field_ids: spec.field_ids, rebuild: true } : { slot: spec.slot }),
-        columns,
-        rows,
-      });
-    } else {
-      if (table.columns) issues.push(blockingIssue(outputFile, `表格 ${spec.id} 照模版填写时不写 columns；需要重建时写 rebuild=true`));
-      let lastFrom = 0;
-      rows = table.rows.map((row, index) => {
-        const label = `表格 ${spec.id} 第 ${index + 1} 行`;
-        if (row.group !== undefined) {
-          issues.push(blockingIssue(outputFile, `${label}：照模版填写的表格不写 group，新增分段行时照模版的分段行用 like`));
-          return null;
-        }
-        if ((row.from === undefined) === (row.like === undefined)) {
-          issues.push(blockingIssue(outputFile, `${label}须且只能写 from 或 like 之一`));
-          return null;
-        }
-        const reference = row.from ?? row.like;
-        const template = spec.rows[reference - 1];
-        if (!template) {
-          issues.push(blockingIssue(outputFile, `${label}引用了第 ${reference} 行，模版表格只有 ${spec.rows.length} 行`));
-          return null;
-        }
-        if (row.from !== undefined) {
-          if (row.from <= lastFrom) issues.push(blockingIssue(outputFile, `${label}的 from=${row.from} 没有按行号递增`));
-          lastFrom = Math.max(lastFrom, row.from);
-        }
-        const values = row.values || {};
-        const names = template.cells.map(cell => cell.label);
-        const unknown = Object.keys(values).filter(key => !names.includes(key));
-        if (unknown.length) issues.push(blockingIssue(outputFile, `${label}有第 ${reference} 行没有的格子：${unknown.join('、')}；该行的格子为：${names.join('、')}`));
-        const targets = row.from !== undefined ? template.cells.filter(cell => cell.fill) : template.cells;
-        return {
-          ...(row.from !== undefined ? { from: row.from } : { like: row.like }),
-          cells: targets.map(cell => ({ column: cell.column, value: resolveCell(values[cell.label], cell.fill, index, cell.label, label) })),
-        };
-      }).filter(Boolean);
-      tables.push({ id: spec.id, node_id: spec.node_id, field_ids: spec.field_ids, rows });
-    }
-    rowCount += rows.filter(row => row.from === undefined || row.cells.length).length;
-  }
-  const blocked = issues.length > 0;
-  return {
-    value: blocked ? null : { tables, stats: { table_count: tables.length, row_count: rowCount, unresolved } },
-    issues,
-    minimumGoal: '结果文件是完整有效 JSON；每张表恰好出现一次，照模版填写的表每行写 from 或 like，新建和重建的表给出 columns；待填格都有取值或列入 unresolved；页码引用只写 {{页码:目录编号}} 且编号存在。',
-  };
-}
-
-// 规则和页码结果统一校验入口。
+// 兼容纯规则表输入的同步校验入口。
 function checkRulePageResult(content, specs, outline, options = {}) {
   const outputFile = options.outputFile || RULE_PAGE_OUTPUT_FILE;
   let payload;
@@ -903,14 +327,347 @@ function checkRulePageResult(content, specs, outline, options = {}) {
     if (!(error instanceof SyntaxError)) throw error;
     return { value: null, issues: [blockingIssue(outputFile, `${outputFile} 不是合法 JSON：${error.message}`)], minimumGoal: '结果文件是完整有效 JSON，结构符合 Schema。' };
   }
-  if (!validateRuleResultSchema(payload)) {
+  if (!Array.isArray(payload?.tables) || !Array.isArray(payload?.unresolved)) {
     return {
       value: null,
-      issues: validateRuleResultSchema.errors.map(item => blockingIssue(outputFile, `${outputFile} 结构无效：${item.instancePath || '/'} ${item.message}`)),
+      issues: [blockingIssue(outputFile, `${outputFile} 缺少 tables 或 unresolved 数组`)],
       minimumGoal: '结果文件是完整有效 JSON，结构符合 Schema。',
     };
   }
   return validateRulePageResult(payload, specs, outline, options);
+}
+
+// 在工作区临时目录运行 C# 沙盒 apply-template-fields，校验槽位与扩行可执行性并产出临时字段定义与版式。
+async function runScopedTemplateSandbox({
+  workspaceStore,
+  openXmlHelperService,
+  selections,
+  scopeChapterIds,
+  readLayout = false,
+  signal,
+}) {
+  const token = crypto.randomUUID();
+  const relDir = path.posix.join(path.posix.dirname(workspaceStore.getBidTemplateRelativePath()), '.tmp-validate', token);
+  const absDir = workspaceStore.resolveWorkspaceFilePath(relDir);
+  const outDocxRel = path.posix.join(relDir, 'scoped-template.docx');
+  const outFieldsRel = path.posix.join(relDir, 'scoped-fields.json');
+  const outFieldsAbs = workspaceStore.resolveWorkspaceFilePath(outFieldsRel);
+  fs.mkdirSync(absDir, { recursive: true });
+  try {
+    const applied = await applyTemplateClassification({
+      openXmlHelperService,
+      selections,
+      input: workspaceStore.getBidTemplateSourceRelativePath(),
+      output: outDocxRel,
+      fieldsOutput: outFieldsRel,
+      scopeChapterIds,
+      signal,
+    });
+    const definitions = JSON.parse(fs.readFileSync(outFieldsAbs, 'utf8'));
+    const layout = readLayout
+      ? await readTemplateLayout({ openXmlHelperService, input: outDocxRel, signal })
+      : null;
+    return {
+      definitions,
+      previewText: applied.previewText,
+      layout,
+    };
+  } finally {
+    fs.rmSync(absDir, { recursive: true, force: true });
+  }
+}
+
+// 一体化校验商务模版 { template, fill }（自动推导动态扩行 + C# 沙盒试写校验 + 填值完整性校验 + 渲染真实填后效果预览）。
+async function validateUnifiedBusinessFillContract({
+  rawContent,
+  sessionWorkspaceDir,
+  workspaceStore,
+  openXmlHelperService,
+  catalog,
+  targetNodeIds,
+  ruleId,
+  mode,
+  signal,
+}) {
+  let payload;
+  try {
+    payload = JSON.parse(String(rawContent || '').replace(/^\uFEFF/, '').trim());
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return { value: null, issues: [blockingIssue(FILL_OUTPUT_FILE, `${FILL_OUTPUT_FILE} 不是合法 JSON：${error.message}`)] };
+  }
+  if (!validateUnifiedFillSchema(payload)) {
+    return {
+      value: null,
+      issues: validateUnifiedFillSchema.errors.map(item => blockingIssue(
+        FILL_OUTPUT_FILE,
+        `${FILL_OUTPUT_FILE} 结构无效：${item.instancePath || '/'} ${item.message}`,
+        { path: item.instancePath || '/' },
+      )),
+    };
+  }
+
+  if ((payload.template.fields || []).some(f => f.fill_by === 'rule')) {
+    return {
+      value: null,
+      issues: [blockingIssue(FILL_OUTPUT_FILE, '商务模版填写任务中 template.fields[*].fill_by 只能是 "ai" 或 "manual"，禁止使用 "rule"')],
+    };
+  }
+
+  const scan = workspaceStore.readBidTemplateScan();
+  const { outline } = catalog.read('outline.tree');
+  const activeTemplateChapterIds = collectActiveBidTemplateChapterIds(scan, outline);
+  const scopedIds = Array.isArray(targetNodeIds) && targetNodeIds.length
+    ? targetNodeIds.filter(id => (scan.chapters || []).some(ch => ch.id === id))
+    : activeTemplateChapterIds.filter(id => !(scan.chapters || []).find(ch => ch.id === id)?.rule_page);
+  const slicedScan = sliceCandidates(scan, scopedIds);
+  const effectiveTemplate = inferTableExpansions(payload.template, payload.fill, slicedScan.candidates);
+
+  const hasGenerated = Array.isArray(payload.fill?.generated) && payload.fill.generated.length > 0;
+  let sandbox;
+  try {
+    sandbox = await runScopedTemplateSandbox({
+      workspaceStore,
+      openXmlHelperService,
+      selections: effectiveTemplate,
+      scopeChapterIds: scopedIds,
+      readLayout: hasGenerated,
+      signal,
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return {
+      value: null,
+      issues: [blockingIssue(FILL_OUTPUT_FILE, `template 槽位分类或动态扩行无法执行：${error.message || String(error)}`)],
+    };
+  }
+
+  const scanChapterMap = new Map((scan.chapters || []).map(ch => [ch.id, ch]));
+  const scopedSet = new Set(scopedIds);
+  const sandboxBlocks = sandbox.layout?.blocks || null;
+  const scopedChapters = (sandbox.definitions.chapters || [])
+    .filter(ch => scopedSet.has(ch.id))
+    .map(ch => ({
+      ...ch,
+      has_body_content: scanChapterMap.get(ch.id)?.has_body_content,
+      ...(sandboxBlocks ? { blocks: sandboxBlocks.filter(b => b.index >= ch.start_block && b.index < ch.end_block) } : {}),
+    }));
+  const tempScope = {
+    template: sandbox.definitions,
+    chapters: scopedChapters,
+    fields: sandbox.definitions.fields || [],
+  };
+  const units = buildFillUnits(tempScope.fields);
+  const imageIds = catalog.read('credentials.library').imageIds;
+  const runtimeFacts = catalog.read('runtime.facts');
+  const generatedIdPrefix = `g_${crypto.createHash('sha1').update(scopedIds.slice().sort().join(',')).digest('hex').slice(0, 6)}_`;
+
+  const fillReport = validateBusinessTemplateFillResult(
+    payload.fill,
+    units,
+    imageIds,
+    outline,
+    tempScope,
+    runtimeFacts,
+    {
+      outputFile: FILL_OUTPUT_FILE,
+      outlineInputFile: OUTLINE_INPUT_FILE,
+      fieldsInputFile: CHAPTER_CANDIDATES_INPUT_FILE,
+      generatedIdPrefix,
+      targetNodeIds: scopedIds,
+      ruleId,
+      mode,
+      activeTemplateChapterIds,
+    },
+  );
+
+  let filledPreviewText = '';
+  if (fillReport.value) {
+    filledPreviewText = renderFilledPreviewText({
+      previewText: sandbox.previewText,
+      fields: tempScope.fields,
+      entries: fillReport.value.entries,
+      generated: fillReport.value.generated,
+      outline,
+    });
+    if (sessionWorkspaceDir && fs.existsSync(sessionWorkspaceDir)) {
+      fs.writeFileSync(path.join(sessionWorkspaceDir, FILLED_PREVIEW_OUTPUT_FILE), filledPreviewText, 'utf8');
+    }
+  }
+
+  return {
+    value: fillReport.value
+      ? {
+          template: effectiveTemplate,
+          fill: payload.fill,
+          entries: fillReport.value.entries,
+          generated: fillReport.value.generated,
+          stats: fillReport.value.stats,
+          filledPreviewText,
+        }
+      : null,
+    issues: fillReport.issues,
+    filledPreviewText,
+    minimumGoal: fillReport.minimumGoal,
+  };
+}
+
+// 一体化校验规则和页码 { template, fill?, tables, unresolved }（C# 沙盒生成规则表规格 T1…Tn + 表外字段校验 + 行模型与页码引用校验）。
+async function validateUnifiedRulePageContract({
+  rawContent,
+  sessionWorkspaceDir,
+  workspaceStore,
+  openXmlHelperService,
+  catalog,
+  targetNodeIds,
+  signal,
+}) {
+  let payload;
+  try {
+    payload = JSON.parse(String(rawContent || '').replace(/^\uFEFF/, '').trim());
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return { value: null, issues: [blockingIssue(RULE_PAGE_OUTPUT_FILE, `${RULE_PAGE_OUTPUT_FILE} 不是合法 JSON：${error.message}`)] };
+  }
+  if (!validateRuleResultSchema(payload)) {
+    return {
+      value: null,
+      issues: validateRuleResultSchema.errors.map(item => blockingIssue(
+        RULE_PAGE_OUTPUT_FILE,
+        `${RULE_PAGE_OUTPUT_FILE} 结构无效：${item.instancePath || '/'} ${item.message}`,
+        { path: item.instancePath || '/' },
+      )),
+    };
+  }
+
+  const scan = workspaceStore.readBidTemplateScan();
+  const { outline } = catalog.read('outline.tree');
+  const analysis = catalog.read('tender.analysis');
+  const allRuleChapterIds = collectRulePageChapterIds(outline, scan);
+  const scopedIds = Array.isArray(targetNodeIds) && targetNodeIds.length
+    ? targetNodeIds.filter(id => allRuleChapterIds.includes(id))
+    : allRuleChapterIds;
+  const slicedScan = sliceCandidates(scan, scopedIds);
+  const effectiveFill = payload.fill || { values: [], rows: [], unresolved: [] };
+  const effectiveTemplate = inferTableExpansions(payload.template, effectiveFill, slicedScan.candidates);
+
+  let sandbox;
+  try {
+    sandbox = await runScopedTemplateSandbox({
+      workspaceStore,
+      openXmlHelperService,
+      selections: effectiveTemplate,
+      scopeChapterIds: scopedIds,
+      readLayout: true,
+      signal,
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return {
+      value: null,
+      issues: [blockingIssue(RULE_PAGE_OUTPUT_FILE, `template 槽位分类无法执行：${error.message || String(error)}`)],
+    };
+  }
+
+  const scopedSet = new Set(scopedIds);
+  const chaptersWithBlocks = (sandbox.definitions.chapters || [])
+    .filter(ch => scopedSet.has(ch.id))
+    .map(ch => ({
+      ...ch,
+      blocks: (sandbox.layout?.blocks || []).filter(b => b.index >= ch.start_block && b.index < ch.end_block),
+    }));
+  const tempScope = {
+    template: sandbox.definitions,
+    layout: sandbox.layout,
+    chapters: chaptersWithBlocks,
+    fields: sandbox.definitions.fields || [],
+  };
+
+  const issues = [];
+  const extraUnits = buildFillUnits(tempScope.fields);
+  if (extraUnits.length > 0 || (effectiveFill.values?.length || effectiveFill.rows?.length || effectiveFill.unresolved?.length)) {
+    const fillReport = validateBusinessTemplateFillResult(
+      effectiveFill,
+      extraUnits,
+      catalog.read('credentials.library').imageIds,
+      outline,
+      tempScope,
+      catalog.read('runtime.facts'),
+      {
+        outputFile: RULE_PAGE_OUTPUT_FILE,
+        outlineInputFile: OUTLINE_INPUT_FILE,
+        fieldsInputFile: CHAPTER_CANDIDATES_INPUT_FILE,
+        targetNodeIds: scopedIds,
+        ruleId: 'rule-page',
+      },
+    );
+    issues.push(...fillReport.issues);
+  }
+
+  const specs = collectRuleTableSpecs(tempScope, outline);
+  if (sessionWorkspaceDir && fs.existsSync(sessionWorkspaceDir)) {
+    fs.writeFileSync(
+      path.join(sessionWorkspaceDir, '识别出的规则表规格.json'),
+      `${JSON.stringify(buildTablesInput(specs, analysis.scoringReferences), null, 2)}\n`,
+      'utf8',
+    );
+  }
+  const ruleReport = validateRulePageResult(
+    { tables: payload.tables, unresolved: payload.unresolved },
+    specs,
+    outline,
+    {
+      outputFile: RULE_PAGE_OUTPUT_FILE,
+      tablesInputFile: '识别出的规则表规格.json',
+      outlineInputFile: OUTLINE_INPUT_FILE,
+    },
+  );
+  issues.push(...ruleReport.issues);
+  if (ruleReport.issues.length > 0 && specs.length > 0) {
+    const specHint = specs.map((s) => {
+      if (s.kind === 'new') return `${s.id}（${s.chapter}，kind=new 新建表：${s.name}）`;
+      const rowDesc = (s.rows || []).slice(0, 6).map(r => `第${r.row}行 cells=[${r.cells.map(c => c.label).join(', ')}] fill=[${r.cells.filter(c => c.fill).map(c => c.label).join(', ')}]`).join('；');
+      return `${s.id}（${s.chapter}，kind=list 共${s.rows.length}行：${rowDesc}）`;
+    }).join(' | ');
+    issues.push(blockingIssue(
+      RULE_PAGE_OUTPUT_FILE,
+      `当前 template 识别出的规则表规格如下（完整明细已写入工作区 识别出的规则表规格.json）：${specHint}`,
+    ));
+  }
+
+  const blocked = issues.some(i => i.severity === 'blocking');
+  // 按识别出的 specs 确定顺序重排并记录章内规则表序号，避免 AI 乱序提交（如 [T2, T1]）导致汇总时跨表串位。
+  const payloadTableById = new Map((payload.tables || []).map(t => [t.id, t]));
+  const chapterSpecCounters = new Map();
+  const rawTablesWithNode = [];
+  for (const spec of specs) {
+    const nodeId = spec.node_id || scopedIds[0] || null;
+    const chapterSpecIndex = chapterSpecCounters.get(nodeId) || 0;
+    chapterSpecCounters.set(nodeId, chapterSpecIndex + 1);
+    const matched = payloadTableById.get(spec.id);
+    if (!matched) continue;
+    rawTablesWithNode.push({
+      ...matched,
+      node_id: nodeId,
+      source_spec_id: spec.id,
+      chapter_spec_index: chapterSpecIndex,
+    });
+  }
+
+  return {
+    value: blocked || !ruleReport.value
+      ? null
+      : {
+          template: effectiveTemplate,
+          fill: effectiveFill,
+          tables: ruleReport.value.tables,
+          rawTables: rawTablesWithNode,
+          rawUnresolved: payload.unresolved || [],
+          stats: ruleReport.value.stats,
+        },
+    issues,
+    minimumGoal: ruleReport.minimumGoal,
+  };
 }
 
 // 核验会话工作区 .tool-invocations.json 中是否已包含全部必调工具成功调用凭证。
@@ -941,7 +698,7 @@ function verifyRequiredProducedFacts(sessionWorkspaceDir, requiredFacts = []) {
   return { facts, issues };
 }
 
-// 按业务契约类型预备挂载自检工具与阶段验收共用的业务校验器（支持按 targetNodeIds 精确限定章节切片范围）。
+// 按业务契约类型预备挂载自检工具与阶段验收共用的异步业务校验器。
 async function prepareBusinessValidationHandler({
   kind,
   catalog,
@@ -950,73 +707,43 @@ async function prepareBusinessValidationHandler({
   targetNodeIds = null,
   ruleId = null,
   mode = 'normal',
-  stageBag = {},
   signal,
 }) {
   if (kind === 'business-fill') {
-    const normalizedChapterIds = Array.isArray(targetNodeIds) && targetNodeIds.length ? targetNodeIds : null;
-    const scope = stageBag.businessScope || await loadBusinessFillScope({
-      workspaceStore,
-      openXmlHelperService,
-      chapterIds: normalizedChapterIds,
-      signal,
-    });
-    const units = stageBag.businessUnits || buildFillUnits(scope.fields);
-    stageBag.businessScope = scope;
-    stageBag.businessUnits = units;
-    const generatedIdPrefix = normalizedChapterIds
-      ? `g_${crypto.createHash('sha1').update(normalizedChapterIds.slice().sort().join(',')).digest('hex').slice(0, 6)}_`
-      : 'g';
-    const imageIds = catalog.read('credentials.library').imageIds;
-    const { outline } = catalog.read('outline.tree');
-    const runtimeFacts = catalog.read('runtime.facts');
-    const activeTemplateChapterIds = workspaceStore.hasBidTemplate?.()
-      ? collectActiveBidTemplateChapterIds(workspaceStore.readBidTemplateFields(), outline)
-      : [];
     return {
       outputFile: FILL_OUTPUT_FILE,
-      validate: content => checkBusinessTemplateFillResult(
-        content,
-        units,
-        imageIds,
-        outline,
-        scope,
-        runtimeFacts,
-        {
-          outputFile: FILL_OUTPUT_FILE,
-          outlineInputFile: OUTLINE_INPUT_FILE,
-          fieldsInputFile: FIELDS_INPUT_FILE,
-          generatedIdPrefix,
-          targetNodeIds: normalizedChapterIds,
-          ruleId,
-          mode,
-          activeTemplateChapterIds,
-        },
-      ),
+      validate: (content, sessionWorkspaceDir = '') => validateUnifiedBusinessFillContract({
+        rawContent: content,
+        sessionWorkspaceDir,
+        workspaceStore,
+        openXmlHelperService,
+        catalog,
+        targetNodeIds,
+        ruleId,
+        mode,
+        signal,
+      }),
     };
   }
   if (kind === 'rule-page') {
-    const { outline } = catalog.read('outline.tree');
-    const specs = stageBag.rulePageSpecs || collectRuleTableSpecs(
-      await loadBusinessFillScope({ workspaceStore, openXmlHelperService, signal }),
-      outline,
-    );
-    stageBag.rulePageSpecs = specs;
     return {
       outputFile: RULE_PAGE_OUTPUT_FILE,
-      validate: content => checkRulePageResult(
-        content,
-        specs,
-        outline,
-        { outputFile: RULE_PAGE_OUTPUT_FILE, tablesInputFile: TABLES_INPUT_FILE, outlineInputFile: OUTLINE_INPUT_FILE },
-      ),
+      validate: (content, sessionWorkspaceDir = '') => validateUnifiedRulePageContract({
+        rawContent: content,
+        sessionWorkspaceDir,
+        workspaceStore,
+        openXmlHelperService,
+        catalog,
+        targetNodeIds,
+        signal,
+      }),
     };
   }
   return null;
 }
 
-// 统一按规则声明的 businessValidationKind 分发执行业务专属契约核验（供空白 Agent 执行器统一调用）。
-function validateBusinessContract({
+// 统一按规则声明的 businessValidationKind 分发执行业务专属契约核验（支持异步 C# 沙盒校验）。
+async function validateBusinessContract({
   kind,
   parsedJsonSchemas = {},
   sessionWorkspaceDir,
@@ -1090,7 +817,7 @@ function validateBusinessContract({
   if ((kind === 'business-fill' || kind === 'rule-page') && businessHandler) {
     const outPath = path.join(sessionWorkspaceDir, businessHandler.outputFile);
     if (fs.existsSync(outPath) && fs.readFileSync(outPath, 'utf8').trim()) {
-      const report = businessHandler.validate(fs.readFileSync(outPath, 'utf8'));
+      const report = await businessHandler.validate(fs.readFileSync(outPath, 'utf8'), sessionWorkspaceDir);
       issues.push(...report.issues);
       if (report.value) value = report.value;
     }
@@ -1119,12 +846,12 @@ function validateBusinessContract({
   return { issues, value };
 }
 
-// 创建挂载给商务模版填空或规则页码会话的自检工具（不抛错以免误触发空转故障诊断）。
+// 创建挂载给商务模版填空或规则页码会话的自检工具（返回全部阻塞问题、统计摘要及真实填后效果预览文本）。
 function createAgentTool({ Type, sessionWorkspaceDir, getBusinessValidationHandler, recordInvocation }) {
   return {
     name: TOOL_ID,
     label: '校验商务填写或规则页码结果',
-    description: `使用与提交验收完全一致的业务规则校验当前工作区的结果 JSON（如 ${FILL_OUTPUT_FILE} 或 ${RULE_PAGE_OUTPUT_FILE}），返回全部阻塞问题、质量提示与统计摘要。`,
+    description: `使用与提交验收完全一致的 C# 沙盒与业务契约校验当前工作区的结果 JSON（${FILL_OUTPUT_FILE} 或 ${RULE_PAGE_OUTPUT_FILE}），自动写出并返回填值后真实效果预览（${FILLED_PREVIEW_OUTPUT_FILE}）。`,
     parameters: Type.Object({
       file_path: Type.Optional(Type.String({ description: '可选待校验文件路径，省略时自动按当前任务校验目标结果文件' })),
     }, { additionalProperties: false }),
@@ -1145,20 +872,28 @@ function createAgentTool({ Type, sessionWorkspaceDir, getBusinessValidationHandl
         };
         return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }], details: payload };
       }
-      const report = handler.validate(fs.readFileSync(targetPath, 'utf8'));
+      const report = await handler.validate(fs.readFileSync(targetPath, 'utf8'), sessionWorkspaceDir);
       const blocking = report.issues.filter(item => item.severity === 'blocking');
       const quality = report.issues.filter(item => item.severity !== 'blocking');
       const valid = Boolean(report.value) && blocking.length === 0 && quality.length === 0;
       recordInvocation?.(TOOL_ID, { file: targetFile, valid });
+      const previewText = report.filledPreviewText || '';
+      const inlinePreview = Boolean(previewText && previewText.length <= INLINE_FILLED_PREVIEW_MAX_CHARS);
       const payload = {
         valid,
         blocking_count: blocking.length,
         quality_count: quality.length,
         ...(report.value?.stats ? { stats: report.value.stats } : {}),
+        ...(previewText ? { filled_preview_path: FILLED_PREVIEW_OUTPUT_FILE } : {}),
+        ...(inlinePreview ? { filled_preview_text: previewText } : {}),
         issues: report.issues.map(item => ({ severity: item.severity, message: item.message })),
-        message: valid ? '校验全部通过，可直接结束任务。' : `发现 ${blocking.length} 项阻塞问题、${quality.length} 项质量提示，请按 issues 修正。`,
+        message: valid
+          ? (previewText
+              ? `硬契约校验全部通过，已生成 ${FILLED_PREVIEW_OUTPUT_FILE}${inlinePreview ? '（已在 filled_preview_text 中返回全文）' : ''}，请核对填值后效果无误后结束。`
+              : '校验全部通过，可直接结束任务。')
+          : `发现 ${blocking.length} 项阻塞问题、${quality.length} 项质量提示，请按 issues 修正。`,
       };
-      return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }], details: payload };
+      return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }], details: { ...payload, filled_preview_text: undefined } };
     },
   };
 }
@@ -1168,16 +903,25 @@ module.exports = {
   FILL_OUTPUT_FILE,
   RULE_PAGE_OUTPUT_FILE,
   OUTLINE_INPUT_FILE,
+  CHAPTER_TEXT_INPUT_FILE,
+  CHAPTER_CANDIDATES_INPUT_FILE,
+  BUSINESS_SUMMARY_INPUT_FILE,
+  FILLED_PREVIEW_OUTPUT_FILE,
   FIELDS_INPUT_FILE,
   TABLES_INPUT_FILE,
+  TEMPLATE_SLOT_DECISION_SCHEMA,
+  BUSINESS_FILL_DECISION_SCHEMA,
   BUSINESS_TEMPLATE_FILL_JSON_SCHEMA,
   RULE_PAGE_RESULT_SCHEMA,
+  buildUnifiedSlotClassificationGuide,
   parseFillResult,
   readGeneratedTemplates,
   validateBusinessTemplateFillResult,
   checkBusinessTemplateFillResult,
   validateRulePageResult,
   checkRulePageResult,
+  validateUnifiedBusinessFillContract,
+  validateUnifiedRulePageContract,
   assertOriginalRestorationSchema,
   validateOriginalRestoration,
   verifyMustInvokeTools,

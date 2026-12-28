@@ -33,7 +33,7 @@ function inspectBidTemplate(workspaceStore) {
     || !workspaceStore.listTenderSourceDocxRelativePaths().length) {
     return result;
   }
-  const chapters = new Map((workspaceStore.hasBidTemplate() ? workspaceStore.readBidTemplateFields().chapters || [] : [])
+  const chapters = new Map((workspaceStore.hasBidTemplate() ? workspaceStore.readBidTemplateChapterMetadata().chapters || [] : [])
     .filter((chapter) => chapter.id)
     .map((chapter) => [chapter.id, chapter]));
   const leaves = new Map(collectOutlineLeaves(plan.outlineData.outline)
@@ -100,7 +100,7 @@ async function runBidTemplateExtractionTask({ agentService, aiService, workspace
     technicalPlanPatch: {
       bidTemplateExists,
       bidTemplateChapterIds: bidTemplateExists
-        ? collectActiveBidTemplateChapterIds(workspaceStore.readBidTemplateFields(), latestOutline)
+        ? collectActiveBidTemplateChapterIds(workspaceStore.readBidTemplateChapterMetadata(), latestOutline)
         : [],
       contentGenerationRuntime: workspaceStore.readContentGenerationRuntime(),
     },

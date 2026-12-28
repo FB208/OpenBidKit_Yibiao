@@ -24,6 +24,9 @@ const TITLE_CHECK_UNIT_COUNT = 6;
 const EXCERPT_CHARS = 60;
 const BUSINESS_DEFAULT_CONTENT_MODES = new Set([
   'template-fill',
+  'bid-letter',
+  'policy-declaration',
+  'product-config-list',
   'priced-boq',
   'bid-opening-summary',
   'itemized-pricing',
@@ -32,14 +35,20 @@ const BUSINESS_DEFAULT_CONTENT_MODES = new Set([
   'directory-generate',
   'manual-fill',
 ]);
+// 投标书/投标函的判断口径：生成和调整目录提示词共用。
+const BID_LETTER_RULE = '“投标书/投标函”（content_mode=bid-letter）指投标人向采购人或代理机构正式提交投标报价、工期/交货期、投标有效期及法定响应承诺的独立函件章节（如投标书、投标函、响应函、报价函、磋商响应函等，含其附带的投标函附录），不要归为 template-fill 或 bid-opening-summary。';
+// 政策类声明函的判断口径：生成和调整目录提示词共用。
+const POLICY_DECLARATION_RULE = '“政策类声明函”（content_mode=policy-declaration）指政府采购政策扶持类的企业性质与规模专项声明或证明章节，专门涵盖中小企业声明函（中小微企业声明函）、残疾人福利性单位声明函、监狱企业证明文件/声明函（含三者独立成节或合并在同一叶子节点的情形），不要归为 template-fill。无重大违法记录声明、非联合体投标声明、履约承诺函、保密承诺书等常规资格与商务声明仍归为 template-fill。';
+// 投标产品配置清单的判断口径：生成和调整目录提示词共用。
+const PRODUCT_CONFIG_LIST_RULE = '“投标产品配置清单”（content_mode=product-config-list）指不含单价与合价金额分解、专门填列所投货物/设备名称、品牌、规格型号、制造商/产地、数量、单位及详细技术配置参数的清单章节（如投标产品配置清单、货物技术参数及配置详单、主要设备材料配置表、供货范围及设备清单等，不论招标文件提供固定表头还是要求自拟），不要归为 template-fill 或 itemized-pricing。含单价、合价报价分解的明细表归为 itemized-pricing。';
 // 已标价工程量清单的判断口径：生成和调整目录提示词共用。
 const PRICED_BOQ_RULE = '“已标价工程量清单”（content_mode=priced-boq）指建设工程响应文件中承载分部分项工程和单价/总价措施项目清单与计价表、其他项目、规费税金及投标报价汇总表的工程造价清单章节（如已标价的工程量清单、已标价工程量清单、工程预算书、工程量清单计价表等，含原文中仅给出《投标总价》扉页或《已标价工程量清单》填表须知而要求投标人附入造价清单表的章节，统一作为一个 priced-boq 叶子节点，不要归为 manual-fill 或 template-fill）。';
 // 开标一览表的判断口径：生成和调整目录提示词共用。
-const BID_OPENING_SUMMARY_RULE = '“开标一览表”（content_mode=bid-opening-summary）指非工程量清单计价模式下的唱标与总价汇总章节（如开标一览表、报价一览表、唱标表、投标报价汇总表等，包括仅汇总填报总价/交货期/质保期的汇总式开标一览表，也包括列出货物名称、品牌型号、数量及分项总价的明细式开标一览表），不要归为 template-fill。独立的投标函/投标书/响应函正文仍归为 template-fill。';
+const BID_OPENING_SUMMARY_RULE = '“开标一览表”（content_mode=bid-opening-summary）指非工程量清单计价模式下的唱标与总价汇总章节（如开标一览表、报价一览表、唱标表、投标报价汇总表等，包括仅汇总填报总价/交货期/质保期的汇总式开标一览表，也包括列出货物名称、品牌型号、数量及分项总价的明细式开标一览表），不要归为 template-fill。独立的投标函/投标书/响应函正文归为 bid-letter。';
 // 开标分项一览表的判断口径：生成和调整目录提示词共用。
-const ITEMIZED_PRICING_RULE = '“开标分项一览表”（content_mode=itemized-pricing）指货物、信息化集成或服务类响应文件中对投标总价进行逐项单价与合价分解的明细报价章节（如开标分项一览表、分项报价表、分项报价明细表、报价明细表、服务费用测算明细表等，含招标文件提供固定表头或要求格式自拟的分项报价表），不要归为 template-fill 或 manual-fill。不涉及单价合价分解的纯设备技术配置表（如投标产品配置清单）归为 template-fill，政府采购节能环保产品清单归为 energy-eco-list。';
+const ITEMIZED_PRICING_RULE = '“开标分项一览表”（content_mode=itemized-pricing）指货物、信息化集成或服务类响应文件中对投标总价进行逐项单价与合价分解的明细报价章节（如开标分项一览表、分项报价表、分项报价明细表、报价明细表、服务费用测算明细表等，含招标文件提供固定表头或要求格式自拟的分项报价表），不要归为 template-fill 或 manual-fill。不涉及单价合价分解的纯设备技术配置表（如投标产品配置清单）归为 product-config-list，政府采购节能环保产品清单归为 energy-eco-list。';
 // 节能环保清单的判断口径：生成和调整目录提示词共用。
-const ENERGY_ECO_LIST_RULE = '“节能环保清单”（content_mode=energy-eco-list）指政府采购响应文件中申报节能产品、环境标志产品（环保产品）认证证书编号、获证产品金额及占投标总价比重的政策优惠明细章节（如节能环保清单、节能环保产品明细表、节能产品及环境标志产品清单、政府采购节能环保产品汇总表等，不论招标文件提供固定样表还是仅列标题要求自拟，均归为 energy-eco-list，不要归为 template-fill 或 itemized-pricing）。中小企业声明函、残疾人福利性单位声明函、监狱企业证明仍归为 template-fill。';
+const ENERGY_ECO_LIST_RULE = '“节能环保清单”（content_mode=energy-eco-list）指政府采购响应文件中申报节能产品、环境标志产品（环保产品）认证证书编号、获证产品金额及占投标总价比重的政策优惠明细章节（如节能环保清单、节能环保产品明细表、节能产品及环境标志产品清单、政府采购节能环保产品汇总表等，不论招标文件提供固定样表还是仅列标题要求自拟，均归为 energy-eco-list，不要归为 template-fill 或 itemized-pricing）。中小企业声明函、残疾人福利性单位声明函、监狱企业证明归为 policy-declaration。';
 // 工程附表的判断口径：生成和调整目录提示词共用。
 const ENGINEERING_APPENDIX_RULE = '“工程附表”（content_mode=engineering-appendix）指附属于施工组织设计或技术实施部分的工程施工图表、资源计划表与工程图纸条目（如拟投入本工程的主要施工设备表、拟配备的试验和检测仪器设备表、劳动力计划表、计划开竣工日期和施工进度网络图或横道图/施工总体计划表、工程管理曲线/S曲线图、分项工程进度率计划斜率图、分项工程生产率和施工周期表、施工总平面图/临时设施布置图、临时用地表、主要材料或周转材料进场计划表、外供水电需求计划表等；不论原文有几张表、使用“附表X”还是独立标题，每个独立附表条目拆为单独的 engineering-appendix 叶子节点）。企业过往业绩表、项目管理机构及人员简历表、资格审查表、报价清单表等商务资信与报价表单不属于工程附表。';
 // 投标文件目录的判断口径，生成和调整目录的提示词共用。
@@ -47,9 +56,9 @@ const DIRECTORY_GENERATE_RULE = '“目录生成”（content_mode=directory-gen
 // 规则和页码的判断口径：按招标文件逐项列出、每行对应一条要求或评分项的表格，并标明应答依据（rule_basis）；生成和调整目录的提示词共用。
 const RULE_PAGE_RULE = '“规则和页码”（content_mode=rule-page）指每一行对应招标文件一条评审标准或技术/商务条款要求、需逐条应答或标注页码的表格，如评分因素页码检索表、商务或技术要求点对点应答表、偏离表，不论是否标注本投标文件页码；唱标汇总类的开标一览表/报价一览表用 bid-opening-summary，逐项填报产品/服务单价合价的开标分项一览表/分项报价明细表用 itemized-pricing，建设工程类的已标价工程量清单用 priced-boq。rule-page 叶子必须填写 rule_basis，表示这张表应答的部分：应答技术要求或技术评分项的填 technical，应答商务要求或商务评分项的填 business，同时涵盖技术和商务的（如列出全部评分项的页码检索表、技术商务合在一起的偏离表）填 both；其他叶子不填写 rule_basis。';
 // 通用模板填写与人工填写的边界口径：含仅给出章节标题的证照/报告/证明/补充资料章节均归入 template-fill；生成和调整目录提示词共用。
-const TEMPLATE_FILL_RULE = '“通用模板填写”（content_mode=template-fill）涵盖全部商务、资格审查与资信证明条目：既包括有固定表单格式的投标函/投标书/响应函、法定代表人身份证明、授权委托书、承诺书、声明函、人员简历表、业绩表、产品配置表，也包括招标文件仅给出章节标题（无预印表格或填空句）、要求投标人附上证照/财务状况报告/纳税与社保证明/信用记录/资质认证/检测报告等扫描件或自行出具商务声明承诺、补充证明材料的章节（由商务模版流程自动从企业资信库匹配图片或生成正文，缺失时保留标准待填写占位），不得因原文只有标题无预印表单而归为 manual-fill。“人工填写”（content_mode=manual-fill）仅用于既非技术方案正文、也无法通过企业资信库图文或商务表单编制的外部独立非标交付物（如须由外部专业软件导出的独立 CAD 图纸册、实物样品或光盘介质提交确认单等）。';
-// 统一 10 项叶子分类规则，生成与调整目录提示词共用。
-const LEAF_CATEGORY_RULE = `每个最终叶子节点必须填写 content_mode（共 10 类），父节点只包含 children，不得包含 content_mode：需要投标人自行编写的技术方案正文、实施方案及无法归入其他特定专项分类的条目统一填 ai-generate（通用AI生成）；常规商务、资格审查与资信证明材料（含固定表单及原文仅给标题要求附证照/报告/纳税社保证明/业绩人员证明/其他资料的章节）填 template-fill（通用模板填写）；建设工程类的已标价工程量清单、工程预算书、工程量清单计价表章节填 priced-boq（已标价工程量清单）；货物/信息化/服务类的开标一览表、报价一览表、唱标表填 bid-opening-summary（开标一览表）；货物/信息化/服务类的开标分项一览表、分项报价表、分项报价明细表、报价明细表填 itemized-pricing（开标分项一览表）；政府采购节能产品、环境标志产品（节能环保清单/明细表）章节填 energy-eco-list（节能环保清单）；工程施工附表与工程图纸条目填 engineering-appendix（工程附表）；按招标文件评审标准或技术/商务条款逐条列出的页码检索/点对点应答/偏离表填 rule-page（规则和页码）；投标文件自身的目录页填 directory-generate（目录生成）；无法通过资信库图文或商务表单编制的外部独立非标交付物填 manual-fill（人工填写）。${TEMPLATE_FILL_RULE}${PRICED_BOQ_RULE}${BID_OPENING_SUMMARY_RULE}${ITEMIZED_PRICING_RULE}${ENERGY_ECO_LIST_RULE}${ENGINEERING_APPENDIX_RULE}${DIRECTORY_GENERATE_RULE}${RULE_PAGE_RULE}`;
+const TEMPLATE_FILL_RULE = '“通用模板填写”（content_mode=template-fill）涵盖除专项分类外的常规商务、资格审查与资信证明条目：既包括有固定表单格式的投标文件封面、法定代表人身份证明、授权委托书、普通资格声明（如无重大违法记录声明、非联合体声明）、承诺书、人员简历表、业绩表，也包括招标文件仅给出章节标题（无预印表格或填空句）、要求投标人附上证照/财务状况报告/纳税与社保证明/信用记录/资质认证/检测报告等扫描件或自行出具商务承诺、补充证明材料的章节（由商务模版流程自动从企业资信库匹配图片或生成正文，缺失时保留标准待填写占位），不得因原文只有标题无预印表单而归为 manual-fill。“人工填写”（content_mode=manual-fill）仅用于既非技术方案正文、也无法通过企业资信库图文或商务表单编制的外部独立非标交付物（如须由外部专业软件导出的独立 CAD 图纸册、实物样品或光盘介质提交确认单等）。';
+// 统一 13 项叶子分类规则，生成与调整目录提示词共用。
+const LEAF_CATEGORY_RULE = `每个最终叶子节点必须填写 content_mode（共 13 类），父节点只包含 children，不得包含 content_mode：需要投标人自行编写的技术方案正文、实施方案及无法归入其他特定专项分类的条目统一填 ai-generate（通用AI生成）；常规商务、资格审查与资信证明材料（含封面、授权书、普通声明承诺、业绩人员表及原文仅给标题要求附证照/报告/纳税社保证明/其他资料的章节）填 template-fill（通用模板填写）；独立的投标书、投标函、响应函、报价函章节填 bid-letter（投标书/投标函）；政府采购中小企业声明函、残疾人福利性单位声明函、监狱企业证明/声明函章节填 policy-declaration（政策类声明函）；不含单价合价分解的所投货物/设备技术配置与规格型号清单填 product-config-list（投标产品配置清单）；建设工程类的已标价工程量清单、工程预算书、工程量清单计价表章节填 priced-boq（已标价工程量清单）；货物/信息化/服务类的开标一览表、报价一览表、唱标表填 bid-opening-summary（开标一览表）；货物/信息化/服务类的开标分项一览表、分项报价表、分项报价明细表、报价明细表填 itemized-pricing（开标分项一览表）；政府采购节能产品、环境标志产品（节能环保清单/明细表）章节填 energy-eco-list（节能环保清单）；工程施工附表与工程图纸条目填 engineering-appendix（工程附表）；按招标文件评审标准或技术/商务条款逐条列出的页码检索/点对点应答/偏离表填 rule-page（规则和页码）；投标文件自身的目录页填 directory-generate（目录生成）；无法通过资信库图文或商务表单编制的外部独立非标交付物填 manual-fill（人工填写）。${TEMPLATE_FILL_RULE}${BID_LETTER_RULE}${POLICY_DECLARATION_RULE}${PRODUCT_CONFIG_LIST_RULE}${PRICED_BOQ_RULE}${BID_OPENING_SUMMARY_RULE}${ITEMIZED_PRICING_RULE}${ENERGY_ECO_LIST_RULE}${ENGINEERING_APPENDIX_RULE}${DIRECTORY_GENERATE_RULE}${RULE_PAGE_RULE}`;
 
 function normalizeSourcePath(value) {
   return String(value || '').trim().replace(/\\/g, '/');

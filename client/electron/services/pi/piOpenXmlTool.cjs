@@ -143,6 +143,20 @@ const TEMPLATE_FIELD_CLASSIFICATION_SCHEMA = {
         },
       },
     },
+    // 列表表格动态扩行：以 template_row 为克隆样板将连续数据行扩展至 row_count 行。
+    table_expansions: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['table_id', 'template_row', 'row_count'],
+        additionalProperties: false,
+        properties: {
+          table_id: { type: 'string', minLength: 1 },
+          template_row: { type: 'integer', minimum: 1 },
+          row_count: { type: 'integer', minimum: 1 },
+        },
+      },
+    },
     // 分组分类时发现抽章边界错误（候选明显属于未选的表单或后续附件）：写明章节和问题，由程序修正边界后重新分类。
     boundary_issues: {
       type: 'array',
@@ -341,6 +355,9 @@ function expandClassification(selections) {
     removals: normalizeRemovals(selections.removals),
     headings: normalizeHeadings(selections.headings),
     repeats: normalizeRepeats(selections.repeats),
+    ...(Array.isArray(selections.table_expansions) && selections.table_expansions.length
+      ? { table_expansions: normalizeTableExpansions(selections.table_expansions) }
+      : {}),
   };
 }
 
@@ -717,6 +734,15 @@ function normalizeRepeats(repeats) {
       from: String(entry?.from || '').trim(),
       ...(typeof entry?.to === 'string' && entry.to.trim() ? { to: entry.to.trim() } : {}),
     })),
+  }));
+}
+
+// 规范化列表表格动态扩行参数。
+function normalizeTableExpansions(expansions) {
+  return (Array.isArray(expansions) ? expansions : []).map((item) => ({
+    table_id: String(item?.table_id || '').trim(),
+    template_row: Math.floor(Number(item?.template_row)),
+    row_count: Math.floor(Number(item?.row_count)),
   }));
 }
 

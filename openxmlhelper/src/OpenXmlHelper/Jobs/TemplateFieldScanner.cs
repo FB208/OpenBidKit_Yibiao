@@ -59,6 +59,9 @@ static class TemplateFieldScanner
     static readonly Regex SentenceLikePattern = new(
         @"我公司|本公司|见第|投标文件|[。；;！？!?：:]",
         PatternOptions);
+    static readonly Regex StandaloneAttachmentLabelPattern = new(
+        @"^(?:附件|附表|格式)\s*[一二三四五六七八九十百千0-9]+(?:[-—.．][0-9]+)?[：:、.]?$",
+        PatternOptions);
 
     public static TemplateFieldCandidateFile Scan(
         WordprocessingDocument document,
@@ -120,8 +123,64 @@ static class TemplateFieldScanner
 
         BuildStructureContexts(result);
         result.Paragraphs = state.Paragraphs;
-        result.Chapters = chapters;
+        result.ChapterRanges = chapters;
+        result.Chapters = BuildScannedChapterSummaries(blocks, result);
         return result;
+    }
+
+    /// <summary>汇总各抽章范围的默认标题段、表格存在性、候选数与实质正文段落数，客观标出纯标题空壳章。</summary>
+    static List<TemplateScannedChapterSummary> BuildScannedChapterSummaries(
+        IReadOnlyList<OpenXmlElement> blocks,
+        TemplateFieldCandidateFile scan)
+    {
+        var summaries = new List<TemplateScannedChapterSummary>(scan.ChapterRanges.Count);
+        foreach (var chapter in scan.ChapterRanges)
+        {
+            var defaultHeading = TemplateHeadings.FindDefault(scan, chapter, []);
+            var hasTable = false;
+            var end = Math.Min(chapter.EndBlock, blocks.Count);
+            for (var index = chapter.StartBlock; index < end; index += 1)
+            {
+                if (blocks[index] is Wp.Table || blocks[index].Descendants<Wp.Table>().Any())
+                {
+                    hasTable = true;
+                    break;
+                }
+            }
+            var candidateCount = scan.Candidates.Count(item => ReferenceEquals(item.Chapter, chapter));
+            var bodyParagraphCount = scan.Paragraphs.Count(entry =>
+                ReferenceEquals(entry.Chapter, chapter)
+                && !ReferenceEquals(entry, defaultHeading)
+                && IsSubstantiveBodyParagraph(entry, defaultHeading));
+            summaries.Add(new TemplateScannedChapterSummary
+            {
+                Id = chapter.Id,
+                Title = chapter.Title,
+                AutoFill = chapter.AutoFill,
+                RulePage = chapter.RulePage,
+                StartBlock = chapter.StartBlock,
+                EndBlock = chapter.EndBlock,
+                DefaultHeadingLocator = defaultHeading?.Locator,
+                HasTable = hasTable,
+                CandidateCount = candidateCount,
+                BodyParagraphCount = bodyParagraphCount,
+                HasBodyContent = hasTable || candidateCount > 0 || bodyParagraphCount > 0,
+            });
+        }
+        return summaries;
+    }
+
+    /// <summary>判断除标题段外的段落是否为实质表单正文（排除章首独立附件号引子）。</summary>
+    static bool IsSubstantiveBodyParagraph(TemplateParagraphEntry entry, TemplateParagraphEntry? defaultHeading)
+    {
+        var normalized = WordWorkspace.Normalize(entry.Text);
+        if (normalized.Length == 0) return false;
+        if (StandaloneAttachmentLabelPattern.IsMatch(normalized)
+            && (defaultHeading is null || entry.OrderKey <= defaultHeading.OrderKey))
+        {
+            return false;
+        }
+        return true;
     }
 
     /// <summary>一次扫描的累积状态：已用的候选 id 和遍历到的段落。</summary>

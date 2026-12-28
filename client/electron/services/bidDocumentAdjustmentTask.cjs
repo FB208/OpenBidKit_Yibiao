@@ -16,7 +16,7 @@ async function runBidDocumentAdjustmentTask({ app, agentService, aiService, work
   const runSignal = AbortSignal.any([signal, controller.signal]);
   let task = checkpointTask({ stats: { adjustment: { origin: payload.origin, requirement: payload.requirement, section_ids: payload.sectionIds,
     failure_id: payload.failureId, export_options: payload.exportOptions, phase: 'preparing' } }, logs: ['正在准备投标文件 AI 调整'] }).task;
-  if (workspaceStore.hasBidTemplate()) workspaceStore.ensureBidTemplateBlank();
+  if (workspaceStore.hasAssembledBidTemplate?.()) workspaceStore.ensureBidTemplateBlank();
   const context = await buildAdjustmentContext({ app, workspaceStore, agentService });
   if (!context.plan.outlineData?.outline?.length) throw new Error('当前没有可调整的投标文件');
   const previous = agentService.loadPersistentTask(BID_DOCUMENT_ADJUSTMENT_KEY);

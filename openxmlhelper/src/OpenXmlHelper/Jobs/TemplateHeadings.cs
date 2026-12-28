@@ -26,7 +26,7 @@ static class TemplateHeadings
     {
         var errors = new List<string>();
         var specified = new Dictionary<string, TemplateHeading>(StringComparer.Ordinal);
-        var chapterIds = scan.Chapters.Select(item => item.Id ?? "").ToHashSet(StringComparer.Ordinal);
+        var chapterIds = scan.ChapterRanges.Select(item => item.Id ?? "").ToHashSet(StringComparer.Ordinal);
         foreach (var heading in headings ?? [])
         {
             var id = (heading.ChapterId ?? "").Trim();
@@ -37,7 +37,7 @@ static class TemplateHeadings
         foreach (var entry in scan.Paragraphs) entries.TryAdd(entry.Locator, entry);
 
         var result = new List<TemplateParagraphEntry?>();
-        foreach (var chapter in scan.Chapters)
+        foreach (var chapter in scan.ChapterRanges)
         {
             if (chapter.Id is null || !specified.TryGetValue(chapter.Id, out var heading))
             {

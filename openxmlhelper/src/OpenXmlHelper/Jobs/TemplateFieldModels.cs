@@ -12,13 +12,43 @@ sealed class TemplateFieldCandidateFile
     [JsonPropertyName("default_suggested_fill_by")]
     public string DefaultSuggestedFillBy { get; set; } = "ai";
     public List<TemplateFieldStructureContext> Contexts { get; set; } = [];
+    [JsonPropertyName("chapters")]
+    public List<TemplateScannedChapterSummary> Chapters { get; set; } = [];
     public List<TemplateFieldCandidate> Candidates { get; set; } = [];
     /// <summary>扫描遍历到的全部段落，供生成模版正文和解析 Agent 补充的位置，不写入候选文件。</summary>
     [JsonIgnore]
     public List<TemplateParagraphEntry> Paragraphs { get; set; } = [];
     /// <summary>扫描所用的章节范围（与候选、段落的 Chapter 为同一批对象），按章节顺序。</summary>
     [JsonIgnore]
-    public List<TemplateChapterRange> Chapters { get; set; } = [];
+    public List<TemplateChapterRange> ChapterRanges { get; set; } = [];
+}
+
+/// <summary>预扫描输出的章节结构摘要，供客户端在未植入字段控件前直接判定章节是否含实质表单正文。</summary>
+sealed class TemplateScannedChapterSummary
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Id { get; set; }
+    public string Title { get; set; } = "";
+    [JsonPropertyName("auto_fill")]
+    public bool AutoFill { get; set; } = true;
+    [JsonPropertyName("rule_page")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? RulePage { get; set; }
+    [JsonPropertyName("start_block")]
+    public int StartBlock { get; set; }
+    [JsonPropertyName("end_block")]
+    public int EndBlock { get; set; }
+    [JsonPropertyName("default_heading_locator")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DefaultHeadingLocator { get; set; }
+    [JsonPropertyName("has_table")]
+    public bool HasTable { get; set; }
+    [JsonPropertyName("candidate_count")]
+    public int CandidateCount { get; set; }
+    [JsonPropertyName("body_paragraph_count")]
+    public int BodyParagraphCount { get; set; }
+    [JsonPropertyName("has_body_content")]
+    public bool HasBodyContent { get; set; }
 }
 
 /// <summary>扫描遍历到的一个段落；定位号由内部位置路径压缩而来，同一份源模版每次扫描都相同。</summary>
@@ -401,12 +431,26 @@ sealed class ApplyTemplateFieldsRequest
     public List<TemplateHeading> Headings { get; set; } = [];
     /// <summary>Agent 标出的可重复条目（按实际条数填写，未用的条目导出时删除）。</summary>
     public List<TemplateRepeat> Repeats { get; set; } = [];
+    /// <summary>按实际填报数据行数对列表表格样板行做动态扩行。</summary>
+    [JsonPropertyName("table_expansions")]
+    public List<TemplateTableExpansion> TableExpansions { get; set; } = [];
     /// <summary>
     /// 按章节分组分类时只校验和预览这些章节（目录 id）：只要求其中的候选全部归类，分类和补充位置、去掉的原文、标题段、条目都须在这些章节内，
     /// 效果正文只写这些章节。产物由调用方写到临时位置；未提供时按全文处理。
     /// </summary>
     [JsonPropertyName("scope_chapter_ids")]
     public List<string>? ScopeChapterIds { get; set; }
+}
+
+/// <summary>列表表格动态扩行规格：以 template_row 为克隆样板扩展至从该行起共 row_count 行数据行。</summary>
+sealed class TemplateTableExpansion
+{
+    [JsonPropertyName("table_id")]
+    public string TableId { get; set; } = "";
+    [JsonPropertyName("template_row")]
+    public int TemplateRow { get; set; }
+    [JsonPropertyName("row_count")]
+    public int RowCount { get; set; }
 }
 
 /// <summary>一组可重复条目：entries 按顺序给出各条的段落范围，from 至 to（省略时同 from）为同一父元素下的段落。</summary>

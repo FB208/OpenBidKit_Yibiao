@@ -86,8 +86,11 @@ async function scanFile(name, body, chapters) {
   samples.buildDocx(planDir, `${name}.docx`, body);
   fs.writeFileSync(path.join(planDir, `${name}.chapters.json`), JSON.stringify({ version: 1, chapters }), 'utf8');
   const result = await service.runJob({ action: 'scan-template-fields', request: { input: `technical-plan/${name}.docx` }, timeoutMs: 60000 });
+  const parsed = JSON.parse(fs.readFileSync(path.join(result.jobDir, 'template-field-candidates.json'), 'utf8'));
   return {
-    candidates: JSON.parse(fs.readFileSync(path.join(result.jobDir, 'template-field-candidates.json'), 'utf8')).candidates,
+    candidates: parsed.candidates,
+    chapters: parsed.chapters || [],
+    contexts: parsed.contexts || [],
     text: fs.readFileSync(path.join(result.jobDir, 'template-text.txt'), 'utf8'),
   };
 }
@@ -1329,23 +1332,24 @@ test('分组校验：候选带章节 id；按 scope_chapter_ids 只要求本组�
   assert.match(await failure({ scope_chapter_ids: ['s9'] }), /scope_chapter_ids 无效/);
 });
 
-test('分组提取走通（假 Agent）：程序抽章扫描、按章节分组并发、各组按范围确认、合并时改名冲突、统稿清单校验失败后修正、程序全文写入；并发上限为 1 时由一个 Agent 写入', async () => {
+test('模版纯抽章与预扫描走通：带 source 零 Agent 直接抽章扫描落盘、缺 source 时调用抽章定位 Agent 一次并落盘预扫描结果；超长分组预览自动裁剪', async () => {
   const { createPiOpenXmlTool } = require('../electron/services/pi/piOpenXmlTool.cjs');
   const { runTemplateExtractionTask } = require('../electron/services/templateExtractionTask.cjs');
   const blanks = (label, count) => Array.from({ length: count }, (_, index) => para(`${label}${index + 1}：____`));
-  // 原件三章：前两章各 20 个空位，第三章 2 个，按候选数分成两组。
   samples.buildDocx(planDir, 'flow-tender.docx', [
-    para('投标书', '<w:pStyle w:val="1"/>'), para('投标人名称：____'), ...blanks('事项', 19),
-    para('授权书', '<w:pStyle w:val="1"/>'), para('投标人名称：____'), ...blanks('条款', 19),
-    para('承诺书', '<w:pStyle w:val="1"/>'), para('投标人名称：____'), para('日期：____'),
+    para('投标书', '<w:pStyle w:val="1"/>'), para('投标人名称：____'), ...blanks('事项', 5),
+    para('授权书', '<w:pStyle w:val="1"/>'), para('投标人名称：____'), ...blanks('条款', 5),
+    para('空壳章', '<w:pStyle w:val="1"/>'),
     sectPr(),
   ].join(''));
   const items = [
-    { id: 'f1', title: '投标书', path: '投标书', auto_fill: true, source: { start: 0, end: 21 } },
-    { id: 'f2', title: '授权书', path: '授权书', auto_fill: true, source: { start: 21, end: 42 } },
-    { id: 'f3', title: '承诺书', path: '承诺书', auto_fill: true, source: { start: 42, end: 45 } },
+    { id: 'f1', title: '投标书', path: '投标书', auto_fill: true, source: { start: 0, end: 7 } },
+    { id: 'f2', title: '授权书', path: '授权书', auto_fill: true, source: { start: 7, end: 14 } },
+    { id: 'f3', title: '空壳章', path: '空壳章', auto_fill: true, source: { start: 14, end: 15 } },
   ];
   const planFile = (name) => path.join(planDir, name);
+  let savedScan = null;
+  let savedText = '';
   const store = {
     listTenderSourceDocxRelativePaths: () => ['technical-plan/flow-tender.docx'],
     resolveTenderSourceDocxPath: () => ['technical-plan/flow-tender.docx'],
@@ -1356,234 +1360,66 @@ test('分组提取走通（假 Agent）：程序抽章扫描、按章节分组�
     getBidTemplateRelativePath: () => 'technical-plan/flow-template.docx',
     getBidTemplateFieldsPath: () => planFile('flow-fields.json'),
     getBidTemplateFieldsRelativePath: () => 'technical-plan/flow-fields.json',
-    hasBidTemplate: () => fs.existsSync(planFile('flow-template.docx')) && fs.existsSync(planFile('flow-fields.json')),
+    writeBidTemplateScan: (scanPayload) => { savedScan = scanPayload; },
+    writeBidTemplateText: (txt) => { savedText = txt; },
+    hasBidTemplate: () => fs.existsSync(planFile('flow-source.docx')) && Boolean(savedScan),
     clearBidTemplate: () => {
+      savedScan = null;
+      savedText = '';
       for (const name of ['flow-source.docx', 'flow-source.chapters.json', 'flow-template.docx', 'flow-fields.json']) fs.rmSync(planFile(name), { force: true });
     },
   };
-  // 假 Agent：按原句标签命名，第二组的“投标人名称”主体不同以制造跨组冲突；应用并确认后按业务校验返回结果。
+
+  // 1. 全部条目带 source 时：零 Agent 调用，纯程序抽章 + 预扫描直接完成
+  const agentCalls = [];
   const Type = new Proxy({}, { get: () => (...args) => ({ args }) });
-  const tasks = [];
-  const persistent = [];
   const agentService = {
-    updatePersistentTask(key, state) { persistent.push(`update:${state.status}`); },
-    deletePersistentTask() { persistent.push('delete'); },
+    deletePersistentTask() {},
     async runTask(payload) {
-      tasks.push(payload.title);
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), '假Agent-'));
+      agentCalls.push(payload.title);
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), '假抽章Agent-'));
       for (const file of payload.files) fs.writeFileSync(path.join(dir, file.path), file.content, 'utf8');
       const tool = createPiOpenXmlTool({ workspaceDir: dir, Type, ...payload.open_xml_tool });
-      {
-        const { candidates } = JSON.parse(fs.readFileSync(path.join(dir, '投标模版字段候选.json'), 'utf8'));
-        const fields = new Map();
-        for (const candidate of candidates) {
-          const label = candidate.context.split('：')[0];
-          const key = label === '投标人名称' ? label : `${label}-${candidate.chapter_id}`;
-          const subject = label !== '投标人名称' ? '本项目' : payload.title.includes('第 2/') ? '承诺人' : '投标人';
-          if (!fields.has(key)) fields.set(key, { name: key, subject, fill_by: 'ai', candidate_ids: [] });
-          fields.get(key).candidate_ids.push(candidate.candidate_id);
-        }
-        fs.writeFileSync(path.join(dir, '投标模版字段分类.json'), JSON.stringify({ fields: [...fields.values()], ignored_candidate_ids: [] }), 'utf8');
-      }
-      const applyResult = await tool.execute('1', { action: 'apply-template-fields', fields_file: '投标模版字段分类.json' });
-      const applyPayload = JSON.parse(applyResult.content[0].text);
-      assert.ok(typeof applyPayload.preview_text === 'string' && applyPayload.preview_text.length > 0, '直接内联返回效果正文');
-      assert.equal(applyResult.details.preview_inlined, true);
-      if (payload.title.includes('组）')) {
-        assert.ok(!payload.files.some((file) => file.path === '投标模版正文.txt'), '分组工作区不再挂载整本模版全文');
-        assert.ok(typeof payload.workspace_instructions === 'string' && payload.workspace_instructions.includes('分组分类公共规则'));
-      }
-      await tool.execute('2', { action: 'confirm-template-fields' });
-      const report = await payload.validateOutput(
-        { output_content: fs.readFileSync(path.join(dir, payload.output_file), 'utf8') },
-        { readFile: async (file) => fs.readFileSync(path.join(dir, file), 'utf8') },
-      );
-      assert.deepEqual(report.issues, [], `${payload.title}：${JSON.stringify(report.issues)}`);
-      return { task_id: payload.task_id, session_id: 's', validation_result: report.value };
+      await tool.execute('loc', {
+        action: 'extract-chapters',
+        chapters: [
+          { id: 'f1', title: '投标书', startBlock: 0, endBlock: 7 },
+          { id: 'f2', title: '授权书', startBlock: 7, endBlock: 14 },
+          { id: 'f3', title: '空壳章', startBlock: 14, endBlock: 15 },
+        ],
+      });
+      return { task_id: payload.task_id, session_id: 'loc', validation_result: true };
     },
   };
-  // 假统稿：第一次漏掉冲突，校验报错后按修复消息给出能执行的清单。
-  const namingIssues = [];
-  const aiService = (limit) => ({
-    getTextQueueStatus: () => ({ limit }),
-    async collectJsonResponse(request) {
-      assert.match(request.messages[0].content, /投标人名称：投标人名称〔第2组〕/);
-      const invalid = { changes: [{ from: ['投标人名称'], name: '投标人名称' }] };
-      try {
-        request.validator(invalid);
-      } catch (error) {
-        namingIssues.push(error.message);
-        const repair = request.repairMessagesBuilder({ invalidContent: JSON.stringify(invalid), issues: [error.message] });
-        assert.equal(repair[1].role, 'assistant');
-      }
-      const plan = { changes: [{ from: ['投标人名称', '投标人名称〔第2组〕'], name: '投标人名称', subject: '投标人' }] };
-      request.validator(plan);
-      return plan;
-    },
-  });
-  const extract = (limit) => runTemplateExtractionTask({
+
+  const result = await runTemplateExtractionTask({
     agentService,
-    aiService: aiService(limit),
     workspaceStore: store,
     openXmlHelperService: service,
     taskId: 'flow',
     items,
   });
+  assert.deepEqual(agentCalls, [], '带 source 的目录条目在 STEP 04 不得启动任何分类或统稿 Agent');
+  assert.ok(savedScan && Array.isArray(savedScan.chapters) && savedScan.chapters.length === 3);
+  assert.equal(savedScan.chapters.find(c => c.id === 'f1')?.has_body_content, true);
+  assert.equal(savedScan.chapters.find(c => c.id === 'f3')?.has_body_content, false);
+  assert.equal(result.field_count, savedScan.candidates.length);
+  assert.equal(result.chapter_count, 3);
+  assert.ok(savedText.includes('【章节 f1：投标书】'));
 
-  const result = await extract(4);
-  assert.deepEqual(tasks, ['投标模版分类（第 1/2 组）', '投标模版分类（第 2/2 组）']);
-  assert.equal(namingIssues.length, 1);
-  assert.match(namingIssues[0], /仍带组号.*投标人名称〔第2组〕/);
-  assert.deepEqual(persistent, ['delete'], '多组时不建持久 Session，只清掉上次的');
-  const definitions = readJson('technical-plan/flow-fields.json');
-  assert.deepEqual(definitions.chapters.map((item) => item.id), ['f1', 'f2', 'f3']);
-  assert.equal(result.field_count, definitions.fields.length);
-  const names = new Set(definitions.fields.map((item) => item.name));
-  assert.ok(names.has('投标人名称') && ![...names].some((name) => name.includes('〔第')), [...names].join('、'));
-  assert.equal(definitions.fields.filter((item) => item.name === '投标人名称').length, 3, '三章的投标人名称合成一个字段');
-  assert.ok(!fs.existsSync(planFile('bid-template-groups')), '分组临时目录已删除');
-
-  tasks.length = 0;
-  persistent.length = 0;
-  const single = await extract(1);
-  assert.deepEqual(tasks, ['投标模版提取']);
-  assert.deepEqual(persistent, ['update:success']);
-  assert.equal(single.field_count, readJson('technical-plan/flow-fields.json').fields.length);
-
-  // 分组诊断返回 guide 时：保留已完成分组，仅重跑失败分组并把诊断说明带入提示词。
-  const guidedRuns = [];
-  const diagCalls = [];
-  let failGroup2Once = true;
-  const guidedAgentService = {
-    deletePersistentTask() {},
-    async diagnoseFailure(options) {
-      diagCalls.push(options);
-      assert.equal(options.allowGuide, true);
-      assert.equal(options.toolCall.sameErrorFailures, 3);
-      assert.equal(options.toolCall.recentErrors.length, 3);
-      return {
-        action: 'guide',
-        diagnosis: { category: 'guide', cause: '第 2 组漏分类了一个候选', guidance: '补齐漏掉的候选后重新应用并确认' },
-      };
-    },
-    async runTask(payload) {
-      guidedRuns.push({ title: payload.title, prompt: payload.prompt });
-      if (payload.title.includes('第 2/2 组') && failGroup2Once) {
-        failGroup2Once = false;
-        const err = new Error('候选分类未通过：尚未分类：c_demo');
-        err.diagnosisContext = {
-          toolName: 'openxml',
-          params: { action: 'apply-template-fields' },
-          consecutiveFailures: 3,
-          sameErrorFailures: 3,
-          recentErrors: ['错误1', '错误2', '候选分类未通过：尚未分类：c_demo'],
-          workspaceDir: path.join(planDir, 'nonexistent-workspace'),
-        };
-        throw err;
-      }
-      return agentService.runTask(payload);
-    },
-  };
+  // 2. 存在未带 source 的目录条目时：仅调用一次定位抽章 Agent，随后同样纯程序预扫描落盘
+  const itemsWithoutSource = items.map(({ source: _s, ...rest }) => rest);
   await runTemplateExtractionTask({
-    agentService: guidedAgentService,
-    aiService: aiService(4),
+    agentService,
     workspaceStore: store,
     openXmlHelperService: service,
-    taskId: 'flow-guide',
-    items,
+    taskId: 'flow-locate',
+    items: itemsWithoutSource,
   });
-  assert.equal(diagCalls.length, 1);
-  assert.equal(guidedRuns.filter((item) => item.title.includes('第 2/2 组')).length, 2, '第 2 组带指导重跑一次');
-  const retryGroup2 = guidedRuns.filter((item) => item.title.includes('第 2/2 组'))[1];
-  assert.match(retryGroup2.prompt, /补齐漏掉的候选后重新应用并确认/);
+  assert.deepEqual(agentCalls, ['投标模版抽章'], '缺 source 时只调用 1 次定位抽章 Agent');
+  assert.equal(savedScan.chapters.length, 3);
 
-  // 边界修正增量重跑：第 1 章末尾误含下一章的独立附件号段落，修正后第 3 章（第 2 组）未变动直接平移复用，不重跑第 3 章。
-  samples.buildDocx(planDir, 'flow-boundary.docx', [
-    para('投标书', '<w:pStyle w:val="1"/>'), para('投标人名称：____'), ...blanks('事项', 34),
-    para('附件二'),
-    para('授权书', '<w:pStyle w:val="1"/>'), para('投标人名称：____'), ...blanks('条款', 34),
-    para('承诺书', '<w:pStyle w:val="1"/>'), para('投标人名称：____'), ...blanks('承诺', 34),
-    sectPr(),
-  ].join(''));
-  const boundaryItems = [
-    { id: 'b1', title: '投标书', path: '投标书', auto_fill: true, source: { start: 0, end: 37 } },
-    { id: 'b2', title: '授权书', path: '授权书', auto_fill: true, source: { start: 37, end: 73 } },
-    { id: 'b3', title: '承诺书', path: '承诺书', auto_fill: true, source: { start: 73, end: 109 } },
-  ];
-  const boundaryStore = {
-    ...store,
-    listTenderSourceDocxRelativePaths: () => ['technical-plan/flow-boundary.docx'],
-    resolveTenderSourceDocxPath: () => ['technical-plan/flow-boundary.docx'],
-  };
-  const boundaryRuns = [];
-  let reportedOnce = false;
-  const boundaryAgentService = {
-    deletePersistentTask() {},
-    async runTask(payload) {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), '假边界Agent-'));
-      for (const file of payload.files) fs.writeFileSync(path.join(dir, file.path), file.content, 'utf8');
-      const tool = createPiOpenXmlTool({ workspaceDir: dir, Type, ...payload.open_xml_tool });
-      if (payload.title === '投标模版抽章') {
-        assert.match(payload.prompt, /不得照搬.*原有的 source/);
-        await tool.execute('loc', {
-          action: 'extract-chapters',
-          chapters: [
-            { id: 'b1', title: '投标书', startBlock: 0, endBlock: 36 },
-            { id: 'b2', title: '授权书', startBlock: 36, endBlock: 73 },
-            { id: 'b3', title: '承诺书', startBlock: 73, endBlock: 109 },
-          ],
-        });
-        return { task_id: payload.task_id, session_id: 'loc', validation_result: true };
-      }
-      const { candidates } = JSON.parse(fs.readFileSync(path.join(dir, '投标模版字段候选.json'), 'utf8'));
-      const chapterSet = [...new Set(candidates.map((item) => item.chapter_id))];
-      boundaryRuns.push({ title: payload.title, chapters: chapterSet });
-      const fields = new Map();
-      for (const candidate of candidates) {
-        const label = candidate.context.split('：')[0];
-        const key = label === '投标人名称' ? label : `${label}-${candidate.chapter_id}`;
-        if (!fields.has(key)) fields.set(key, { name: key, subject: '投标人', fill_by: 'ai', candidate_ids: [] });
-        fields.get(key).candidate_ids.push(candidate.candidate_id);
-      }
-      const boundaryIssues = (!reportedOnce && chapterSet.includes('b1'))
-        ? [{ chapter_id: 'b1', problem: '末尾的附件二属于下一章授权书' }]
-        : [];
-      if (boundaryIssues.length) reportedOnce = true;
-      fs.writeFileSync(path.join(dir, '投标模版字段分类.json'), JSON.stringify({
-        fields: [...fields.values()],
-        ignored_candidate_ids: [],
-        ...(boundaryIssues.length ? { boundary_issues: boundaryIssues } : {}),
-      }), 'utf8');
-      await tool.execute('1', { action: 'apply-template-fields', fields_file: '投标模版字段分类.json' });
-      await tool.execute('2', { action: 'confirm-template-fields' });
-      const report = await payload.validateOutput({ output_content: fs.readFileSync(path.join(dir, payload.output_file), 'utf8') });
-      assert.deepEqual(report.issues, []);
-      return { task_id: payload.task_id, session_id: 's', validation_result: report.value };
-    },
-  };
-  const simpleNamingAi = {
-    getTextQueueStatus: () => ({ limit: 4 }),
-    async collectJsonResponse(request) {
-      const plan = { changes: [] };
-      request.validator(plan);
-      return plan;
-    },
-  };
-  const boundaryResult = await runTemplateExtractionTask({
-    agentService: boundaryAgentService,
-    aiService: simpleNamingAi,
-    workspaceStore: boundaryStore,
-    openXmlHelperService: service,
-    taskId: 'flow-boundary',
-    items: boundaryItems,
-  });
-  // 第 1 轮跑了 b1、b2、b3 三组；第 2 轮未变动的 b3 直接复用，仅重跑边界变化的 b1、b2。
-  assert.equal(boundaryRuns.filter((run) => run.chapters.includes('b3')).length, 1, '未变动的第 3 章不重跑');
-  assert.equal(boundaryRuns.filter((run) => run.chapters.includes('b1')).length, 2, '边界变化的第 1 章重跑一次');
-  assert.equal(boundaryRuns.filter((run) => run.chapters.includes('b2')).length, 2, '相邻边界变化的第 2 章重跑一次');
-  assert.equal(boundaryResult.field_count, 105);
-
-  // 分组模式（scoped=true）下若单章效果正文超过 40,000 字符上限，工具结果不再直接塞入 preview_text，但仍写出文件供分段读取。
+  // 3. 分组模式（scoped=true）下若单章效果正文超过 40,000 字符上限，工具结果不再直接塞入 preview_text，但仍写出文件供分段读取。
   const hugeDir = fs.mkdtempSync(path.join(os.tmpdir(), '超长分组预览-'));
   const hugeText = '超长技术参数预印条款文字'.repeat(3600);
   samples.buildDocx(planDir, 'huge-group-source.docx', [
@@ -1812,204 +1648,459 @@ test('资信库输入：邮编、传真、法定代表人身份证号和上年�
   ]);
 });
 
-// 双模态商务专项指南回归：固定表格行高自动松绑为最小值、blank 合法留空零标红底纹、跨章切片落盘无互相覆盖且同名公共字段自动归一。
-test('双模态商务专项指南底座：固定行高 Exact 松绑为 AtLeast、blank 合法留空零标红、跨章切片并发落盘与同名字段归一', async () => {
-  const { commitScopedBusinessFill, unifySharedScalarFieldValues } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
+// 双模态商务一体化底座回归：预扫描 has_body_content、1→23 行动态扩行顺延表尾、普通空格补挖《投标书》总价槽、不适用声明函零残句、跨轨技术章附后证明、同名字段归一与人工修改值保留。
+test('双模态商务一体化底座：has_body_content 空壳判定、table_expansions 1→23 动态扩行、按章一体化挖槽填值汇总回填与确认弹窗保留', async () => {
+  const {
+    splitAndSaveUnifiedChapterArtifacts,
+    assembleBusinessTemplateFromChapterArtifacts,
+    persistUserOverridesToChapterArtifacts,
+    renderBusinessTemplate,
+    countPendingUnits,
+    summarizeFillStats,
+    buildConfirmedEntries,
+  } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
+  const { validateUnifiedBusinessFillContract } = require('../electron/services/contentTools/businessAndRuleValidatorTool.cjs');
 
-  const name = 'eco-dual-source';
-  const exactTable = '<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblW w:w="0" w:type="auto"/></w:tblPr>'
+  const name = 'unified-dual-source';
+  // 构造覆盖全部核心场景的抽章源文档：
+  // 1) c_bid（投标书）：普通空格留空总价 `￥     元（人民币），大写：   元整。`（0 初始价格候选） + 包号下划线；
+  // 2) c_policy（残疾人福利性单位声明函）：预印肯定句与 `日期：20__年__月__日`（不适用时整章忽略候选，保持原貌且 has_body_content=true 不漂移）；
+  // 3) c_cfg（投标产品配置清单）：仅印了 1 行数据行（首列预印固定序号 `1`）+ 1 行表底合计说明行（测试 1 → 23 行动态扩行与表尾顺延）；
+  // 4) c_eco（节能环保清单）：固定行高 exact + 选填 blank 零标红 + 包号 `/` 跨章归一；
+  // 5) c_shell（空标题壳章）：只有附件号与标题，无实质正文（验证 has_body_content=false）。
+  const configTable = '<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblW w:w="0" w:type="auto"/></w:tblPr>'
+    + '<w:tblGrid><w:gridCol w:w="1200"/><w:gridCol w:w="3800"/><w:gridCol w:w="4000"/></w:tblGrid>'
+    + `<w:tr>${cell(para('序号'))}${cell(para('产品名称'))}${cell(para('品牌及规格型号'))}</w:tr>`
+    + `<w:tr>${cell(para('1'))}${cell(para(''))}${cell(para(''))}</w:tr>`
+    + `<w:tr>${cell(para('表底说明'))}${cell(para('供货周期承诺：__________'))}${cell(para('完全响应'))}</w:tr>`
+    + '</w:tbl>';
+  const exactEcoTable = '<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblW w:w="0" w:type="auto"/></w:tblPr>'
     + '<w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="4500"/></w:tblGrid>'
     + `<w:tr>${cell(para('产品名称'))}${cell(para('认证证书编号'))}</w:tr>`
     + `<w:tr><w:trPr><w:trHeight w:val="280" w:hRule="exact"/></w:trPr>${cell(para(''))}${cell(para(''))}</w:tr>`
     + '</w:tbl>';
   const dualBody = [
-    para('第一章 投标书', '<w:pStyle w:val="1"/>'),
+    para('第二章 投标书', '<w:pStyle w:val="1"/>'),
     para('项目包号：__________'),
-    para('第六章 节能环保清单', '<w:pStyle w:val="1"/>'),
+    para('1. 所附投标报价表中规定的货物投标总价为：￥     元（人民币），大写：   元整。'),
+    para('第三章 残疾人福利性单位声明函', '<w:pStyle w:val="1"/>'),
+    para('本单位（属于/不属于）符合条件的残疾人福利性单位。'),
+    para('日期：20____年____月____日'),
+    para('第七章 投标产品配置清单', '<w:pStyle w:val="1"/>'),
+    configTable,
+    para('第八章 节能环保清单', '<w:pStyle w:val="1"/>'),
     para('包号：__________'),
-    exactTable,
+    exactEcoTable,
+    para('附件9'),
+    para('第九章 空壳自拟表', '<w:pStyle w:val="1"/>'),
     sectPr(),
   ].join('');
   const dualChapters = [
-    { id: 'c_bid', title: '投标书', auto_fill: true, start_block: 0, end_block: 2 },
-    { id: 'c_eco', title: '节能环保清单', auto_fill: true, start_block: 2, end_block: 5 },
+    { id: 'c_bid', title: '投标书', auto_fill: true, start_block: 0, end_block: 3 },
+    { id: 'c_policy', title: '残疾人福利性单位声明函', auto_fill: true, start_block: 3, end_block: 6 },
+    { id: 'c_cfg', title: '投标产品配置清单', auto_fill: true, start_block: 6, end_block: 8 },
+    { id: 'c_eco', title: '节能环保清单', auto_fill: true, start_block: 8, end_block: 11 },
+    { id: 'c_shell', title: '空壳自拟表', auto_fill: true, start_block: 11, end_block: 13 },
   ];
-  const { candidates: dualCands } = await scanFile(name, dualBody, dualChapters);
-  const pkg1 = dualCands.find(item => item.kind === 'text-placeholder' && item.chapter_id === 'c_bid');
-  const pkg2 = dualCands.find(item => item.kind === 'text-placeholder' && item.chapter_id === 'c_eco');
-  const cellProd = dualCands.find(item => item.table_id === 't4' && item.row_number === 2 && item.column_number === 1);
-  const cellCert = dualCands.find(item => item.table_id === 't4' && item.row_number === 2 && item.column_number === 2);
-  assert.ok(pkg1 && pkg2 && cellProd && cellCert, '应扫描出两章包号与表格待填格候选');
+  const scanned = await scanFile(name, dualBody, dualChapters);
 
-  const picked = [
-    { candidate_id: pkg1.candidate_id, name: '项目包号', subject: '本项目', fill_by: 'ai' },
-    { candidate_id: pkg2.candidate_id, name: '项目包号', subject: '本项目', fill_by: 'ai' },
-    { candidate_id: cellProd.candidate_id, name: '节能产品名称', subject: '节能产品', fill_by: 'ai' },
-    { candidate_id: cellCert.candidate_id, name: '节能认证证书编号', subject: '节能产品', fill_by: 'ai' },
-  ];
-  const pickedSet = new Set(picked.map(item => item.candidate_id));
-  await service.runJob({
-    action: 'apply-template-fields',
-    request: {
-      input: `technical-plan/${name}.docx`,
-      output: 'technical-plan/eco-dual-blank.docx',
-      fields_output: 'technical-plan/eco-dual-fields.json',
-      fields: picked,
-      ignored_candidate_ids: dualCands.filter(item => !pickedSet.has(item.candidate_id)).map(item => item.candidate_id),
-    },
-    timeoutMs: 60000,
-  });
+  // 1. 验证 scan-template-fields 输出 chapters[*].has_body_content 客观判定
+  const chapterMetaById = new Map(scanned.chapters.map(ch => [ch.id, ch]));
+  assert.equal(chapterMetaById.get('c_bid')?.has_body_content, true, '含普通空格报价段的投标书属于实质表单章');
+  assert.equal(chapterMetaById.get('c_policy')?.has_body_content, true);
+  assert.equal(chapterMetaById.get('c_cfg')?.has_body_content, true);
+  assert.equal(chapterMetaById.get('c_eco')?.has_body_content, true);
+  assert.equal(chapterMetaById.get('c_shell')?.has_body_content, false, '仅有附件号与标题的空壳章 has_body_content 必须为 false');
 
-  // 1. 验证 apply-template-fields 已将表格行 w:hRule="exact" 松绑为 atLeast
-  const blankXml = documentXml('technical-plan/eco-dual-blank.docx');
-  assert.doesNotMatch(blankXml, /w:hRule="exact"/, '带控件的表格行固定行高 exact 必须松绑，防止双行文字被垂直裁切');
-  assert.match(blankXml, /w:hRule="atLeast"/);
-
-  // 2. 验证按章切片校验 + blank 合法留空 + 并发切片生成的 generated 字段 ID 互不冲突
   const outline = [
-    { id: 'c_bid', title: '投标书', content_mode: 'template-fill' },
+    { id: 'c_bid', title: '投标书', content_mode: 'bid-letter' },
+    { id: 'c_policy', title: '残疾人福利性单位声明函', content_mode: 'policy-declaration' },
+    { id: 'c_cfg', title: '投标产品配置清单', content_mode: 'product-config-list' },
     { id: 'c_eco', title: '节能环保清单', content_mode: 'energy-eco-list' },
+    { id: 'c_shell', title: '空壳自拟表', content_mode: 'energy-eco-list' },
+    { id: 'c_tech', title: '项目实施团队配置', content_mode: 'ai-generate' },
   ];
-  let fieldsPayload = readJson('technical-plan/eco-dual-fields.json');
-  let blankPath = 'technical-plan/eco-dual-blank.docx';
-  let generatedBaseExists = false;
+  const runtimeFacts = {
+    bid_total_amount: {
+      status: 'ready',
+      value: '689400.00',
+      uppercase: '陆拾捌万玖仟肆佰元整',
+      cents: 68940000,
+    },
+  };
 
+  // 构造内存中模拟 technicalPlanStore 的完整读写接口（真实落盘 .docx 到临时中文工作区）
+  let fieldsPayload = null;
+  let ruleTablesPayload = null;
+  const chapterArtifacts = new Map();
+  const mockCatalog = {
+    read(key) {
+      if (key === 'outline.tree') return { outline };
+      if (key === 'credentials.library') return { imageIds: new Set() };
+      if (key === 'runtime.facts') return runtimeFacts;
+      throw new Error(`unexpected catalog key: ${key}`);
+    },
+  };
   const mockStore = {
     hasBidTemplate: () => true,
-    ensureBidTemplateBlank: () => {},
-    getBidTemplateBlankRelativePath: () => blankPath,
-    getBidTemplateGeneratedBaseRelativePath: () => 'technical-plan/eco-dual-generated-base.docx',
-    getBidTemplateBaseRelativePath: () => (generatedBaseExists ? 'technical-plan/eco-dual-generated-base.docx' : blankPath),
-    getBidTemplateRelativePath: () => 'technical-plan/eco-dual-filled.docx',
-    readBidTemplateFields: () => JSON.parse(JSON.stringify(fieldsPayload)),
-    writeBidTemplateFieldsPayload: (next) => { fieldsPayload = JSON.parse(JSON.stringify(next)); },
-    resolveWorkspaceFilePath: (rel) => path.join(workspace, rel),
-    readRulePageTables: () => null,
+    hasAssembledBidTemplate: () => Boolean(fieldsPayload),
+    readBidTemplateScan: () => ({ version: 1, chapters: scanned.chapters, contexts: scanned.contexts, candidates: scanned.candidates }),
+    readBidTemplateText: () => scanned.text,
+    readContentGenerationRuntime: () => ({ runtimeFacts }),
+    getBidTemplateSourceRelativePath: () => `technical-plan/${name}.docx`,
+    getBidTemplateBlankRelativePath: () => 'technical-plan/unified-dual-blank.docx',
+    getBidTemplateGeneratedBaseRelativePath: () => 'technical-plan/unified-dual-generated-base.docx',
+    getBidTemplateBaseRelativePath: () => (fs.existsSync(path.join(workspace, 'technical-plan/unified-dual-generated-base.docx'))
+      ? 'technical-plan/unified-dual-generated-base.docx'
+      : 'technical-plan/unified-dual-blank.docx'),
+    getBidTemplateRelativePath: () => 'technical-plan/unified-dual-filled.docx',
+    getBidTemplateFieldsRelativePath: () => 'technical-plan/unified-dual-fields.json',
+    getBidTemplateFieldsPath: () => path.join(workspace, 'technical-plan/unified-dual-fields.json'),
+    resolveWorkspaceFilePath: rel => path.join(workspace, rel),
+    readBidTemplateFields: () => {
+      const diskFields = path.join(workspace, 'technical-plan/unified-dual-fields.json');
+      if (!fs.existsSync(diskFields)) return null;
+      fieldsPayload = JSON.parse(fs.readFileSync(diskFields, 'utf8'));
+      return JSON.parse(JSON.stringify(fieldsPayload));
+    },
+    writeBidTemplateFieldsPayload: next => {
+      fieldsPayload = JSON.parse(JSON.stringify(next));
+      fs.writeFileSync(path.join(workspace, 'technical-plan/unified-dual-fields.json'), JSON.stringify(next, null, 2), 'utf8');
+    },
+    readRulePageTables: () => ruleTablesPayload,
+    writeRulePageTables: next => { ruleTablesPayload = JSON.parse(JSON.stringify(next)); },
+    readBusinessChapterArtifact: id => (chapterArtifacts.has(id) ? JSON.parse(JSON.stringify(chapterArtifacts.get(id))) : null),
+    writeBusinessChapterArtifact: (id, payload) => { chapterArtifacts.set(id, JSON.parse(JSON.stringify(payload))); },
+    readBusinessChapterArtifacts: () => [...chapterArtifacts.entries()].map(([key, val]) => ({ key, data: JSON.parse(JSON.stringify(val)) })),
+    removeBusinessChapterArtifacts: (filter = null) => {
+      for (const [key, data] of [...chapterArtifacts.entries()]) {
+        const hit = filter === null
+          ? true
+          : Array.isArray(filter) || filter instanceof Set
+            ? [...filter].includes(key)
+            : typeof filter === 'function'
+              ? Boolean(filter(data, key))
+              : false;
+        if (hit) chapterArtifacts.delete(key);
+      }
+    },
     loadTechnicalPlan: () => ({ outlineData: { outline } }),
     saveBidTemplateFieldValues(entries, options = {}) {
+      const current = this.readBidTemplateFields();
       const scopedSet = Array.isArray(options.scopedFieldIds) ? new Set(options.scopedFieldIds) : null;
-      fieldsPayload.fields = fieldsPayload.fields.map((field) => {
+      current.fields = current.fields.map((field) => {
         if (scopedSet && !scopedSet.has(field.id)) return field;
         const next = { ...field };
         for (const k of ['value', 'selected', 'image_id', 'unresolved_reason', 'blank', 'link', 'fact_ref']) delete next[k];
         const entry = entries[field.id];
         return entry ? { ...next, ...entry } : next;
       });
+      this.writeBidTemplateFieldsPayload(current);
     },
   };
 
-  // 切片 A（c_bid）：投标书章节暂将项目包号列入 unresolved，并追加一条 attach 声明
-  const bidFields = fieldsPayload.fields.filter(f => f.section === '投标书');
-  const bidRes = checkBusinessTemplateFillResult(
-    JSON.stringify({
-      values: [],
+  // 2. 各任务独立验证并落盘章节分片：
+  // 2.1 c_bid（投标书）：补挖普通空格大小写总价槽位 + fact_ref 绑定，包号暂标 unresolved（测试后续被 c_eco 归一）
+  const pkgBid = scanned.candidates.find(c => c.chapter_id === 'c_bid');
+  const bidUnified = {
+    template: {
+      fields: [
+        { name: '项目包号', subject: '本项目', fill_by: 'ai', candidate_ids: [pkgBid.candidate_id] },
+        { name: '投标总报价小写', subject: '本项目', fill_by: 'ai', candidate_ids: ['p1'] },
+        { name: '投标总报价大写', subject: '本项目', fill_by: 'ai', candidate_ids: ['p2'] },
+      ],
+      ignored_candidate_ids: [],
+      positions: [
+        { id: 'p1', at: 'b2', op: 'span', before: '￥', text: '␣', after: '元（人民币）' },
+        { id: 'p2', at: 'b2', op: 'span', before: '大写：', text: '␣元整', after: '。' },
+      ],
+    },
+    fill: {
+      values: [
+        { name: '投标总报价小写', fact_ref: { fact_key: 'bid_total_amount', form: 'amount' } },
+        { name: '投标总报价大写', fact_ref: { fact_key: 'bid_total_amount', form: 'uppercase' } },
+      ],
       rows: [],
-      unresolved: [{ name: '项目包号', reason: '未识别包号' }],
-      generated: [{
-        mode: 'attach',
-        after: '1',
-        title: '投标补充承诺',
-        basis: '投标须知',
-        blocks: [{ text: '补充承诺：{{补充承诺内容}}' }],
-        fields: [{ name: '补充承诺内容', subject: '投标人', kind: 'text', fill_by: 'ai' }],
-      }],
-    }),
-    buildFillUnits(bidFields),
-    new Set(),
+      unresolved: [{ name: '项目包号', reason: '待核定包号' }],
+    },
+  };
+  const bidCheck = await validateUnifiedBusinessFillContract({
+    rawContent: JSON.stringify(bidUnified),
+    workspaceStore: mockStore,
+    openXmlHelperService: service,
+    catalog: mockCatalog,
+    targetNodeIds: ['c_bid'],
+    ruleId: 'bid-letter',
+    mode: 'normal',
+  });
+  assert.deepEqual(bidCheck.issues, []);
+  assert.match(bidCheck.filledPreviewText, /￥689400\.00元（人民币），大写：陆拾捌万玖仟肆佰元整。/, '预览正文必须精确呈现大小写总价且无重复元整');
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: mockStore,
+    scopedChapterIds: ['c_bid'],
+    ruleId: 'bid-letter',
+    template: bidUnified.template,
+    fill: bidUnified.fill,
     outline,
-    { fields: bidFields, chapters: [fieldsPayload.chapters[0]] },
-    {},
-    { targetNodeIds: ['c_bid'] },
-  );
-  // 补齐 generated 新字段取值后再校验通过
-  const bidValid = checkBusinessTemplateFillResult(
-    JSON.stringify({
-      values: [{ name: '补充承诺内容', value: '完全响应招标要求' }],
-      rows: [],
-      unresolved: [{ name: '项目包号', reason: '未识别包号' }],
-      generated: [{
-        mode: 'attach',
-        after: '1',
-        title: '投标补充承诺',
-        basis: '投标须知',
-        blocks: [{ text: '补充承诺：{{补充承诺内容}}' }],
-        fields: [{ name: '补充承诺内容', subject: '投标人', kind: 'text', fill_by: 'ai' }],
-      }],
-    }),
-    buildFillUnits(bidFields),
-    new Set(),
-    outline,
-    { fields: bidFields, chapters: [fieldsPayload.chapters[0]] },
-    {},
-    { targetNodeIds: ['c_bid'] },
-  );
-  assert.equal(bidRes.issues.length > 0, true);
-  assert.deepEqual(bidValid.issues, []);
-  assert.match(bidValid.value.generated.fields[0].id, /^g_[0-9a-f]{6}_0001$/, '按章切片的 generated 字段 ID 必须带确定性哈希前缀避免跨任务冲突');
+  });
 
-  // 切片 B（c_eco）：节能环保清单专项指南正确填出项目包号 "/"，并将两个非必填产品字段放入 blank
-  const ecoFields = fieldsPayload.fields.filter(f => f.section === '节能环保清单');
-  const ecoValid = checkBusinessTemplateFillResult(
-    JSON.stringify({
+  // 2.2 c_policy（残疾人福利性单位声明函）：不适用企业整章忽略候选，零虚假声明、零“日期：20”残字
+  const policyCandIds = scanned.candidates.filter(c => c.chapter_id === 'c_policy').map(c => c.candidate_id);
+  const policyUnified = {
+    template: {
+      fields: [],
+      ignored_candidate_ids: policyCandIds,
+    },
+    fill: { values: [], rows: [], unresolved: [] },
+  };
+  const policyCheck = await validateUnifiedBusinessFillContract({
+    rawContent: JSON.stringify(policyUnified),
+    workspaceStore: mockStore,
+    openXmlHelperService: service,
+    catalog: mockCatalog,
+    targetNodeIds: ['c_policy'],
+    ruleId: 'policy-declaration',
+    mode: 'normal',
+  });
+  assert.deepEqual(policyCheck.issues, []);
+  assert.match(policyCheck.filledPreviewText, /本单位（属于\/不属于）符合条件的残疾人福利性单位。/, '不适用声明函保持原表完整括注无虚假肯定句');
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: mockStore,
+    scopedChapterIds: ['c_policy'],
+    ruleId: 'policy-declaration',
+    template: policyUnified.template,
+    fill: policyUnified.fill,
+    outline,
+  });
+
+  // 2.3 c_cfg（投标产品配置清单）：原表只有 1 行样板数据行（row=2，首列印死 "1"）+ 表底行（row=3），通过 fill.rows 自动推理扩行至 23 行！
+  const cfgCands = scanned.candidates.filter(c => c.chapter_id === 'c_cfg');
+  const cfgNameCand = cfgCands.find(c => c.row_number === 2 && c.column_number === 2);
+  const cfgModelCand = cfgCands.find(c => c.row_number === 2 && c.column_number === 3);
+  const cfgFooterCand = cfgCands.find(c => c.row_number === 3);
+  assert.ok(cfgNameCand && cfgModelCand && cfgFooterCand);
+  const cfgRows = Array.from({ length: 23 }, (_, idx) => ({
+    table_id: cfgNameCand.table_id,
+    row: 2 + idx,
+    values: [
+      { name: '产品序号', value: String(idx + 1) },
+      { name: '产品名称', value: `消防物联网终端-${idx + 1}` },
+      { name: '品牌及规格型号', value: `海湾 GST-NT80${String(idx + 1).padStart(2, '0')}` },
+    ],
+  }));
+  const cfgUnified = {
+    template: {
+      fields: [
+        { name: '产品序号', subject: '投标产品', fill_by: 'ai', candidate_ids: ['p1'] },
+        { name: '产品名称', subject: '投标产品', fill_by: 'ai', candidate_ids: [cfgNameCand.candidate_id] },
+        { name: '品牌及规格型号', subject: '投标产品', fill_by: 'ai', candidate_ids: [cfgModelCand.candidate_id] },
+        { name: '供货周期承诺', subject: '本项目', fill_by: 'ai', candidate_ids: [cfgFooterCand.candidate_id] },
+      ],
+      ignored_candidate_ids: [],
+      // 注意这里故意同样使用 id="p1"，验证多章汇总时自动加章节前缀 ch03_p1 与 c_bid 的 p1 互不冲突！
+      positions: [
+        { id: 'p1', at: 'b7.r2.c1.p1', op: 'span', text: '1' },
+      ],
+    },
+    fill: {
+      values: [{ name: '供货周期承诺', value: '合同签订后30日历天内全部交付安装完毕' }],
+      rows: cfgRows,
+      unresolved: [],
+    },
+  };
+  const cfgCheck = await validateUnifiedBusinessFillContract({
+    rawContent: JSON.stringify(cfgUnified),
+    workspaceStore: mockStore,
+    openXmlHelperService: service,
+    catalog: mockCatalog,
+    targetNodeIds: ['c_cfg'],
+    ruleId: 'product-config-list',
+    mode: 'normal',
+  });
+  assert.deepEqual(cfgCheck.issues, [], `23 行动态扩行校验应零报错：${JSON.stringify(cfgCheck.issues)}`);
+  assert.match(cfgCheck.filledPreviewText, /GST-NT8023/, '效果预览应完整包含扩充出的第 23 行产品型号');
+  assert.match(cfgCheck.filledPreviewText, /合同签订后30日历天内全部交付安装完毕/, '顺延后的表底第 25 行字段也须准确回填预览');
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: mockStore,
+    scopedChapterIds: ['c_cfg'],
+    ruleId: 'product-config-list',
+    template: cfgUnified.template,
+    fill: cfgUnified.fill,
+    outline,
+  });
+
+  // 2.4 c_eco（节能环保清单）：填出项目包号 "/" + 两个非必填项合法留空 blank
+  const ecoCands = scanned.candidates.filter(c => c.chapter_id === 'c_eco');
+  const pkgEco = ecoCands.find(c => c.kind === 'text-placeholder');
+  const ecoProd = ecoCands.find(c => c.column_number === 1);
+  const ecoCert = ecoCands.find(c => c.column_number === 2);
+  const ecoUnified = {
+    template: {
+      fields: [
+        { name: '项目包号', subject: '本项目', fill_by: 'ai', candidate_ids: [pkgEco.candidate_id] },
+        { name: '节能产品名称', subject: '节能产品', fill_by: 'ai', candidate_ids: [ecoProd.candidate_id] },
+        { name: '节能认证证书编号', subject: '节能产品', fill_by: 'ai', candidate_ids: [ecoCert.candidate_id] },
+      ],
+      ignored_candidate_ids: [],
+    },
+    fill: {
       values: [{ name: '项目包号', value: '/' }],
       rows: [],
       unresolved: [],
       blank: [
-        { name: '节能产品名称', reason: '非强制节能优惠项无证书留空' },
-        { name: '节能认证证书编号', reason: '非强制节能优惠项无证书留空' },
+        { name: '节能产品名称', reason: '非强制节能优惠项无认证证书留空' },
+        { name: '节能认证证书编号', reason: '非强制节能优惠项无认证证书留空' },
       ],
+    },
+  };
+  const ecoCheck = await validateUnifiedBusinessFillContract({
+    rawContent: JSON.stringify(ecoUnified),
+    workspaceStore: mockStore,
+    openXmlHelperService: service,
+    catalog: mockCatalog,
+    targetNodeIds: ['c_eco'],
+    ruleId: 'energy-eco-list',
+    mode: 'normal',
+  });
+  assert.deepEqual(ecoCheck.issues, []);
+
+  // 验证专项任务（energy-eco-list）越界挂接附件到技术章 c_tech（编号 6）会被硬校验直接拦截
+  const illegalCrossCheck = await validateUnifiedBusinessFillContract({
+    rawContent: JSON.stringify({
+      ...ecoUnified,
+      fill: {
+        ...ecoUnified.fill,
+        values: [...ecoUnified.fill.values, { name: '越界说明', value: '越界测试' }],
+        generated: [{
+          mode: 'attach',
+          after: '6',
+          title: '越界挂到技术章的附件',
+          basis: '测试',
+          blocks: [{ text: '{{越界说明}}' }],
+          fields: [{ name: '越界说明', subject: '投标人', kind: 'text', fill_by: 'ai' }],
+        }],
+      },
     }),
-    buildFillUnits(ecoFields),
-    new Set(),
+    workspaceStore: mockStore,
+    openXmlHelperService: service,
+    catalog: mockCatalog,
+    targetNodeIds: ['c_eco'],
+    ruleId: 'energy-eco-list',
+    mode: 'normal',
+  });
+  assert.ok(illegalCrossCheck.issues.some(i => i.severity === 'blocking' && /不在当前任务负责的目标章节范围内/.test(i.message)));
+
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: mockStore,
+    scopedChapterIds: ['c_eco'],
+    ruleId: 'energy-eco-list',
+    template: ecoUnified.template,
+    fill: ecoUnified.fill,
     outline,
-    { fields: ecoFields, chapters: [fieldsPayload.chapters[1]] },
-    {},
-    { targetNodeIds: ['c_eco'] },
-  );
-  assert.deepEqual(ecoValid.issues, []);
+  });
 
-  // 顺序/并发提交两份章节切片，验证互不覆盖且同名公共字段由 unifySharedScalarFieldValues 自动以有效取值归一
-  await commitScopedBusinessFill({
+  // 2.5 模拟通用模板填写任务（template-fill）把项目经理李晓明资信证明跨轨挂接到纯 HTML 技术小节 c_tech（目录编号 6）之后
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: mockStore,
+    scopedChapterIds: [],
+    ruleId: 'template-fill',
+    isSingleSection: false,
+    template: { fields: [], ignored_candidate_ids: [] },
+    fill: {
+      values: [{ name: '项目经理人员证明说明', value: '项目经理李晓明身份证、职称证与近三个月社保证明附后' }],
+      rows: [],
+      unresolved: [],
+      generated: [{
+        mode: 'attach',
+        after: '6',
+        title: '项目经理李晓明资格及社保证明材料',
+        basis: '技术评分人员配备要求',
+        blocks: [{ text: '{{项目经理人员证明说明}}' }],
+        fields: [{ name: '项目经理人员证明说明', subject: '项目经理李晓明', kind: 'text', fill_by: 'ai' }],
+      }],
+    },
+    outline,
+  });
+  assert.ok(chapterArtifacts.has('_attached_c_tech'), '跨轨挂接到技术小节后的附件应独立保存为 _attached_c_tech 分片');
+
+  // 3. 执行全文唯一汇总组装与一次性回填渲染
+  await assembleBusinessTemplateFromChapterArtifacts({
     workspaceStore: mockStore,
     openXmlHelperService: service,
-    chapterIds: ['c_bid'],
-    generated: bidValid.value.generated,
-    entries: bidValid.value.entries,
+    credentialLibraryService: { load: () => ({ images: [] }) },
   });
-  generatedBaseExists = fs.existsSync(path.join(workspace, 'technical-plan/eco-dual-generated-base.docx'));
-  await commitScopedBusinessFill({
-    workspaceStore: mockStore,
-    openXmlHelperService: service,
-    chapterIds: ['c_eco'],
-    generated: ecoValid.value.generated,
-    entries: ecoValid.value.entries,
-  });
-  const unified = unifySharedScalarFieldValues(fieldsPayload.fields);
-  assert.equal(unified.syncedFieldCount, 1, '投标书中 unresolved 的同名“项目包号”应自动被节能环保清单已填出的“/”归一补齐');
-  mockStore.saveBidTemplateFieldValues(unified.entriesPatch, {
-    scopedFieldIds: Object.keys(unified.entriesPatch),
-  });
-  assert.ok(fieldsPayload.fields.filter(f => f.name === '项目包号').every(f => f.value === '/' && !f.unresolved_reason));
-  assert.equal(fieldsPayload.chapters.filter(c => c.generated).length, 1, '另一切片提交不得清空前一切片的 generated 章节');
+  assert.ok(fieldsPayload.fields.filter(f => f.name === '项目包号').every(f => f.value === '/' && !f.unresolved_reason), '跨章同名项目包号自动归一为 "/"');
+  assert.equal(fieldsPayload.fields.filter(f => f.name === '品牌及规格型号').length, 23, '配置清单表扩充出完整 23 行字段控件');
+  assert.equal(fieldsPayload.chapters.filter(c => c.generated && c.generated.after === 'c_tech').length, 1, '跨轨附后证明章节成功追加至底稿');
+  const policyChapterOut = fieldsPayload.chapters.find(c => c.id === 'c_policy');
+  assert.equal(policyChapterOut?.has_body_content, true, '0 字段的不适用政策声明函仍保留 has_body_content=true 路由标记');
 
-  // 3. 真实回填 Word：验证 blank: true 单元格干净留白，既无【待填写】字样也无 FCE8E6 粉色底纹，且不计入导出待处理项
-  const { renderBusinessTemplate, countPendingUnits } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
-  assert.equal(countPendingUnits(fieldsPayload.fields, fieldsPayload.fields.map(f => f.id)), 0, 'blank 留空项与已归一字段均不计入待人工处理项');
+  // 验证固定行高 exact 已松绑为 atLeast，且确认弹窗布局读取（read-template-layout）对 23 行扩行底稿完全通过
+  const { readTemplateLayout } = require('../electron/services/pi/piOpenXmlTool.cjs');
+  const blankXml = documentXml('technical-plan/unified-dual-blank.docx');
+  assert.doesNotMatch(blankXml, /w:hRule="exact"/);
+  assert.match(blankXml, /w:hRule="atLeast"/);
+  const layoutJson = await readTemplateLayout({
+    openXmlHelperService: service,
+    input: mockStore.getBidTemplateBaseRelativePath(),
+  });
+  assert.ok(Array.isArray(layoutJson.blocks) && layoutJson.blocks.length >= 5);
+
+  assert.equal(countPendingUnits(fieldsPayload.fields, fieldsPayload.fields.map(f => f.id)), 0, '全部必填已填且选填为 blank，待人工处理项应为 0');
   await renderBusinessTemplate({
     workspaceStore: mockStore,
     credentialLibraryService: { load: () => ({ images: [] }) },
     openXmlHelperService: service,
     fields: fieldsPayload.fields,
-    runtimeFacts: {},
+    runtimeFacts,
   });
-  const filledXml = documentXml('technical-plan/eco-dual-filled.docx');
-  assert.doesNotMatch(filledXml, /【待填写/, 'blank 留空字段与已归一的包号均不得出现【待填写】');
-  assert.doesNotMatch(filledXml, /FCE8E6/i, 'blank 留空字段不得写入粉色警示底纹');
-  assert.doesNotMatch(filledXml, /w:hRule="exact"/, '回填后的表格行不得残留 exact 固定行高');
+  const filledXml = documentXml('technical-plan/unified-dual-filled.docx');
+  const plainFilledText = filledXml.replace(/<[^>]+>/g, '');
+  assert.match(plainFilledText, /￥689400\.00元（人民币），大写：陆拾捌万玖仟肆佰元整。/, '导出 Word《投标书》普通空格位置必须准确填入大小写总报价');
+  assert.match(plainFilledText, /GST-NT8001/);
+  assert.match(plainFilledText, /GST-NT8023/, '导出 Word《投标产品配置清单》必须包含动态扩充的第 23 行产品');
+  assert.match(plainFilledText, /合同签订后30日历天内全部交付安装完毕/, '顺延后的表底行回填无误');
+  assert.doesNotMatch(filledXml, /【待填写/, '全书零残留【待填写】');
+  assert.doesNotMatch(filledXml, /FCE8E6/i, 'blank 留空项零粉色警示底纹');
 
-  // 4. 验证确认弹窗清空已填普通字段/动态报价字段 vs 保留选填 blank 字段：
-  // 主动删空普通已填项（含解绑报价）必须回到未填写待处理状态，不得静默转为 blank；原本为 blank 的选填项未手填时保持 blank。
-  const { summarizeFillStats } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
+  // 4. 验证用户在弹窗中人工改写某字段值后，单节重新生成其他章节重建底稿时人工修改值与跨轨技术章附件均 100% 保留！
+  const footerField = fieldsPayload.fields.find(f => f.name === '供货周期承诺');
+  await persistUserOverridesToChapterArtifacts({
+    workspaceStore: mockStore,
+    openXmlHelperService: service,
+    prevFields: fieldsPayload.fields,
+    nextEntries: {
+      [footerField.id]: { value: '合同签订后20日历天内加急交付（人工确认修改）' },
+    },
+  });
+  // 单节重跑 c_eco（isSingleSection = true）
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: mockStore,
+    scopedChapterIds: ['c_eco'],
+    ruleId: 'energy-eco-list',
+    isSingleSection: true,
+    template: ecoUnified.template,
+    fill: ecoUnified.fill,
+    outline,
+  });
+  await assembleBusinessTemplateFromChapterArtifacts({
+    workspaceStore: mockStore,
+    openXmlHelperService: service,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+    preferredNodeIds: ['c_eco'],
+  });
+  assert.equal(
+    fieldsPayload.fields.find(f => f.name === '供货周期承诺')?.value,
+    '合同签订后20日历天内加急交付（人工确认修改）',
+    '单节重跑其他章节重建底稿后，用户手工确认修改的值必须无损保留',
+  );
+  assert.equal(
+    fieldsPayload.chapters.filter(c => c.generated && c.generated.after === 'c_tech').length,
+    1,
+    '单节重跑其他章节不得误删挂接在技术小节后的人员证明附件',
+  );
+
+  // 5. 验证确认弹窗清空已填普通字段/动态报价字段 vs 保留选填 blank 字段
   const dialogFields = [
     { id: 'df_name', name: '投标人名称', subject: '投标人', fill_by: 'ai', kind: 'text', value: '甲公司' },
     { id: 'df_price', name: '投标总价', subject: '投标人', fill_by: 'ai', kind: 'text', value: '120000.00', fact_ref: { fact_key: 'bid_total_amount', form: 'amount' } },
@@ -2017,131 +2108,1303 @@ test('双模态商务专项指南底座：固定行高 Exact 松绑为 AtLeast�
   ];
   const afterClearEntries = buildConfirmedEntries(
     dialogFields,
-    [], // 用户在弹窗中删空了投标人名称与投标总价，且未填写节能产品名称
+    [],
     outline,
     { bid_total_amount: { status: 'ready', value: '120000.00', uppercase: '壹拾贰万元整' } },
   );
-  assert.equal(afterClearEntries.df_name, undefined, '删空普通必填字段不得静默写入 blank: true');
-  assert.equal(afterClearEntries.df_price, undefined, '删空动态报价字段须解除 fact_ref 绑定且不得静默转为 blank');
-  assert.deepEqual(afterClearEntries.df_opt, { blank: true }, '原本为选填留空 blank 的字段未输入内容时仍保持 blank');
+  assert.equal(afterClearEntries.df_name, undefined);
+  assert.equal(afterClearEntries.df_price, undefined);
+  assert.deepEqual(afterClearEntries.df_opt, { blank: true });
   const mergedDialogFields = dialogFields.map((f) => {
     const clean = { id: f.id, name: f.name, subject: f.subject, fill_by: f.fill_by, kind: f.kind };
     return afterClearEntries[f.id] ? { ...clean, ...afterClearEntries[f.id] } : clean;
   });
-  const afterClearStats = summarizeFillStats(mergedDialogFields);
-  assert.equal(afterClearStats.unresolved.length, 2, '被删空的普通字段与报价字段均计入待处理项');
-  assert.equal(countPendingUnits(mergedDialogFields, ['df_name', 'df_price', 'df_opt']), 2, '导出待处理计数为 2，选填留空项不计入');
+  assert.equal(summarizeFillStats(mergedDialogFields).unresolved.length, 2);
+  assert.equal(countPendingUnits(mergedDialogFields, ['df_name', 'df_price', 'df_opt']), 2);
+});
 
-  // 5. 验证按章切片 generated.after 跨章挂载拦截与按任务归属精准清理不重复
-  const fullOutline = [
-    ...outline,
-    { id: 'c_tech', title: '技术服务方案', content_mode: 'ai-generate' },
-  ];
-  // 5.1 专项任务（energy-eco-list）或单节重跑（single-section）跨章挂到技术章或其他商务章必须作为阻塞错误拒绝
-  const crossFromEco = checkBusinessTemplateFillResult(
-    JSON.stringify({
-      values: [{ name: '项目包号', value: '/' }, { name: '越界说明', value: '测试' }],
-      rows: [],
-      unresolved: [],
-      blank: [
-        { name: '节能产品名称', reason: '无证书留空' },
-        { name: '节能认证证书编号', reason: '无证书留空' },
+// 评审五项缺陷回归：1) 同章两张同结构规则表乱序 [T2, T1] 不串位；2) 改清单表第 2 行不覆盖第 3 行；3) 不同主体同名字段不误合并；4) 复合表自动扩行不复制表头不漏扩；5) 含纵向合并空白续接格的样板行扩行不报错。
+test('评审五项缺陷回归：规则表乱序防串位、清单单行人工覆盖隔离、跨章不同主体防合并、复合表自动扩行、纵向合并续接格扩行', async () => {
+  const {
+    inferTableExpansions,
+    splitAndSaveUnifiedChapterArtifacts,
+    assembleBusinessTemplateFromChapterArtifacts,
+    persistUserOverridesToChapterArtifacts,
+    renderBusinessTemplate,
+  } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
+  const {
+    validateUnifiedBusinessFillContract,
+    validateUnifiedRulePageContract,
+  } = require('../electron/services/contentTools/businessAndRuleValidatorTool.cjs');
+
+  // === 1. 同章两张同结构规则表按 [T2, T1] 乱序提交：汇总后各回各表，绝不互换 ===
+  const ruleTableXml = (clauseText) => '<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblW w:w="0" w:type="auto"/></w:tblPr>'
+    + '<w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="4500"/></w:tblGrid>'
+    + `<w:tr>${cell(para('条款内容'))}${cell(para('响应情况'))}</w:tr>`
+    + `<w:tr>${cell(para(clauseText))}${cell(para(''))}</w:tr>`
+    + '</w:tbl>';
+  const rpSourceName = 'review-rule-order-source';
+  const rpScanned = await scanFile(rpSourceName, [
+    para('偏离表汇总', '<w:pStyle w:val="1"/>'),
+    para('一、技术偏离表'),
+    ruleTableXml('技术条款A'),
+    para('二、商务偏离表'),
+    ruleTableXml('商务条款B'),
+    sectPr(),
+  ].join(''), [
+    { id: 'c_rp', title: '偏离表汇总', auto_fill: true, rule_page: true, start_block: 0, end_block: 5 },
+  ]);
+  const rpOutline = [{ id: 'c_rp', title: '偏离表汇总', content_mode: 'rule-page', rule_basis: 'both' }];
+  const rpCands = rpScanned.candidates.filter(c => c.chapter_id === 'c_rp');
+  assert.equal(rpCands.length, 2, '应扫出两张规则表各自的 1 个待填格');
+  const rpArts = new Map();
+  let rpFieldsPayload = null;
+  let rpSavedRules = null;
+  const rpStore = {
+    hasBidTemplate: () => true,
+    hasAssembledBidTemplate: () => Boolean(rpFieldsPayload),
+    readBidTemplateScan: () => ({ version: 1, chapters: rpScanned.chapters, contexts: rpScanned.contexts, candidates: rpScanned.candidates }),
+    readBidTemplateText: () => rpScanned.text,
+    readContentGenerationRuntime: () => ({ runtimeFacts: {} }),
+    getBidTemplateSourceRelativePath: () => `technical-plan/${rpSourceName}.docx`,
+    getBidTemplateBlankRelativePath: () => 'technical-plan/review-rp-blank.docx',
+    getBidTemplateGeneratedBaseRelativePath: () => 'technical-plan/review-rp-gen.docx',
+    getBidTemplateBaseRelativePath: () => 'technical-plan/review-rp-blank.docx',
+    getBidTemplateRelativePath: () => 'technical-plan/review-rp-filled.docx',
+    getBidTemplateFieldsRelativePath: () => 'technical-plan/review-rp-fields.json',
+    resolveWorkspaceFilePath: rel => path.join(workspace, rel),
+    readBidTemplateFields: () => JSON.parse(fs.readFileSync(path.join(workspace, 'technical-plan/review-rp-fields.json'), 'utf8')),
+    writeBidTemplateFieldsPayload: next => {
+      rpFieldsPayload = JSON.parse(JSON.stringify(next));
+      fs.writeFileSync(path.join(workspace, 'technical-plan/review-rp-fields.json'), JSON.stringify(next, null, 2), 'utf8');
+      return rpFieldsPayload;
+    },
+    readRulePageTables: () => rpSavedRules,
+    saveRulePageTables: next => { rpSavedRules = JSON.parse(JSON.stringify(next)); },
+    readBusinessChapterArtifact: id => (rpArts.has(id) ? JSON.parse(JSON.stringify(rpArts.get(id))) : null),
+    writeBusinessChapterArtifact: (id, data) => { rpArts.set(id, JSON.parse(JSON.stringify(data))); },
+    readBusinessChapterArtifacts: () => [...rpArts.entries()].map(([key, data]) => ({ key, data: JSON.parse(JSON.stringify(data)) })),
+    removeBusinessChapterArtifacts: () => {},
+    loadTechnicalPlan: () => ({ outlineData: { outline: rpOutline } }),
+  };
+  const rpCatalog = {
+    read(key) {
+      if (key === 'outline.tree') return { outline: rpOutline };
+      if (key === 'tender.analysis') return { scoringReferences: {} };
+      if (key === 'credentials.library') return { imageIds: new Set() };
+      if (key === 'runtime.facts') return {};
+      throw new Error(`unexpected key: ${key}`);
+    },
+  };
+  // 故意按 [T2, T1] 倒序提交两张规则表
+  const rpPayload = {
+    template: {
+      fields: [
+        { name: '技术偏离响应', subject: '技术偏离表', fill_by: 'rule', candidate_ids: [rpCands[0].candidate_id] },
+        { name: '商务偏离响应', subject: '商务偏离表', fill_by: 'rule', candidate_ids: [rpCands[1].candidate_id] },
       ],
-      generated: [{
-        mode: 'attach',
-        after: '3',
-        title: '越界挂到技术章的附件',
-        basis: '测试',
-        blocks: [{ text: '{{越界说明}}' }],
-        fields: [{ name: '越界说明', subject: '投标人', kind: 'text', fill_by: 'ai' }],
-      }],
-    }),
-    buildFillUnits(ecoFields),
-    new Set(),
-    fullOutline,
-    { fields: ecoFields, chapters: [fieldsPayload.chapters[1]] },
-    {},
-    { targetNodeIds: ['c_eco'], ruleId: 'energy-eco-list', mode: 'single-section', activeTemplateChapterIds: ['c_bid', 'c_eco'] },
-  );
-  assert.ok(crossFromEco.issues.some(i => i.severity === 'blocking' && /不在当前任务负责的目标章节范围内/.test(i.message)));
+      ignored_candidate_ids: [],
+    },
+    tables: [
+      { id: 'T2', rows: [{ from: 2, values: { 响应情况: '商务无偏离-应入表二' } }] },
+      { id: 'T1', rows: [{ from: 2, values: { 响应情况: '技术无偏离-应入表一' } }] },
+    ],
+    unresolved: [],
+  };
+  const rpValidated = await validateUnifiedRulePageContract({
+    rawContent: JSON.stringify(rpPayload),
+    workspaceStore: rpStore,
+    openXmlHelperService: service,
+    catalog: rpCatalog,
+    targetNodeIds: ['c_rp'],
+  });
+  assert.deepEqual(rpValidated.issues, []);
+  assert.deepEqual(rpValidated.value.rawTables.map(t => [t.source_spec_id, t.chapter_spec_index]), [['T1', 0], ['T2', 1]]);
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: rpStore,
+    outline: rpOutline,
+    ruleId: 'rule-page',
+    isRulePage: true,
+    scopedChapterIds: ['c_rp'],
+    template: rpValidated.value.template,
+    fill: rpValidated.value.fill,
+    ruleTables: rpValidated.value.rawTables,
+    ruleUnresolved: rpValidated.value.rawUnresolved,
+  });
+  await assembleBusinessTemplateFromChapterArtifacts({
+    workspaceStore: rpStore,
+    openXmlHelperService: service,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+  });
+  await renderBusinessTemplate({
+    workspaceStore: rpStore,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+    openXmlHelperService: service,
+    fields: rpFieldsPayload.fields,
+  });
+  const rpXml = documentXml('technical-plan/review-rp-filled.docx');
+  const rpTablesXml = [...rpXml.matchAll(/<w:tbl>[\s\S]*?<\/w:tbl>/g)].map(m => m[0].replace(/<[^>]+>/g, ''));
+  assert.equal(rpTablesXml.length, 2);
+  assert.match(rpTablesXml[0], /技术条款A[\s\S]*技术无偏离-应入表一/, '第一张表必须填入 T1 的内容');
+  assert.match(rpTablesXml[1], /商务条款B[\s\S]*商务无偏离-应入表二/, '第二张表必须填入 T2 的内容');
 
-  // 5.2 通用模板填写（template-fill）禁止挂到专项商务章 c_eco，但允许挂到技术章 c_tech，且重试时自动替换不重复、其他章单节重跑时保留不误删
-  const crossToSpecialized = checkBusinessTemplateFillResult(
-    JSON.stringify({
-      values: [{ name: '项目包号', value: '/' }, { name: '跨任务说明', value: '测试' }],
+  // === 2 & 3. 清单表仅改第 2 行不覆盖第 3 行 + 跨章不同主体同名字段（投标人/制造商「联系电话」）不误合并 ===
+  const listAndSubjectName = 'review-override-subject-source';
+  const multiRowTable = '<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblW w:w="0" w:type="auto"/></w:tblPr>'
+    + '<w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="4500"/></w:tblGrid>'
+    + `<w:tr>${cell(para('产品名称'))}${cell(para('规格型号'))}</w:tr>`
+    + `<w:tr>${cell(para(''))}${cell(para(''))}</w:tr>`
+    + `<w:tr>${cell(para(''))}${cell(para(''))}</w:tr>`
+    + `<w:tr>${cell(para(''))}${cell(para(''))}</w:tr>`
+    + '</w:tbl>';
+  const lsScanned = await scanFile(listAndSubjectName, [
+    para('投标书', '<w:pStyle w:val="1"/>'),
+    para('联系电话：__________'),
+    para('制造商授权书', '<w:pStyle w:val="1"/>'),
+    para('联系电话：__________'),
+    para('配置清单', '<w:pStyle w:val="1"/>'),
+    multiRowTable,
+    sectPr(),
+  ].join(''), [
+    { id: 'c_b', title: '投标书', auto_fill: true, start_block: 0, end_block: 2 },
+    { id: 'c_m', title: '制造商授权书', auto_fill: true, start_block: 2, end_block: 4 },
+    { id: 'c_l', title: '配置清单', auto_fill: true, start_block: 4, end_block: 6 },
+  ]);
+  const lsOutline = [
+    { id: 'c_b', title: '投标书', content_mode: 'bid-letter' },
+    { id: 'c_m', title: '制造商授权书', content_mode: 'template-fill' },
+    { id: 'c_l', title: '配置清单', content_mode: 'product-config-list' },
+  ];
+  const lsArts = new Map();
+  let lsFieldsPayload = null;
+  const lsStore = {
+    hasBidTemplate: () => true,
+    hasAssembledBidTemplate: () => Boolean(lsFieldsPayload),
+    readBidTemplateScan: () => ({ version: 1, chapters: lsScanned.chapters, contexts: lsScanned.contexts, candidates: lsScanned.candidates }),
+    readBidTemplateText: () => lsScanned.text,
+    readContentGenerationRuntime: () => ({ runtimeFacts: {} }),
+    getBidTemplateSourceRelativePath: () => `technical-plan/${listAndSubjectName}.docx`,
+    getBidTemplateBlankRelativePath: () => 'technical-plan/review-ls-blank.docx',
+    getBidTemplateGeneratedBaseRelativePath: () => 'technical-plan/review-ls-gen.docx',
+    getBidTemplateBaseRelativePath: () => 'technical-plan/review-ls-blank.docx',
+    getBidTemplateRelativePath: () => 'technical-plan/review-ls-filled.docx',
+    getBidTemplateFieldsRelativePath: () => 'technical-plan/review-ls-fields.json',
+    resolveWorkspaceFilePath: rel => path.join(workspace, rel),
+    readBidTemplateFields: () => JSON.parse(fs.readFileSync(path.join(workspace, 'technical-plan/review-ls-fields.json'), 'utf8')),
+    writeBidTemplateFieldsPayload: next => {
+      lsFieldsPayload = JSON.parse(JSON.stringify(next));
+      fs.writeFileSync(path.join(workspace, 'technical-plan/review-ls-fields.json'), JSON.stringify(next, null, 2), 'utf8');
+      return lsFieldsPayload;
+    },
+    readRulePageTables: () => null,
+    readBusinessChapterArtifact: id => (lsArts.has(id) ? JSON.parse(JSON.stringify(lsArts.get(id))) : null),
+    writeBusinessChapterArtifact: (id, data) => { lsArts.set(id, JSON.parse(JSON.stringify(data))); },
+    readBusinessChapterArtifacts: () => [...lsArts.entries()].map(([key, data]) => ({ key, data: JSON.parse(JSON.stringify(data)) })),
+    removeBusinessChapterArtifacts: () => {},
+    loadTechnicalPlan: () => ({ outlineData: { outline: lsOutline } }),
+  };
+  const bidderPhoneCand = lsScanned.candidates.find(c => c.chapter_id === 'c_b');
+  const mfrPhoneCand = lsScanned.candidates.find(c => c.chapter_id === 'c_m');
+  const listCands = lsScanned.candidates.filter(c => c.chapter_id === 'c_l');
+  const listTableId = listCands[0].table_id;
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: lsStore,
+    outline: lsOutline,
+    ruleId: 'bid-letter',
+    scopedChapterIds: ['c_b'],
+    template: {
+      fields: [{ name: '联系电话', subject: '投标人', fill_by: 'ai', candidate_ids: [bidderPhoneCand.candidate_id] }],
+      ignored_candidate_ids: [],
+    },
+    fill: { values: [{ name: '联系电话', value: '022-11111111' }], rows: [], unresolved: [] },
+  });
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: lsStore,
+    outline: lsOutline,
+    ruleId: 'template-fill',
+    scopedChapterIds: ['c_m'],
+    template: {
+      fields: [{ name: '联系电话', subject: '制造商', fill_by: 'ai', candidate_ids: [mfrPhoneCand.candidate_id] }],
+      ignored_candidate_ids: [],
+    },
+    fill: { values: [{ name: '联系电话', value: '010-99999999' }], rows: [], unresolved: [] },
+  });
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: lsStore,
+    outline: lsOutline,
+    ruleId: 'product-config-list',
+    scopedChapterIds: ['c_l'],
+    template: {
+      fields: [
+        { name: '产品名称', subject: '投标产品', fill_by: 'ai', candidate_ids: listCands.filter(c => c.column_number === 1).map(c => c.candidate_id) },
+        { name: '规格型号', subject: '投标产品', fill_by: 'ai', candidate_ids: listCands.filter(c => c.column_number === 2).map(c => c.candidate_id) },
+      ],
+      ignored_candidate_ids: [],
+    },
+    fill: {
+      values: [],
+      rows: [
+        { table_id: listTableId, row: 2, values: [{ name: '产品名称', value: '设备甲' }, { name: '规格型号', value: 'M-01' }] },
+        { table_id: listTableId, row: 3, values: [{ name: '产品名称', value: '设备乙' }, { name: '规格型号', value: 'M-02' }] },
+        { table_id: listTableId, row: 4, values: [{ name: '产品名称', value: '设备丙' }, { name: '规格型号', value: 'M-03' }] },
+      ],
+      unresolved: [],
+    },
+  });
+  await assembleBusinessTemplateFromChapterArtifacts({
+    workspaceStore: lsStore,
+    openXmlHelperService: service,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+  });
+  const bidderPhoneField = lsFieldsPayload.fields.find(f => f.subject === '投标人');
+  const mfrPhoneField = lsFieldsPayload.fields.find(f => f.subject === '制造商');
+  assert.ok(bidderPhoneField && mfrPhoneField && bidderPhoneField.name !== mfrPhoneField.name, '不同主体的同名字段必须拆分为独立字段名');
+  assert.equal(bidderPhoneField.value, '022-11111111');
+  assert.equal(mfrPhoneField.value, '010-99999999', '投标人与制造商联系电话不得共用同一号码');
+
+  // 仅人工修改第 2 行（row=2）的“规格型号”，验证重建底稿后第 3、4 行不被覆盖
+  const row2ModelField = lsFieldsPayload.fields.find(f => f.name === '规格型号' && f.row === 2);
+  const fullEntries = Object.fromEntries(lsFieldsPayload.fields.map(f => [f.id, { value: f.value }]));
+  fullEntries[row2ModelField.id] = { value: 'M-01-人工改' };
+  await persistUserOverridesToChapterArtifacts({
+    workspaceStore: lsStore,
+    openXmlHelperService: service,
+    prevFields: lsFieldsPayload.fields,
+    nextEntries: fullEntries,
+  });
+  assert.equal(lsArts.get('c_l').user_overrides['name\u0000规格型号'], undefined, '表格行修改不得写入整列通用覆盖键');
+  // 模拟重生成其他章后重新汇总组装底稿
+  await assembleBusinessTemplateFromChapterArtifacts({
+    workspaceStore: lsStore,
+    openXmlHelperService: service,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+    preferredNodeIds: ['c_b'],
+  });
+  assert.equal(lsFieldsPayload.fields.find(f => f.name === '规格型号' && f.row === 2)?.value, 'M-01-人工改');
+  assert.equal(lsFieldsPayload.fields.find(f => f.name === '规格型号' && f.row === 3)?.value, 'M-02', '未修改的第 3 行不得被第 2 行覆盖');
+  assert.equal(lsFieldsPayload.fields.find(f => f.name === '规格型号' && f.row === 4)?.value, 'M-03', '未修改的第 4 行不得被第 2 行覆盖');
+
+  // === 4. 复合表格（第 1 行投标人信息 + 第 2 行列头 + 第 3 行数据样板 + 第 4 行合计）自动扩行不复制表头不漏扩 ===
+  const compositeTable = '<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblW w:w="0" w:type="auto"/></w:tblPr>'
+    + '<w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="3500"/><w:gridCol w:w="3500"/></w:tblGrid>'
+    + `<w:tr>${cell(para('投标人名称：__________'), '<w:gridSpan w:val="3"/>')}</w:tr>`
+    + `<w:tr>${cell(para('序号'))}${cell(para('产品名称'))}${cell(para('数量'))}</w:tr>`
+    + `<w:tr>${cell(para('1'))}${cell(para(''))}${cell(para(''))}</w:tr>`
+    + `<w:tr>${cell(para('合计'))}${cell(para('总数量：__________'), '<w:gridSpan w:val="2"/>')}</w:tr>`
+    + '</w:tbl>';
+  const compName = 'review-composite-expand-source';
+  const compScanned = await scanFile(compName, [
+    para('产品配置清单', '<w:pStyle w:val="1"/>'),
+    compositeTable,
+    sectPr(),
+  ].join(''), [{ id: 'c_comp', title: '产品配置清单', auto_fill: true, start_block: 0, end_block: 2 }]);
+  const compOutline = [{ id: 'c_comp', title: '产品配置清单', content_mode: 'product-config-list' }];
+  const compCands = compScanned.candidates;
+  const headerCand = compCands.find(c => c.row_number === 1);
+  const prodCand = compCands.find(c => c.row_number === 3 && c.column_number === 2);
+  const qtyCand = compCands.find(c => c.row_number === 3 && c.column_number === 3);
+  const totalCand = compCands.find(c => c.row_number === 4);
+  const compTableId = prodCand.table_id;
+  const compTemplate = {
+    fields: [
+      { name: '投标人名称', subject: '投标人', fill_by: 'ai', candidate_ids: [headerCand.candidate_id] },
+      { name: '序号', subject: '投标产品', fill_by: 'ai', candidate_ids: ['p_seq'] },
+      { name: '产品名称', subject: '投标产品', fill_by: 'ai', candidate_ids: [prodCand.candidate_id] },
+      { name: '数量', subject: '投标产品', fill_by: 'ai', candidate_ids: [qtyCand.candidate_id] },
+      { name: '总数量', subject: '投标产品', fill_by: 'ai', candidate_ids: [totalCand.candidate_id] },
+    ],
+    ignored_candidate_ids: [],
+    positions: [{ id: 'p_seq', at: 'b1.r3.c1.p1', op: 'span', text: '1' }],
+  };
+  const makeCompFill = (count) => ({
+    values: [
+      { name: '投标人名称', value: '易标测试科技有限公司' },
+      { name: '总数量', value: `${count * 10}台` },
+    ],
+    rows: Array.from({ length: count }, (_, idx) => ({
+      table_id: compTableId,
+      row: 3 + idx,
+      values: [
+        { name: '序号', value: String(idx + 1) },
+        { name: '产品名称', value: `主机-${idx + 1}` },
+        { name: '数量', value: '10台' },
+      ],
+    })),
+    unresolved: [],
+  });
+  // 填 2 条数据（row 3, 4）-> 必须从 template_row=3 扩成 2 行，绝不漏扩
+  assert.deepEqual(inferTableExpansions(compTemplate, makeCompFill(2), compCands).table_expansions, [
+    { table_id: compTableId, template_row: 3, row_count: 2 },
+  ]);
+  // 填 3 条数据（row 3, 4, 5）-> 必须从 template_row=3 扩成 3 行，绝不复制第 1 行投标人信息
+  assert.deepEqual(inferTableExpansions(compTemplate, makeCompFill(3), compCands).table_expansions, [
+    { table_id: compTableId, template_row: 3, row_count: 3 },
+  ]);
+  const compStore = {
+    hasBidTemplate: () => true,
+    readBidTemplateScan: () => ({ version: 1, chapters: compScanned.chapters, contexts: compScanned.contexts, candidates: compCands }),
+    getBidTemplateSourceRelativePath: () => `technical-plan/${compName}.docx`,
+    getBidTemplateRelativePath: () => 'technical-plan/review-comp-filled.docx',
+    resolveWorkspaceFilePath: rel => path.join(workspace, rel),
+  };
+  const compCatalog = {
+    read(key) {
+      if (key === 'outline.tree') return { outline: compOutline };
+      if (key === 'credentials.library') return { imageIds: new Set() };
+      if (key === 'runtime.facts') return {};
+      throw new Error(`unexpected key: ${key}`);
+    },
+  };
+  for (const rowCount of [2, 3]) {
+    const checkRes = await validateUnifiedBusinessFillContract({
+      rawContent: JSON.stringify({ template: compTemplate, fill: makeCompFill(rowCount) }),
+      workspaceStore: compStore,
+      openXmlHelperService: service,
+      catalog: compCatalog,
+      targetNodeIds: ['c_comp'],
+      ruleId: 'product-config-list',
+      mode: 'normal',
+    });
+    assert.deepEqual(checkRes.issues, [], `复合表填 ${rowCount} 行应零报错：${JSON.stringify(checkRes.issues)}`);
+    assert.equal((checkRes.filledPreviewText.match(/易标测试科技有限公司/g) || []).length, 1, '表头投标人信息行只能出现 1 次，不得被扩行复制');
+    assert.match(checkRes.filledPreviewText, new RegExp(`主机-${rowCount}`), '应包含扩出的最后一条数据');
+    assert.match(checkRes.filledPreviewText, new RegExp(`总数量：${rowCount * 10}台`), '表底合计行应顺延并正常填入');
+  }
+
+  // === 5. 样板行含纵向合并空白续接格（vMerge continue）时扩行不报错且保留合并续接标记 ===
+  const vMergeTable = '<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblW w:w="0" w:type="auto"/></w:tblPr>'
+    + '<w:tblGrid><w:gridCol w:w="2200"/><w:gridCol w:w="3800"/><w:gridCol w:w="3000"/></w:tblGrid>'
+    + `<w:tr>${cell(para('系统分类'))}${cell(para('设备名称'))}${cell(para('数量'))}</w:tr>`
+    + `<w:tr>${cell(para('核心设备'), '<w:vMerge w:val="restart"/>')}${cell(para('示例主机（参考）'))}${cell(para('1台'))}</w:tr>`
+    + `<w:tr>${cell(para(''), '<w:vMerge/>')}${cell(para(''))}${cell(para(''))}</w:tr>`
+    + '</w:tbl>';
+  const vmName = 'review-vmerge-expand-source';
+  const vmScanned = await scanFile(vmName, [
+    para('分系统设备表', '<w:pStyle w:val="1"/>'),
+    vMergeTable,
+    sectPr(),
+  ].join(''), [{ id: 'c_vm', title: '分系统设备表', auto_fill: true, start_block: 0, end_block: 2 }]);
+  assert.equal(vmScanned.candidates.length, 2, '第 3 行纵向合并空白续接格不生成候选，仅第 2、3 列生成 2 个候选');
+  const vmDevCand = vmScanned.candidates.find(c => c.column_number === 2);
+  const vmQtyCand = vmScanned.candidates.find(c => c.column_number === 3);
+  await service.runJob({
+    action: 'apply-template-fields',
+    request: {
+      input: `technical-plan/${vmName}.docx`,
+      output: 'technical-plan/review-vmerge-template.docx',
+      fields_output: 'technical-plan/review-vmerge-fields.json',
+      fields: [
+        { candidate_id: vmDevCand.candidate_id, name: '设备名称', subject: '投标产品', fill_by: 'ai' },
+        { candidate_id: vmQtyCand.candidate_id, name: '数量', subject: '投标产品', fill_by: 'ai' },
+      ],
+      ignored_candidate_ids: [],
+      table_expansions: [{ table_id: vmDevCand.table_id, template_row: 3, row_count: 4 }],
+    },
+    timeoutMs: 60000,
+  });
+  const vmDefs = readJson('technical-plan/review-vmerge-fields.json');
+  assert.equal(vmDefs.fields.length, 8, '扩至 4 行数据后应准确生成 4×2=8 个字段控件，不因续接格多出未分类候选');
+  const vmOutXml = documentXml('technical-plan/review-vmerge-template.docx');
+  assertWordStructure(vmOutXml, '纵向合并续接格扩行');
+  const vmRows = [...vmOutXml.matchAll(/<w:tr[\s\S]*?<\/w:tr>/g)].map(m => m[0]);
+  assert.equal(vmRows.length, 6, '表头 1 行 + 起始示例 1 行 + 扩行后数据 4 行 = 共 6 行');
+  for (let rowIdx = 2; rowIdx < 6; rowIdx += 1) {
+    const firstCell = vmRows[rowIdx].match(/<w:tc>[\s\S]*?<\/w:tc>/)?.[0] || '';
+    assert.match(firstCell, /<w:vMerge\s*\/>/, `第 ${rowIdx + 1} 行首列应保留纵向合并续接属性`);
+  }
+});
+
+// 评审二轮两项缺陷回归：1) 跨章金额联动（甲章绑定动态事实，乙章 links 引用甲章）拆分与组装后保留取值、fact_ref、弹窗联动并支持改价刷新；2) 仅含标题+待删格式说明段的章节在 removals 清理后允许 generated mode="body" 补写正文。
+test('评审二轮回归：跨章金额联动保留与改价刷新、删除格式说明后允许 mode=body 补写正文', async () => {
+  const {
+    splitAndSaveUnifiedChapterArtifacts,
+    assembleBusinessTemplateFromChapterArtifacts,
+    applyRuntimeFactsToFields,
+    loadBusinessFillReview,
+  } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
+  const {
+    validateUnifiedBusinessFillContract,
+  } = require('../electron/services/contentTools/businessAndRuleValidatorTool.cjs');
+
+  // === 1. 跨章金额联动：甲章小写总价绑定动态事实，乙章大写金额引用甲章 ===
+  const linkSourceName = 'review2-cross-link-source';
+  const linkScanned = await scanFile(linkSourceName, [
+    para('投标书', '<w:pStyle w:val="1"/>'),
+    para('本项目投标总价小写：_____元。'),
+    para('唱标一览表', '<w:pStyle w:val="1"/>'),
+    para('本项目投标总价大写：_____。'),
+    sectPr(),
+  ].join(''), [
+    { id: 'c_bid', title: '投标书', auto_fill: true, start_block: 0, end_block: 2 },
+    { id: 'c_open', title: '唱标一览表', auto_fill: true, start_block: 2, end_block: 4 },
+  ]);
+  const linkOutline = [
+    { id: 'c_bid', title: '投标书', content_mode: 'template-fill' },
+    { id: 'c_open', title: '唱标一览表', content_mode: 'template-fill' },
+  ];
+  const bidCand = linkScanned.candidates.find(c => c.chapter_id === 'c_bid');
+  const openCand = linkScanned.candidates.find(c => c.chapter_id === 'c_open');
+  assert.ok(bidCand && openCand, '甲乙两章应各扫出 1 个金额待填候选');
+
+  let currentFacts = {
+    bid_total_amount: { value: '689400.00', uppercase: '陆拾捌万玖仟肆佰元整' },
+  };
+  const linkArts = new Map();
+  let linkFieldsPayload = null;
+  const linkStore = {
+    hasBidTemplate: () => true,
+    hasAssembledBidTemplate: () => Boolean(linkFieldsPayload),
+    readBidTemplateScan: () => ({ version: 1, chapters: linkScanned.chapters, contexts: linkScanned.contexts, candidates: linkScanned.candidates }),
+    readBidTemplateText: () => linkScanned.text,
+    readContentGenerationRuntime: () => ({ runtimeFacts: currentFacts }),
+    getBidTemplateSourceRelativePath: () => `technical-plan/${linkSourceName}.docx`,
+    getBidTemplateBlankRelativePath: () => 'technical-plan/review2-link-blank.docx',
+    getBidTemplateGeneratedBaseRelativePath: () => 'technical-plan/review2-link-gen.docx',
+    getBidTemplateBaseRelativePath: () => 'technical-plan/review2-link-blank.docx',
+    getBidTemplateRelativePath: () => 'technical-plan/review2-link-filled.docx',
+    getBidTemplateFieldsRelativePath: () => 'technical-plan/review2-link-fields.json',
+    resolveWorkspaceFilePath: rel => path.join(workspace, rel),
+    readBidTemplateFields: () => JSON.parse(fs.readFileSync(path.join(workspace, 'technical-plan/review2-link-fields.json'), 'utf8')),
+    writeBidTemplateFieldsPayload: next => {
+      linkFieldsPayload = JSON.parse(JSON.stringify(next));
+      fs.writeFileSync(path.join(workspace, 'technical-plan/review2-link-fields.json'), JSON.stringify(next, null, 2), 'utf8');
+      return linkFieldsPayload;
+    },
+    readRulePageTables: () => null,
+    readBusinessChapterArtifact: id => (linkArts.has(id) ? JSON.parse(JSON.stringify(linkArts.get(id))) : null),
+    writeBusinessChapterArtifact: (id, data) => { linkArts.set(id, JSON.parse(JSON.stringify(data))); },
+    readBusinessChapterArtifacts: () => [...linkArts.entries()].map(([key, data]) => ({ key, data: JSON.parse(JSON.stringify(data)) })),
+    removeBusinessChapterArtifacts: () => {},
+    loadTechnicalPlan: () => ({ outlineData: { outline: linkOutline } }),
+  };
+  const linkCatalog = {
+    read(key) {
+      if (key === 'outline.tree') return { outline: linkOutline };
+      if (key === 'credentials.library') return { imageIds: new Set() };
+      if (key === 'runtime.facts') return currentFacts;
+      throw new Error(`unexpected key: ${key}`);
+    },
+  };
+  const linkPayload = {
+    template: {
+      fields: [
+        { name: '投标总价小写', subject: '本项目', fill_by: 'ai', candidate_ids: [bidCand.candidate_id] },
+        { name: '投标总价大写', subject: '本项目', fill_by: 'ai', candidate_ids: [openCand.candidate_id] },
+      ],
+      ignored_candidate_ids: [],
+    },
+    fill: {
+      values: [
+        { name: '投标总价小写', fact_ref: { fact_key: 'bid_total_amount', form: 'amount' } },
+      ],
       rows: [],
       unresolved: [],
-      generated: [{
+      links: [
+        { target: { name: '投标总价大写' }, source: { name: '投标总价小写' }, form: 'uppercase' },
+      ],
+    },
+  };
+  const linkChecked = await validateUnifiedBusinessFillContract({
+    rawContent: JSON.stringify(linkPayload),
+    workspaceStore: linkStore,
+    openXmlHelperService: service,
+    catalog: linkCatalog,
+    targetNodeIds: ['c_bid', 'c_open'],
+    ruleId: 'template-fill',
+    mode: 'normal',
+  });
+  assert.deepEqual(linkChecked.issues, [], `跨章联动沙盒校验应零报错：${JSON.stringify(linkChecked.issues)}`);
+  assert.match(linkChecked.filledPreviewText, /陆拾捌万玖仟肆佰元整/);
+
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: linkStore,
+    outline: linkOutline,
+    ruleId: 'template-fill',
+    isRulePage: false,
+    isSingleSection: false,
+    scopedChapterIds: ['c_bid', 'c_open'],
+    template: linkChecked.value.template,
+    fill: linkChecked.value.fill,
+  });
+  const savedOpenArt = linkArts.get('c_open');
+  assert.equal(savedOpenArt.fill.links.length, 1, '拆分保存后乙章应保留跨章联动声明');
+  assert.equal(savedOpenArt.fill.links[0].source.source_chapter_id, 'c_bid', '跨章联动应记录来源章节 ID');
+
+  const assembledLink = await assembleBusinessTemplateFromChapterArtifacts({
+    workspaceStore: linkStore,
+    openXmlHelperService: service,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+  });
+  const lowerField = assembledLink.payload.fields.find(f => f.name === '投标总价小写');
+  const upperField = assembledLink.payload.fields.find(f => f.name === '投标总价大写');
+  assert.equal(lowerField?.value, '689400.00');
+  assert.equal(upperField?.value, '陆拾捌万玖仟肆佰元整', '组装后乙章大写金额应保留换算结果');
+  assert.deepEqual(upperField?.fact_ref, { fact_key: 'bid_total_amount', form: 'uppercase' }, '组装后乙章应派生并保留动态事实绑定');
+  assert.deepEqual(upperField?.link, { source: lowerField.id, form: 'uppercase' }, '组装后乙章应保留指向甲章最新字段 ID 的联动');
+
+  // 模拟单节改价刷新动态事实，甲乙两章均同步更新
+  currentFacts = {
+    bid_total_amount: { value: '712000.00', uppercase: '柒拾壹万贰仟元整' },
+  };
+  const refreshed = applyRuntimeFactsToFields(assembledLink.payload.fields, currentFacts);
+  assert.equal(refreshed.nextFields.find(f => f.name === '投标总价小写')?.value, '712000.00');
+  assert.equal(refreshed.nextFields.find(f => f.name === '投标总价大写')?.value, '柒拾壹万贰仟元整');
+
+  // 确认弹窗快照仍保留跨章联动关系，前端改甲章小写可实时联动乙章大写
+  const reviewSnapshot = await loadBusinessFillReview({
+    workspaceStore: linkStore,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+    openXmlHelperService: service,
+  });
+  const upperReviewUnit = reviewSnapshot.units.find(u => u.name === '投标总价大写');
+  assert.equal(upperReviewUnit?.value, '柒拾壹万贰仟元整');
+  assert.deepEqual(upperReviewUnit?.link, {
+    key: 'name\u0000投标总价小写',
+    form: 'uppercase',
+    source_name: '投标总价小写',
+  });
+
+  // === 2. 待删格式说明段经 removals 清理后，允许 generated mode="body" 补写正文 ===
+  const noteSourceName = 'review2-removable-note-source';
+  const noteText = '（注：此处附投标人近六个月依法缴纳税收证明复印件并加盖公章）';
+  const noteScanned = await scanFile(noteSourceName, [
+    para('依法缴纳税收证明', '<w:pStyle w:val="1"/>'),
+    para(noteText),
+    sectPr(),
+  ].join(''), [
+    { id: 'c_tax', title: '依法缴纳税收证明', auto_fill: true, start_block: 0, end_block: 2 },
+  ]);
+  assert.equal(noteScanned.chapters[0]?.has_body_content, true, '预扫描删前应因存在格式说明段判为 has_body_content=true');
+  const noteOutline = [{ id: 'c_tax', title: '依法缴纳税收证明', content_mode: 'template-fill' }];
+  const noteArts = new Map();
+  let noteFieldsPayload = null;
+  const noteStore = {
+    hasBidTemplate: () => true,
+    hasAssembledBidTemplate: () => Boolean(noteFieldsPayload),
+    readBidTemplateScan: () => ({ version: 1, chapters: noteScanned.chapters, contexts: noteScanned.contexts, candidates: noteScanned.candidates }),
+    readBidTemplateText: () => noteScanned.text,
+    readContentGenerationRuntime: () => ({ runtimeFacts: {} }),
+    getBidTemplateSourceRelativePath: () => `technical-plan/${noteSourceName}.docx`,
+    getBidTemplateBlankRelativePath: () => 'technical-plan/review2-note-blank.docx',
+    getBidTemplateGeneratedBaseRelativePath: () => 'technical-plan/review2-note-gen.docx',
+    getBidTemplateBaseRelativePath: () => (
+      fs.existsSync(path.join(workspace, 'technical-plan/review2-note-gen.docx'))
+        ? 'technical-plan/review2-note-gen.docx'
+        : 'technical-plan/review2-note-blank.docx'
+    ),
+    getBidTemplateRelativePath: () => 'technical-plan/review2-note-filled.docx',
+    getBidTemplateFieldsRelativePath: () => 'technical-plan/review2-note-fields.json',
+    resolveWorkspaceFilePath: rel => path.join(workspace, rel),
+    readBidTemplateFields: () => JSON.parse(fs.readFileSync(path.join(workspace, 'technical-plan/review2-note-fields.json'), 'utf8')),
+    writeBidTemplateFieldsPayload: next => {
+      noteFieldsPayload = JSON.parse(JSON.stringify(next));
+      fs.writeFileSync(path.join(workspace, 'technical-plan/review2-note-fields.json'), JSON.stringify(next, null, 2), 'utf8');
+      return noteFieldsPayload;
+    },
+    readRulePageTables: () => null,
+    readBusinessChapterArtifact: id => (noteArts.has(id) ? JSON.parse(JSON.stringify(noteArts.get(id))) : null),
+    writeBusinessChapterArtifact: (id, data) => { noteArts.set(id, JSON.parse(JSON.stringify(data))); },
+    readBusinessChapterArtifacts: () => [...noteArts.entries()].map(([key, data]) => ({ key, data: JSON.parse(JSON.stringify(data)) })),
+    removeBusinessChapterArtifacts: () => {},
+    loadTechnicalPlan: () => ({ outlineData: { outline: noteOutline } }),
+  };
+  const noteCatalog = {
+    read(key) {
+      if (key === 'outline.tree') return { outline: noteOutline };
+      if (key === 'credentials.library') return { imageIds: new Set(['img_tax']) };
+      if (key === 'runtime.facts') return {};
+      throw new Error(`unexpected key: ${key}`);
+    },
+  };
+  const ignoredNoteCands = noteScanned.candidates.map(c => c.candidate_id);
+  const bodyGenFill = {
+    values: [{ name: '纳税证明材料说明', value: '本单位近六个月依法缴纳税收，相关完税凭证如下。' }],
+    rows: [],
+    unresolved: [],
+    generated: [
+      {
+        mode: 'body',
+        after: '1',
+        basis: '资格审查要求提供依法缴纳税收证明',
+        blocks: [{ text: '{{纳税证明材料说明}}' }],
+        fields: [{ name: '纳税证明材料说明', subject: '投标人', kind: 'text', fill_by: 'ai' }],
+      },
+    ],
+  };
+
+  // 未删除格式说明时仍被拦截，防止误覆盖真实正文
+  const blockedWithoutRemoval = await validateUnifiedBusinessFillContract({
+    rawContent: JSON.stringify({
+      template: { fields: [], ignored_candidate_ids: ignoredNoteCands },
+      fill: bodyGenFill,
+    }),
+    workspaceStore: noteStore,
+    openXmlHelperService: service,
+    catalog: noteCatalog,
+    targetNodeIds: ['c_tax'],
+    ruleId: 'template-fill',
+    mode: 'normal',
+  });
+  assert.equal(blockedWithoutRemoval.value, null, '未删除说明段时不应允许 mode="body" 补写正文');
+  assert.match(blockedWithoutRemoval.issues.map(i => i.message).join('\n'), /已有正文或待填字段/);
+
+  // 将格式说明段列入 removals 清理后，沙盒校验通过
+  const passedWithRemoval = await validateUnifiedBusinessFillContract({
+    rawContent: JSON.stringify({
+      template: {
+        fields: [],
+        ignored_candidate_ids: ignoredNoteCands,
+        removals: [{ at: 'b1', text: noteText }],
+      },
+      fill: bodyGenFill,
+    }),
+    workspaceStore: noteStore,
+    openXmlHelperService: service,
+    catalog: noteCatalog,
+    targetNodeIds: ['c_tax'],
+    ruleId: 'template-fill',
+    mode: 'normal',
+  });
+  assert.deepEqual(passedWithRemoval.issues, [], `删除格式说明后应允许 mode="body" 补写正文：${JSON.stringify(passedWithRemoval.issues)}`);
+
+  // 拆分落盘并全局组装，确认生成的 body 正文章节与填值完整保留（不被二次组装丢弃）
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: noteStore,
+    outline: noteOutline,
+    ruleId: 'template-fill',
+    isRulePage: false,
+    isSingleSection: false,
+    scopedChapterIds: ['c_tax'],
+    template: passedWithRemoval.value.template,
+    fill: passedWithRemoval.value.fill,
+  });
+  const assembledNote = await assembleBusinessTemplateFromChapterArtifacts({
+    workspaceStore: noteStore,
+    openXmlHelperService: service,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+  });
+  const bodyGenChapter = assembledNote.payload.chapters.find(ch => ch.generated?.mode === 'body' && ch.generated?.after === 'c_tax');
+  assert.ok(bodyGenChapter, '全局组装后应保留经 removals 清理后补充的 mode="body" 正文章节');
+  const bodyGenField = assembledNote.payload.fields.find(f => f.name === '纳税证明材料说明');
+  assert.equal(bodyGenField?.value, '本单位近六个月依法缴纳税收，相关完税凭证如下。');
+
+  // === 3. 万元动态事实绑定 amount_wan：精确整数分折算、占位态与改价同步刷新 ===
+  const { resolveFactRefDisplayValue } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
+  assert.equal(
+    resolveFactRefDisplayValue({ fact_key: 'bid_total_amount', form: 'amount_wan' }, { bid_total_amount: { status: 'ready', cents: 68940000, value: '689400.00' } }),
+    '68.94',
+  );
+  assert.equal(
+    resolveFactRefDisplayValue({ fact_key: 'bid_total_amount', form: 'amount_wan' }, { bid_total_amount: { status: 'ready', cents: 68945025, value: '689450.25' } }),
+    '68.945025',
+  );
+  assert.equal(
+    resolveFactRefDisplayValue({ fact_key: 'bid_total_amount', form: 'amount_wan' }, { bid_total_amount: { status: 'ready', cents: 70000000, value: '700000.00' } }),
+    '70.00',
+  );
+  assert.equal(
+    resolveFactRefDisplayValue({ fact_key: 'bid_total_amount', form: 'amount_wan' }, { bid_total_amount: { status: 'placeholder', cents: null, value: '【待填写：投标总价】' } }),
+    '【待填写：投标总价（万元）】',
+  );
+
+  const wanSourceName = 'review2-wan-factref-source';
+  const wanScanned = await scanFile(wanSourceName, [
+    para('投标函', '<w:pStyle w:val="1"/>'),
+    para('投标总报价：_____万元，大写：_____。'),
+    sectPr(),
+  ].join(''), [
+    { id: 'c_wan', title: '投标函', auto_fill: true, start_block: 0, end_block: 2 },
+  ]);
+  const wanOutline = [{ id: 'c_wan', title: '投标函', content_mode: 'bid-letter' }];
+  const [wanLowerCand, wanUpperCand] = wanScanned.candidates;
+  let wanFacts = {
+    bid_total_amount: { status: 'ready', cents: 68940000, value: '689400.00', uppercase: '陆拾捌万玖仟肆佰元整' },
+  };
+  const wanStore = {
+    hasBidTemplate: () => true,
+    readBidTemplateScan: () => ({ version: 1, chapters: wanScanned.chapters, contexts: wanScanned.contexts, candidates: wanScanned.candidates }),
+    getBidTemplateSourceRelativePath: () => `technical-plan/${wanSourceName}.docx`,
+    getBidTemplateRelativePath: () => 'technical-plan/review2-wan-filled.docx',
+    resolveWorkspaceFilePath: rel => path.join(workspace, rel),
+  };
+  const wanCatalog = {
+    read(key) {
+      if (key === 'outline.tree') return { outline: wanOutline };
+      if (key === 'credentials.library') return { imageIds: new Set() };
+      if (key === 'runtime.facts') return wanFacts;
+      throw new Error(`unexpected key: ${key}`);
+    },
+  };
+  const wanChecked = await validateUnifiedBusinessFillContract({
+    rawContent: JSON.stringify({
+      template: {
+        fields: [
+          { name: '投标总报价万元', subject: '本项目', fill_by: 'ai', candidate_ids: [wanLowerCand.candidate_id] },
+          { name: '投标总报价大写', subject: '本项目', fill_by: 'ai', candidate_ids: [wanUpperCand.candidate_id] },
+        ],
+        ignored_candidate_ids: [],
+      },
+      fill: {
+        values: [
+          { name: '投标总报价万元', fact_ref: { fact_key: 'bid_total_amount', form: 'amount_wan' } },
+          { name: '投标总报价大写', fact_ref: { fact_key: 'bid_total_amount', form: 'uppercase' } },
+        ],
+        rows: [],
+        unresolved: [],
+      },
+    }),
+    workspaceStore: wanStore,
+    openXmlHelperService: service,
+    catalog: wanCatalog,
+    targetNodeIds: ['c_wan'],
+    ruleId: 'bid-letter',
+    mode: 'normal',
+  });
+  assert.deepEqual(wanChecked.issues, [], `万元 fact_ref 校验应零报错：${JSON.stringify(wanChecked.issues)}`);
+  assert.match(wanChecked.filledPreviewText, /68\.94万元/);
+  assert.match(wanChecked.filledPreviewText, /陆拾捌万玖仟肆佰元整/);
+
+  const wanFieldsBefore = [
+    { id: 'f0001', name: '投标总报价万元', kind: 'text', fill_by: 'ai', value: '68.94', fact_ref: { fact_key: 'bid_total_amount', form: 'amount_wan' } },
+    { id: 'f0002', name: '投标总报价大写', kind: 'text', fill_by: 'ai', value: '陆拾捌万玖仟肆佰元整', fact_ref: { fact_key: 'bid_total_amount', form: 'uppercase' } },
+  ];
+  const wanRefreshed = applyRuntimeFactsToFields(wanFieldsBefore, {
+    bid_total_amount: { status: 'ready', cents: 71250050, value: '712500.50', uppercase: '柒拾壹万贰仟伍佰元伍角' },
+  });
+  assert.equal(wanRefreshed.nextFields[0].value, '71.25005', '改价后万元小写应同步精确刷新');
+  assert.equal(wanRefreshed.nextFields[1].value, '柒拾壹万贰仟伍佰元伍角', '改价后大写金额同步刷新');
+});
+
+// 评审三轮六项缺陷回归：1) 无表头规则表跨章改名不丢结果；2) 前章增删重复条目不串后章人工覆盖；3) 生成附件同名不同主体不误合并；4) 目标章含同名清单列时跨章金额联动不丢失；5) 合计行共用列名不触发多扩一行；6) 无标题单段正文不误判为纯标题空壳。
+test('评审三轮回归：规则表改名防丢、重复条目人工值隔离、生成附件防串主体、同名列跨章联动、合计行防多扩、无标题正文判空壳', async () => {
+  const {
+    inferTableExpansions,
+    isTitleOnlyChapter,
+    splitAndSaveUnifiedChapterArtifacts,
+    assembleBusinessTemplateFromChapterArtifacts,
+    persistUserOverridesToChapterArtifacts,
+  } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
+  const {
+    validateUnifiedBusinessFillContract,
+    validateUnifiedRulePageContract,
+  } = require('../electron/services/contentTools/businessAndRuleValidatorTool.cjs');
+
+  // === 1. 无表头规则表字段与商务章撞名消歧后，汇总同步重映射列名并成功落盘 ===
+  const headlessRuleTable = '<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblW w:w="0" w:type="auto"/></w:tblPr>'
+    + '<w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="4500"/></w:tblGrid>'
+    + `<w:tr>${cell(para('条款一'))}${cell(para(''))}</w:tr>`
+    + '</w:tbl>';
+  const rpName = 'review3-rule-rename-source';
+  const rpScanned = await scanFile(rpName, [
+    para('投标书', '<w:pStyle w:val="1"/>'),
+    para('响应情况：_____'),
+    para('偏离表', '<w:pStyle w:val="1"/>'),
+    headlessRuleTable,
+    sectPr(),
+  ].join(''), [
+    { id: 'c_b', title: '投标书', auto_fill: true, start_block: 0, end_block: 2 },
+    { id: 'c_r', title: '偏离表', auto_fill: true, rule_page: true, start_block: 2, end_block: 4 },
+  ]);
+  const rpOutline = [
+    { id: 'c_b', title: '投标书', content_mode: 'template-fill' },
+    { id: 'c_r', title: '偏离表', content_mode: 'rule-page', rule_basis: 'both' },
+  ];
+  const bizCand = rpScanned.candidates.find(c => c.chapter_id === 'c_b');
+  const ruleCand = rpScanned.candidates.find(c => c.chapter_id === 'c_r');
+  const rpArts = new Map();
+  let rpFields = null;
+  let rpSaved = null;
+  const rpStore = {
+    hasBidTemplate: () => true,
+    hasAssembledBidTemplate: () => Boolean(rpFields),
+    readBidTemplateScan: () => ({ version: 1, chapters: rpScanned.chapters, contexts: rpScanned.contexts, candidates: rpScanned.candidates }),
+    readBidTemplateText: () => rpScanned.text,
+    readContentGenerationRuntime: () => ({ runtimeFacts: {} }),
+    getBidTemplateSourceRelativePath: () => `technical-plan/${rpName}.docx`,
+    getBidTemplateBlankRelativePath: () => 'technical-plan/review3-rp-blank.docx',
+    getBidTemplateGeneratedBaseRelativePath: () => 'technical-plan/review3-rp-gen.docx',
+    getBidTemplateBaseRelativePath: () => 'technical-plan/review3-rp-blank.docx',
+    getBidTemplateRelativePath: () => 'technical-plan/review3-rp-filled.docx',
+    getBidTemplateFieldsRelativePath: () => 'technical-plan/review3-rp-fields.json',
+    resolveWorkspaceFilePath: rel => path.join(workspace, rel),
+    readBidTemplateFields: () => JSON.parse(fs.readFileSync(path.join(workspace, 'technical-plan/review3-rp-fields.json'), 'utf8')),
+    writeBidTemplateFieldsPayload: next => {
+      rpFields = JSON.parse(JSON.stringify(next));
+      fs.writeFileSync(path.join(workspace, 'technical-plan/review3-rp-fields.json'), JSON.stringify(next, null, 2), 'utf8');
+      return rpFields;
+    },
+    readRulePageTables: () => rpSaved,
+    saveRulePageTables: next => { rpSaved = JSON.parse(JSON.stringify(next)); },
+    readBusinessChapterArtifact: id => (rpArts.has(id) ? JSON.parse(JSON.stringify(rpArts.get(id))) : null),
+    writeBusinessChapterArtifact: (id, data) => { rpArts.set(id, JSON.parse(JSON.stringify(data))); },
+    readBusinessChapterArtifacts: () => [...rpArts.entries()].map(([key, data]) => ({ key, data: JSON.parse(JSON.stringify(data)) })),
+    removeBusinessChapterArtifacts: () => {},
+    loadTechnicalPlan: () => ({ outlineData: { outline: rpOutline } }),
+  };
+  const rpCatalog = {
+    read(key) {
+      if (key === 'outline.tree') return { outline: rpOutline };
+      if (key === 'tender.analysis') return { scoringReferences: {} };
+      if (key === 'credentials.library') return { imageIds: new Set() };
+      if (key === 'runtime.facts') return {};
+      throw new Error(`unexpected key: ${key}`);
+    },
+  };
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: rpStore,
+    outline: rpOutline,
+    ruleId: 'template-fill',
+    isRulePage: false,
+    isSingleSection: false,
+    scopedChapterIds: ['c_b'],
+    template: { fields: [{ name: '响应情况', subject: '投标人', fill_by: 'ai', candidate_ids: [bizCand.candidate_id] }], ignored_candidate_ids: [] },
+    fill: { values: [{ name: '响应情况', value: '商务全部响应' }], rows: [], unresolved: [] },
+  });
+  const rpCheck = await validateUnifiedRulePageContract({
+    rawContent: JSON.stringify({
+      template: { fields: [{ name: '响应情况', subject: '偏离表', fill_by: 'rule', candidate_ids: [ruleCand.candidate_id] }], ignored_candidate_ids: [] },
+      tables: [{ id: 'T1', rows: [{ from: 1, values: { 响应情况: '技术条款完全响应' } }] }],
+      unresolved: [],
+    }),
+    workspaceStore: rpStore,
+    openXmlHelperService: service,
+    catalog: rpCatalog,
+    targetNodeIds: ['c_r'],
+  });
+  assert.deepEqual(rpCheck.issues, [], `无表头规则表校验应通过：${JSON.stringify(rpCheck.issues)}`);
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: rpStore,
+    outline: rpOutline,
+    ruleId: 'rule-page',
+    isRulePage: true,
+    isSingleSection: false,
+    scopedChapterIds: ['c_r'],
+    template: rpCheck.value.template,
+    fill: rpCheck.value.fill,
+    ruleTables: rpCheck.value.rawTables,
+    ruleUnresolved: rpCheck.value.rawUnresolved,
+  });
+  await assembleBusinessTemplateFromChapterArtifacts({
+    workspaceStore: rpStore,
+    openXmlHelperService: service,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+  });
+  assert.ok(rpSaved?.tables?.length === 1, '规则字段撞名改名后仍应成功保存规则表，不得整批丢失');
+  assert.equal(rpSaved.tables[0].rows[0].cells[0].value, '技术条款完全响应');
+
+  // === 2. 前一章新增重复条目导致后一章全局编号顺延，后章两组同名重复条目人工值不串位 ===
+  const repName = 'review3-repeat-shift-source';
+  const repScanned = await scanFile(repName, [
+    para('第一章 前置章', '<w:pStyle w:val="1"/>'),
+    para('前A1：_____'),
+    para('前A2：_____'),
+    para('前B1：_____'),
+    para('前B2：_____'),
+    para('第二章 目标章', '<w:pStyle w:val="1"/>'),
+    para('组一-1：_____'),
+    para('组一-2：_____'),
+    para('组二-1：_____'),
+    para('组二-2：_____'),
+    sectPr(),
+  ].join(''), [
+    { id: 'c_p1', title: '第一章 前置章', auto_fill: true, start_block: 0, end_block: 5 },
+    { id: 'c_p2', title: '第二章 目标章', auto_fill: true, start_block: 5, end_block: 10 },
+  ]);
+  const repOutline = [
+    { id: 'c_p1', title: '第一章 前置章', content_mode: 'template-fill' },
+    { id: 'c_p2', title: '第二章 目标章', content_mode: 'template-fill' },
+  ];
+  const p1Cands = repScanned.candidates.filter(c => c.chapter_id === 'c_p1');
+  const p2Cands = repScanned.candidates.filter(c => c.chapter_id === 'c_p2');
+  const repArts = new Map();
+  let repFields = null;
+  const repStore = {
+    hasBidTemplate: () => true,
+    hasAssembledBidTemplate: () => Boolean(repFields),
+    readBidTemplateScan: () => ({ version: 1, chapters: repScanned.chapters, contexts: repScanned.contexts, candidates: repScanned.candidates }),
+    readBidTemplateText: () => repScanned.text,
+    readContentGenerationRuntime: () => ({ runtimeFacts: {} }),
+    getBidTemplateSourceRelativePath: () => `technical-plan/${repName}.docx`,
+    getBidTemplateBlankRelativePath: () => 'technical-plan/review3-rep-blank.docx',
+    getBidTemplateGeneratedBaseRelativePath: () => 'technical-plan/review3-rep-gen.docx',
+    getBidTemplateBaseRelativePath: () => 'technical-plan/review3-rep-blank.docx',
+    getBidTemplateRelativePath: () => 'technical-plan/review3-rep-filled.docx',
+    getBidTemplateFieldsRelativePath: () => 'technical-plan/review3-rep-fields.json',
+    resolveWorkspaceFilePath: rel => path.join(workspace, rel),
+    readBidTemplateFields: () => JSON.parse(fs.readFileSync(path.join(workspace, 'technical-plan/review3-rep-fields.json'), 'utf8')),
+    writeBidTemplateFieldsPayload: next => {
+      repFields = JSON.parse(JSON.stringify(next));
+      fs.writeFileSync(path.join(workspace, 'technical-plan/review3-rep-fields.json'), JSON.stringify(next, null, 2), 'utf8');
+      return repFields;
+    },
+    readRulePageTables: () => null,
+    readBusinessChapterArtifact: id => (repArts.has(id) ? JSON.parse(JSON.stringify(repArts.get(id))) : null),
+    writeBusinessChapterArtifact: (id, data) => { repArts.set(id, JSON.parse(JSON.stringify(data))); },
+    readBusinessChapterArtifacts: () => [...repArts.entries()].map(([key, data]) => ({ key, data: JSON.parse(JSON.stringify(data)) })),
+    removeBusinessChapterArtifacts: () => {},
+    loadTechnicalPlan: () => ({ outlineData: { outline: repOutline } }),
+  };
+  // 第 1 次：前章 1 组重复条目（e1），后章 2 组同名重复条目（e2, e3）
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: repStore,
+    outline: repOutline,
+    ruleId: 'template-fill',
+    isRulePage: false,
+    isSingleSection: true,
+    scopedChapterIds: ['c_p1'],
+    template: {
+      fields: [{ name: '前项', subject: '前置', fill_by: 'ai', candidate_ids: [p1Cands[0].candidate_id, p1Cands[1].candidate_id] }],
+      ignored_candidate_ids: [p1Cands[2].candidate_id, p1Cands[3].candidate_id],
+      repeats: [{ entries: [{ from: 'b1' }, { from: 'b2' }] }],
+    },
+    fill: { values: [], rows: [{ table_id: 'e1', row: 1, values: [{ name: '前项', value: '前A1值' }] }], unresolved: [] },
+  });
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: repStore,
+    outline: repOutline,
+    ruleId: 'template-fill',
+    isRulePage: false,
+    isSingleSection: true,
+    scopedChapterIds: ['c_p2'],
+    template: {
+      fields: [{ name: '联系人', subject: '目标', fill_by: 'ai', candidate_ids: p2Cands.map(c => c.candidate_id) }],
+      ignored_candidate_ids: [],
+      repeats: [
+        { entries: [{ from: 'b6' }, { from: 'b7' }] },
+        { entries: [{ from: 'b8' }, { from: 'b9' }] },
+      ],
+    },
+    fill: {
+      values: [],
+      rows: [
+        { table_id: 'e1', row: 1, values: [{ name: '联系人', value: '一组原值' }] },
+        { table_id: 'e2', row: 1, values: [{ name: '联系人', value: '二组原值' }] },
+      ],
+      unresolved: [],
+    },
+  });
+  const repFirst = await assembleBusinessTemplateFromChapterArtifacts({
+    workspaceStore: repStore,
+    openXmlHelperService: service,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+  });
+  const e3Row1 = repFirst.payload.fields.find(f => f.table_id === 'e3' && f.row === 1);
+  assert.equal(e3Row1?.value, '二组原值');
+  const nextEntries = {};
+  for (const f of repFirst.payload.fields) {
+    if (f.id === e3Row1.id) nextEntries[f.id] = { value: '人工改二组' };
+    else if (f.value) nextEntries[f.id] = { value: f.value };
+    else if (f.blank) nextEntries[f.id] = { blank: true };
+  }
+  await persistUserOverridesToChapterArtifacts({
+    workspaceStore: repStore,
+    openXmlHelperService: service,
+    prevFields: repFirst.payload.fields,
+    nextEntries,
+  });
+  // 第 2 次：前章新增 1 组重复条目（变 e1, e2），导致后章两组顺延为 e3, e4
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: repStore,
+    outline: repOutline,
+    ruleId: 'template-fill',
+    isRulePage: false,
+    isSingleSection: true,
+    scopedChapterIds: ['c_p1'],
+    template: {
+      fields: [{ name: '前项', subject: '前置', fill_by: 'ai', candidate_ids: p1Cands.map(c => c.candidate_id) }],
+      ignored_candidate_ids: [],
+      repeats: [
+        { entries: [{ from: 'b1' }, { from: 'b2' }] },
+        { entries: [{ from: 'b3' }, { from: 'b4' }] },
+      ],
+    },
+    fill: {
+      values: [],
+      rows: [
+        { table_id: 'e1', row: 1, values: [{ name: '前项', value: '前A1值' }] },
+        { table_id: 'e2', row: 1, values: [{ name: '前项', value: '前B1值' }] },
+      ],
+      unresolved: [],
+    },
+  });
+  const repSecond = await assembleBusinessTemplateFromChapterArtifacts({
+    workspaceStore: repStore,
+    openXmlHelperService: service,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+  });
+  assert.equal(repSecond.payload.fields.find(f => f.table_id === 'e3' && f.row === 1)?.value, '一组原值', '顺延后第一组（现 e3）不得误用原 e3（第二组）的人工值');
+  assert.equal(repSecond.payload.fields.find(f => f.table_id === 'e4' && f.row === 1)?.value, '人工改二组', '顺延后第二组（现 e4）应保留其人工修改值');
+
+  // === 3. 跨轨生成附件同名不同主体字段自动消歧，不被原模板其他主体覆盖 ===
+  const attName = 'review3-attached-subject-source';
+  const attScanned = await scanFile(attName, [
+    para('投标书', '<w:pStyle w:val="1"/>'),
+    para('联系人：_____'),
+    sectPr(),
+  ].join(''), [
+    { id: 'c_att_b', title: '投标书', auto_fill: true, start_block: 0, end_block: 2 },
+  ]);
+  const attOutline = [
+    { id: 'c_att_b', title: '投标书', content_mode: 'template-fill' },
+    { id: 'tech_1', title: '技术响应', content_mode: 'ai-generate' },
+  ];
+  const attArts = new Map();
+  let attFields = null;
+  const attStore = {
+    hasBidTemplate: () => true,
+    hasAssembledBidTemplate: () => Boolean(attFields),
+    readBidTemplateScan: () => ({ version: 1, chapters: attScanned.chapters, contexts: attScanned.contexts, candidates: attScanned.candidates }),
+    readBidTemplateText: () => attScanned.text,
+    readContentGenerationRuntime: () => ({ runtimeFacts: {} }),
+    getBidTemplateSourceRelativePath: () => `technical-plan/${attName}.docx`,
+    getBidTemplateBlankRelativePath: () => 'technical-plan/review3-att-blank.docx',
+    getBidTemplateGeneratedBaseRelativePath: () => 'technical-plan/review3-att-gen.docx',
+    getBidTemplateBaseRelativePath: () => 'technical-plan/review3-att-gen.docx',
+    getBidTemplateRelativePath: () => 'technical-plan/review3-att-filled.docx',
+    getBidTemplateFieldsRelativePath: () => 'technical-plan/review3-att-fields.json',
+    resolveWorkspaceFilePath: rel => path.join(workspace, rel),
+    readBidTemplateFields: () => JSON.parse(fs.readFileSync(path.join(workspace, 'technical-plan/review3-att-fields.json'), 'utf8')),
+    writeBidTemplateFieldsPayload: next => {
+      attFields = JSON.parse(JSON.stringify(next));
+      fs.writeFileSync(path.join(workspace, 'technical-plan/review3-att-fields.json'), JSON.stringify(next, null, 2), 'utf8');
+      return attFields;
+    },
+    readRulePageTables: () => null,
+    readBusinessChapterArtifact: id => (attArts.has(id) ? JSON.parse(JSON.stringify(attArts.get(id))) : null),
+    writeBusinessChapterArtifact: (id, data) => { attArts.set(id, JSON.parse(JSON.stringify(data))); },
+    readBusinessChapterArtifacts: () => [...attArts.entries()].map(([key, data]) => ({ key, data: JSON.parse(JSON.stringify(data)) })),
+    removeBusinessChapterArtifacts: () => {},
+    loadTechnicalPlan: () => ({ outlineData: { outline: attOutline } }),
+  };
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: attStore,
+    outline: attOutline,
+    ruleId: 'template-fill',
+    isRulePage: false,
+    isSingleSection: true,
+    scopedChapterIds: ['c_att_b'],
+    template: { fields: [{ name: '联系人', subject: '投标人', fill_by: 'ai', candidate_ids: [attScanned.candidates[0].candidate_id] }], ignored_candidate_ids: [] },
+    fill: { values: [{ name: '联系人', value: '张三（投标人）' }], rows: [], unresolved: [] },
+  });
+  attStore.writeBusinessChapterArtifact('_attached_tech_1', {
+    version: 1,
+    kind: 'attached',
+    after_node_id: 'tech_1',
+    owner_rule_id: 'product-config-list',
+    generated: [
+      {
         mode: 'attach',
         after: '2',
-        title: '误挂到节能环保清单的附件',
-        basis: '测试',
-        blocks: [{ text: '{{跨任务说明}}' }],
-        fields: [{ name: '跨任务说明', subject: '投标人', kind: 'text', fill_by: 'ai' }],
-      }],
-    }),
-    buildFillUnits(bidFields),
-    new Set(),
-    fullOutline,
-    { fields: bidFields, chapters: [fieldsPayload.chapters[0]] },
-    {},
-    { targetNodeIds: ['c_bid'], ruleId: 'template-fill', mode: 'normal', activeTemplateChapterIds: ['c_bid', 'c_eco'] },
-  );
-  assert.ok(crossToSpecialized.issues.some(i => i.severity === 'blocking' && /由独立专项商务指南负责/.test(i.message)));
+        title: '制造商售后承诺',
+        basis: '技术评分要求提供制造商联系人',
+        blocks: [{ text: '制造商联系人：{{联系人}}' }],
+        fields: [{ name: '联系人', subject: '制造商', kind: 'text', fill_by: 'ai' }],
+      },
+    ],
+    fill: { values: [{ name: '联系人', value: '李四（制造商）' }], rows: [], unresolved: [], blank: [], links: [] },
+    user_overrides: {},
+  });
+  const attAssembled = await assembleBusinessTemplateFromChapterArtifacts({
+    workspaceStore: attStore,
+    openXmlHelperService: service,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+  });
+  const bidderContact = attAssembled.payload.fields.find(f => !f.generated);
+  const makerContact = attAssembled.payload.fields.find(f => f.generated);
+  assert.equal(bidderContact?.subject, '投标人');
+  assert.equal(bidderContact?.value, '张三（投标人）');
+  assert.equal(makerContact?.subject, '制造商', '生成附件字段主体不得被原模版同名不同主体字段覆盖');
+  assert.equal(makerContact?.value, '李四（制造商）', '生成附件字段值不得被投标人字段值覆盖');
+  assert.notEqual(bidderContact?.name, makerContact?.name);
 
-  const attachOnTech = (textVal) => checkBusinessTemplateFillResult(
-    JSON.stringify({
-      values: [{ name: '项目包号', value: '/' }, { name: '技术承诺内容', value: textVal }],
-      rows: [],
+  // === 4. 目标章含与来源标量同名的清单列时，跨章金额联动仍精准识别来源章 ===
+  const sameColTable = '<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblW w:w="0" w:type="auto"/></w:tblPr>'
+    + '<w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="4500"/></w:tblGrid>'
+    + `<w:tr>${cell(para('品目'))}${cell(para('投标总价'))}</w:tr>`
+    + `<w:tr>${cell(para(''))}${cell(para(''))}</w:tr>`
+    + `<w:tr>${cell(para(''))}${cell(para(''))}</w:tr>`
+    + '</w:tbl>';
+  const clName = 'review3-crosslink-samecol-source';
+  const clScanned = await scanFile(clName, [
+    para('投标书', '<w:pStyle w:val="1"/>'),
+    para('投标总价：_____元'),
+    para('报价汇总', '<w:pStyle w:val="1"/>'),
+    para('投标总价大写：_____'),
+    sameColTable,
+    sectPr(),
+  ].join(''), [
+    { id: 'c_cl_a', title: '投标书', auto_fill: true, start_block: 0, end_block: 2 },
+    { id: 'c_cl_b', title: '报价汇总', auto_fill: true, start_block: 2, end_block: 5 },
+  ]);
+  const clOutline = [
+    { id: 'c_cl_a', title: '投标书', content_mode: 'template-fill' },
+    { id: 'c_cl_b', title: '报价汇总', content_mode: 'template-fill' },
+  ];
+  const clACand = clScanned.candidates.find(c => c.chapter_id === 'c_cl_a');
+  const clBUpperCand = clScanned.candidates.find(c => c.chapter_id === 'c_cl_b' && !c.table_id);
+  const clBItemCands = clScanned.candidates.filter(c => c.chapter_id === 'c_cl_b' && c.column_number === 1);
+  const clBPriceCands = clScanned.candidates.filter(c => c.chapter_id === 'c_cl_b' && c.column_number === 2);
+  const clTableId = clBItemCands[0].table_id;
+  const clFacts = { bid_total_amount: { status: 'ready', cents: 50000000, value: '500000.00', uppercase: '伍拾万元整' } };
+  const clArts = new Map();
+  let clFields = null;
+  const clStore = {
+    hasBidTemplate: () => true,
+    hasAssembledBidTemplate: () => Boolean(clFields),
+    readBidTemplateScan: () => ({ version: 1, chapters: clScanned.chapters, contexts: clScanned.contexts, candidates: clScanned.candidates }),
+    readBidTemplateText: () => clScanned.text,
+    readContentGenerationRuntime: () => ({ runtimeFacts: clFacts }),
+    getBidTemplateSourceRelativePath: () => `technical-plan/${clName}.docx`,
+    getBidTemplateBlankRelativePath: () => 'technical-plan/review3-cl-blank.docx',
+    getBidTemplateGeneratedBaseRelativePath: () => 'technical-plan/review3-cl-gen.docx',
+    getBidTemplateBaseRelativePath: () => 'technical-plan/review3-cl-blank.docx',
+    getBidTemplateRelativePath: () => 'technical-plan/review3-cl-filled.docx',
+    getBidTemplateFieldsRelativePath: () => 'technical-plan/review3-cl-fields.json',
+    resolveWorkspaceFilePath: rel => path.join(workspace, rel),
+    readBidTemplateFields: () => JSON.parse(fs.readFileSync(path.join(workspace, 'technical-plan/review3-cl-fields.json'), 'utf8')),
+    writeBidTemplateFieldsPayload: next => {
+      clFields = JSON.parse(JSON.stringify(next));
+      fs.writeFileSync(path.join(workspace, 'technical-plan/review3-cl-fields.json'), JSON.stringify(next, null, 2), 'utf8');
+      return clFields;
+    },
+    readRulePageTables: () => null,
+    readBusinessChapterArtifact: id => (clArts.has(id) ? JSON.parse(JSON.stringify(clArts.get(id))) : null),
+    writeBusinessChapterArtifact: (id, data) => { clArts.set(id, JSON.parse(JSON.stringify(data))); },
+    readBusinessChapterArtifacts: () => [...clArts.entries()].map(([key, data]) => ({ key, data: JSON.parse(JSON.stringify(data)) })),
+    removeBusinessChapterArtifacts: () => {},
+    loadTechnicalPlan: () => ({ outlineData: { outline: clOutline } }),
+  };
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: clStore,
+    outline: clOutline,
+    ruleId: 'template-fill',
+    isRulePage: false,
+    isSingleSection: false,
+    scopedChapterIds: ['c_cl_a', 'c_cl_b'],
+    template: {
+      fields: [
+        { name: '投标总价', subject: '本项目', fill_by: 'ai', candidate_ids: [clACand.candidate_id] },
+        { name: '投标总价大写', subject: '本项目', fill_by: 'ai', candidate_ids: [clBUpperCand.candidate_id] },
+        { name: '品目', subject: '分项', fill_by: 'ai', candidate_ids: clBItemCands.map(c => c.candidate_id) },
+        { name: '投标总价', subject: '分项', fill_by: 'ai', candidate_ids: clBPriceCands.map(c => c.candidate_id) },
+      ],
+      ignored_candidate_ids: [],
+    },
+    fill: {
+      values: [{ name: '投标总价', fact_ref: { fact_key: 'bid_total_amount', form: 'amount' } }],
+      rows: [{ table_id: clTableId, row: 2, values: [{ name: '品目', value: '主机' }, { name: '投标总价', value: '500000.00' }] }],
       unresolved: [],
-      generated: [{
-        mode: 'attach',
-        after: '3',
-        title: '技术服务专项承诺书',
-        basis: '技术要求',
-        blocks: [{ text: '承诺：{{技术承诺内容}}' }],
-        fields: [{ name: '技术承诺内容', subject: '投标人', kind: 'text', fill_by: 'ai' }],
-      }],
-    }),
-    buildFillUnits(bidFields),
-    new Set(),
-    fullOutline,
-    { fields: bidFields, chapters: [fieldsPayload.chapters[0]] },
-    {},
-    { targetNodeIds: ['c_bid'], ruleId: 'template-fill', mode: 'normal', activeTemplateChapterIds: ['c_bid', 'c_eco'] },
+      links: [{ target: { name: '投标总价大写' }, source: { name: '投标总价' }, form: 'uppercase' }],
+    },
+  });
+  assert.equal(clArts.get('c_cl_b').fill.links[0]?.source?.source_chapter_id, 'c_cl_a', '目标章存在同名清单列时仍应将来源标量指向甲章');
+  const clAssembled = await assembleBusinessTemplateFromChapterArtifacts({
+    workspaceStore: clStore,
+    openXmlHelperService: service,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+  });
+  const clUpper = clAssembled.payload.fields.find(f => f.name === '投标总价大写');
+  assert.equal(clUpper?.value, '伍拾万元整');
+  assert.deepEqual(clUpper?.fact_ref, { fact_key: 'bid_total_amount', form: 'uppercase' });
+
+  // === 5. 合计行共用金额列名时，不撑大显式/隐式 table_expansions ===
+  const sumCands = [
+    { candidate_id: 'c_item', table_id: 't1', row_number: 2 },
+    { candidate_id: 'c_amt', table_id: 't1', row_number: 2 },
+    { candidate_id: 'c_sum_amt', table_id: 't1', row_number: 3 },
+  ];
+  const sumTplBase = {
+    fields: [
+      { name: '品目', subject: '产品', fill_by: 'ai', candidate_ids: ['c_item'] },
+      { name: '金额', subject: '产品', fill_by: 'ai', candidate_ids: ['c_amt', 'c_sum_amt'] },
+    ],
+    ignored_candidate_ids: [],
+  };
+  const sumFill = {
+    values: [],
+    rows: [
+      { table_id: 't1', row: 2, values: [{ name: '品目', value: 'A' }, { name: '金额', value: '100' }] },
+      { table_id: 't1', row: 3, values: [{ name: '品目', value: 'B' }, { name: '金额', value: '200' }] },
+      { table_id: 't1', row: 4, values: [{ name: '金额', value: '300' }] },
+    ],
+    unresolved: [],
+  };
+  assert.deepEqual(
+    inferTableExpansions({ ...sumTplBase, table_expansions: [{ table_id: 't1', template_row: 2, row_count: 2 }] }, sumFill, sumCands).table_expansions,
+    [{ table_id: 't1', template_row: 2, row_count: 2 }],
+    '显式声明 2 条数据行时，第 4 行合计不得把 row_count 撑大成 3',
   );
-  const techFirst = attachOnTech('第一版承诺');
-  assert.deepEqual(techFirst.issues, []);
-  await commitScopedBusinessFill({
-    workspaceStore: mockStore,
+  assert.deepEqual(
+    inferTableExpansions(sumTplBase, sumFill, sumCands).table_expansions,
+    [{ table_id: 't1', template_row: 2, row_count: 2 }],
+    '自动推断时，第 4 行合计同样不得触发多扩一行',
+  );
+
+  // === 6. 无标题段、仅含一段真实正文的章节不误判为纯标题空壳 ===
+  const singleParaBlocks = [{ type: 'paragraph', segments: [{ text: '我方郑重承诺严格遵守招标文件全部实质性条款。' }] }];
+  assert.equal(isTitleOnlyChapter(singleParaBlocks, { hasHeading: false }), false, '无标题段且含 1 段真实正文不得判为纯标题空壳');
+  assert.equal(isTitleOnlyChapter([], { hasHeading: false }), true, '无标题段且删空所有正文时应判为空壳');
+
+  const noHeadName = 'review3-no-heading-body-source';
+  const noHeadScanned = await scanFile(noHeadName, [
+    para('我方郑重承诺严格遵守招标文件全部实质性条款并按期交付。'),
+    sectPr(),
+  ].join(''), [
+    { id: 'c_nh', title: '履约承诺', auto_fill: true, start_block: 0, end_block: 1 },
+  ]);
+  const noHeadOutline = [{ id: 'c_nh', title: '履约承诺', content_mode: 'template-fill' }];
+  const noHeadStore = {
+    hasBidTemplate: () => true,
+    readBidTemplateScan: () => ({ version: 1, chapters: noHeadScanned.chapters, contexts: noHeadScanned.contexts, candidates: noHeadScanned.candidates }),
+    getBidTemplateSourceRelativePath: () => `technical-plan/${noHeadName}.docx`,
+    getBidTemplateRelativePath: () => 'technical-plan/review3-nh-filled.docx',
+    resolveWorkspaceFilePath: rel => path.join(workspace, rel),
+  };
+  const noHeadCatalog = {
+    read(key) {
+      if (key === 'outline.tree') return { outline: noHeadOutline };
+      if (key === 'credentials.library') return { imageIds: new Set() };
+      if (key === 'runtime.facts') return {};
+      throw new Error(`unexpected key: ${key}`);
+    },
+  };
+  const noHeadIgnored = noHeadScanned.candidates.map(c => c.candidate_id);
+  const nhBodyBlocked = await validateUnifiedBusinessFillContract({
+    rawContent: JSON.stringify({
+      template: { fields: [], ignored_candidate_ids: noHeadIgnored, headings: [{ chapter_id: 'c_nh', at: null }] },
+      fill: {
+        values: [{ name: '补充说明', value: '额外说明' }],
+        rows: [],
+        unresolved: [],
+        generated: [{ mode: 'body', after: '1', basis: '测试', blocks: [{ text: '{{补充说明}}' }], fields: [{ name: '补充说明', subject: '投标人', kind: 'text', fill_by: 'ai' }] }],
+      },
+    }),
+    workspaceStore: noHeadStore,
     openXmlHelperService: service,
-    chapterIds: ['c_bid'],
-    recordOwnerRuleId: 'template-fill',
-    cleanOwnerRuleIds: ['template-fill'],
-    generated: techFirst.value.generated,
-    entries: techFirst.value.entries,
+    catalog: noHeadCatalog,
+    targetNodeIds: ['c_nh'],
+    ruleId: 'template-fill',
+    mode: 'normal',
   });
-  // 重试 template-fill 时应替换挂在 c_tech 上的旧承诺书而非重复叠加
-  const techRetry = attachOnTech('重试更新版承诺');
-  await commitScopedBusinessFill({
-    workspaceStore: mockStore,
+  assert.equal(nhBodyBlocked.value, null, '无标题单段真实正文不得允许 mode="body" 覆盖');
+  assert.match(nhBodyBlocked.issues.map(i => i.message).join('\n'), /已有正文或待填字段/);
+
+  const nhAttachPassed = await validateUnifiedBusinessFillContract({
+    rawContent: JSON.stringify({
+      template: { fields: [], ignored_candidate_ids: noHeadIgnored, headings: [{ chapter_id: 'c_nh', at: null }] },
+      fill: {
+        values: [{ name: '补充说明', value: '额外说明' }],
+        rows: [],
+        unresolved: [],
+        generated: [{ mode: 'attach', after: '1', title: '补充承诺材料', basis: '测试', blocks: [{ text: '{{补充说明}}' }], fields: [{ name: '补充说明', subject: '投标人', kind: 'text', fill_by: 'ai' }] }],
+      },
+    }),
+    workspaceStore: noHeadStore,
     openXmlHelperService: service,
-    chapterIds: ['c_bid'],
-    recordOwnerRuleId: 'template-fill',
-    cleanOwnerRuleIds: ['template-fill'],
-    generated: techRetry.value.generated,
-    entries: techRetry.value.entries,
+    catalog: noHeadCatalog,
+    targetNodeIds: ['c_nh'],
+    ruleId: 'template-fill',
+    mode: 'normal',
   });
-  assert.equal(fieldsPayload.chapters.filter(c => c.generated && c.generated.after === 'c_tech').length, 1, '重试通用模板填写不得在技术章后重复叠加生成章');
-  // 单节重跑 c_eco 时不得误删挂在 c_tech 上的通用模板承诺书
-  await commitScopedBusinessFill({
-    workspaceStore: mockStore,
-    openXmlHelperService: service,
-    chapterIds: ['c_eco'],
-    recordOwnerRuleId: 'energy-eco-list',
-    cleanOwnerRuleIds: [],
-    generated: ecoValid.value.generated,
-    entries: ecoValid.value.entries,
-  });
-  assert.equal(fieldsPayload.chapters.filter(c => c.generated && c.generated.after === 'c_tech').length, 1, '单节重跑节能环保清单不得误删技术章附后承诺书');
+  assert.deepEqual(nhAttachPassed.issues, [], `无标题单段真实正文应允许 mode="attach" 附材料：${JSON.stringify(nhAttachPassed.issues)}`);
 });
