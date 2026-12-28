@@ -98,12 +98,36 @@ function collectActiveBidTemplateChapterIds(templatePayload, outline = []) {
     .map((chapter) => chapter.id);
 }
 
+// 判断节点是否为目录生成叶子。
+function isDirectoryGenerateLeaf(item) {
+  return Boolean(item && !item.children?.length && item.content_mode === 'directory-generate');
+}
+
 // 编号只反映当前树的位置，绝不修改节点身份。
+// 顶层存在一级目录生成节点时，该节点及其之前的一级节点（含子树）作为前置页不编号，后续正文从 1 起编；目录生成叶子自身始终不编号。
 function numberOutline(items, prefix = '') {
-  return (items || []).map((item, index) => {
-    const number = prefix ? `${prefix}.${index + 1}` : String(index + 1);
-    return { ...item, number, ...(item.children?.length ? { children: numberOutline(item.children, number) } : {}) };
-  });
+  const list = items || [];
+  const tocTopIndex = prefix ? -1 : list.findIndex((item) => isDirectoryGenerateLeaf(item));
+
+  function assign(nodes, parentPrefix, isFrontSubtree) {
+    let seq = 0;
+    return (nodes || []).map((item, index) => {
+      const isFront = isFrontSubtree || (!parentPrefix && tocTopIndex >= 0 && index <= tocTopIndex);
+      const skipNumber = isFront || isDirectoryGenerateLeaf(item);
+      let number = '';
+      if (!skipNumber) {
+        seq += 1;
+        number = parentPrefix ? `${parentPrefix}.${seq}` : String(seq);
+      }
+      return {
+        ...item,
+        number,
+        ...(item.children?.length ? { children: assign(item.children, number, isFront) } : {}),
+      };
+    });
+  }
+
+  return assign(list, prefix, false);
 }
 
 // 收集当前目录身份，用于接受下一阶段 Agent 输出。
@@ -191,7 +215,12 @@ function buildOutlineInput(outline) {
     for (const item of items || []) {
       const mode = item.children?.length ? '' : `（${CONTENT_MODE_LABELS[item.content_mode] || item.content_mode}）`;
       const description = String(item.description ?? '').trim();
-      lines.push(`${'  '.repeat(depth)}- ${item.number} ${item.title}${mode}${description ? `：${description}` : ''}`);
+      const label = item.number
+        ? `${item.number} ${item.title}`
+        : isDirectoryGenerateLeaf(item)
+          ? item.title
+          : `${item.title}（前置页，不编号）`;
+      lines.push(`${'  '.repeat(depth)}- ${label}${mode}${description ? `：${description}` : ''}`);
       visit(item.children, depth + 1);
     }
   };

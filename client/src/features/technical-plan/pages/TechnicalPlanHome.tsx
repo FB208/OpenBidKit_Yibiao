@@ -473,7 +473,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
       // 整本导出只在一个“目录生成”小节处生成目录。
       const tocItems = leaves.filter((item) => item.content_mode === 'directory-generate');
       if (tocItems.length > 1) {
-        showToast(`目录中有 ${tocItems.length} 个“目录生成”小节（${tocItems.map((item) => `${item.number} ${item.title}`).join('、')}），整本导出只能生成一个目录，请删除多余的小节或改为其他处理方式`, 'error');
+        showToast(`目录中有 ${tocItems.length} 个“目录生成”小节（${tocItems.map((item) => [item.number, item.title].filter(Boolean).join(' ')).join('、')}），整本导出只能生成一个目录，请删除多余的小节或改为其他处理方式`, 'error');
         return;
       }
       if (finalOutlineData && snapshot && isOutlineLeafCountOutsideRange(finalOutlineData, snapshot)) {
@@ -1592,7 +1592,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
             <section className="bid-template-mismatch-group">
               <strong>{`新增 ${bidTemplateMismatch?.added.length} 个商务节点`}</strong>
               <ul>
-                {bidTemplateMismatch?.added.map((item) => <li key={item.id}>{`${item.number} ${item.title}`}</li>)}
+                {bidTemplateMismatch?.added.map((item) => <li key={item.id}>{[item.number, item.title].filter(Boolean).join(' ')}</li>)}
               </ul>
             </section>
           )}
@@ -1601,7 +1601,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
               <strong>{`${bidTemplateMismatch?.changed.length} 个节点的填写方式已变化`}</strong>
               <ul>
                 {bidTemplateMismatch?.changed.map((item) => (
-                  <li key={item.id}>{`${item.number} ${item.title}（改为${item.rule_page ? '规则和页码' : item.auto_fill ? '自动填写' : '人工填写'}）`}</li>
+                  <li key={item.id}>{`${[item.number, item.title].filter(Boolean).join(' ')}（改为${item.rule_page ? '规则和页码' : item.auto_fill ? '自动填写' : '人工填写'}）`}</li>
                 ))}
               </ul>
             </section>

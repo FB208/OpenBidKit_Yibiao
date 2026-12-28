@@ -516,7 +516,7 @@ function OutlineEditPage({
     const nextIndex = (parent?.children?.length || 0) + 1;
     const newItem: OutlineItem = {
       id: crypto.randomUUID(),
-      number: `${parent?.number}.${nextIndex}`,
+      number: parent?.number ? `${parent.number}.${nextIndex}` : '',
       title: '新目录项',
       description: '请编辑描述',
       content_mode: 'unclassified',

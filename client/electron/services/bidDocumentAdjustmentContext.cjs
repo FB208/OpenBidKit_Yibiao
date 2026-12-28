@@ -6,14 +6,14 @@ const { isEffectiveHtmlBodyLeaf, numberOutline } = require('./technicalPlanOutli
 
 const BID_DOCUMENT_ADJUSTMENT_KEY = 'technical-plan-document-adjustment';
 
-// 当前树顺序决定编号，正文文件始终按稳定节点 ID 寻址。
-function adjustmentSections(items = [], prefix = '') {
-  return items.flatMap((item, index) => {
-    const number = prefix ? `${prefix}.${index + 1}` : String(index + 1);
-    return item.children?.length
-      ? adjustmentSections(item.children, number)
-      : [{ ...item, number, file: `正文/${encodeURIComponent(item.id)}.html` }];
-  });
+// 当前树顺序按统一编号规则决定编号，正文文件始终按稳定节点 ID 寻址。
+function adjustmentSections(items = []) {
+  const collect = (nodes = []) => nodes.flatMap((item) => (
+    item.children?.length
+      ? collect(item.children)
+      : [{ ...item, file: `正文/${encodeURIComponent(item.id)}.html` }]
+  ));
+  return collect(numberOutline(items));
 }
 
 // 每次发送要求重新解析正式路径；只提供位置和结构，不复制业务文件。
@@ -157,7 +157,7 @@ function buildSectionRequirement(context, sectionIds, requirement) {
   const items = context.sections.filter(section => ids.has(section.id)).map(section => {
     const written = Boolean(context.bodyDir) && fs.existsSync(path.join(context.bodyDir, section.file));
     const error = states[section.id]?.status === 'error' ? states[section.id].error : '';
-    return `- ${section.number} ${section.title}（稳定 ID：${section.id}，文件：${section.file}，${written ? '已有正文' : '尚无正文'}${error ? `，上次记录的问题：${error}` : ''}）`;
+    return `- ${[section.number, section.title].filter(Boolean).join(' ')}（稳定 ID：${section.id}，文件：${section.file}，${written ? '已有正文' : '尚无正文'}${error ? `，上次记录的问题：${error}` : ''}）`;
   });
   return `${String(requirement || '').trim() || DEFAULT_SECTION_REQUIREMENT}
 

@@ -127,10 +127,34 @@ export function formatOutlineTitle(number: string, title: string, heading: Headi
   return `${prefix}${shouldInsertSpaceAfterNumber(prefix) ? ' ' : ''}${title || ''}`;
 }
 
-/** 排序草稿即时更新显示编号，节点 ID 和选择状态保持不变。 */
+function isDirectoryGenerateLeaf(item: TechnicalPlanOutlineItem): boolean {
+  return !item.children?.length && item.content_mode === 'directory-generate';
+}
+
+/**
+ * 排序或编辑草稿即时更新显示编号，节点 ID 和选择状态保持不变。
+ * 与主进程 numberOutline() 保持一致：一级目录生成节点及其之前的一级节点（含子树）作为前置页不编号，后续正文从 1 起编；目录生成叶子自身始终不编号。
+ */
 export function numberTechnicalPlanOutline(items: TechnicalPlanOutlineItem[], prefix = ''): TechnicalPlanOutlineItem[] {
-  return items.map((item, index) => {
-    const number = prefix ? `${prefix}.${index + 1}` : String(index + 1);
-    return { ...item, number, ...(item.children?.length ? { children: numberTechnicalPlanOutline(item.children, number) } : {}) };
-  });
+  const tocTopIndex = prefix ? -1 : items.findIndex((item) => isDirectoryGenerateLeaf(item));
+
+  function assign(nodes: TechnicalPlanOutlineItem[], parentPrefix: string, isFrontSubtree: boolean): TechnicalPlanOutlineItem[] {
+    let seq = 0;
+    return nodes.map((item, index) => {
+      const isFront = isFrontSubtree || (!parentPrefix && tocTopIndex >= 0 && index <= tocTopIndex);
+      const skipNumber = isFront || isDirectoryGenerateLeaf(item);
+      let number = '';
+      if (!skipNumber) {
+        seq += 1;
+        number = parentPrefix ? `${parentPrefix}.${seq}` : String(seq);
+      }
+      return {
+        ...item,
+        number,
+        ...(item.children?.length ? { children: assign(item.children, number, isFront) } : {}),
+      };
+    });
+  }
+
+  return assign(items, prefix, false);
 }

@@ -539,7 +539,7 @@ function buildChapterInputs(chapters, outline, fields = []) {
     });
 }
 
-// 校验并展开商务生成模板章节与新定义字段。
+// 校验并展开商务生成模板章节与新定义字段；内部组装可直接通过 after_node_id 按稳定节点 ID 定位挂载章节。
 function readGeneratedTemplates(items = [], scope, outline, pageNodes, issues, {
   outputFile = '商务模版填写结果.json',
   outlineInputFile = '投标文件目录.md',
@@ -550,7 +550,9 @@ function readGeneratedTemplates(items = [], scope, outline, pageNodes, issues, {
   mode = 'normal',
   activeTemplateChapterIds = null,
 } = {}) {
-  const leaves = new Map(collectOutlineLeaves(numberOutline(outline)).map(({ item }) => [item.number, item]));
+  const outlineLeaves = collectOutlineLeaves(numberOutline(outline));
+  const leaves = new Map(outlineLeaves.filter(({ item }) => item.number).map(({ item }) => [item.number, item]));
+  const leavesById = new Map(outlineLeaves.map(({ item }) => [item.id, item]));
   const scopedTargetSet = Array.isArray(targetNodeIds) && targetNodeIds.length
     ? new Set(targetNodeIds.map(id => String(id).trim()).filter(Boolean))
     : null;
@@ -583,7 +585,9 @@ function readGeneratedTemplates(items = [], scope, outline, pageNodes, issues, {
   const fields = [];
   (items || []).forEach((item, index) => {
     const label = `generated 第 ${index + 1} 项${item.title ? `“${item.title.trim()}”` : ''}`;
-    const node = leaves.get(item.after.trim());
+    const hasNodeId = Boolean(item.after_node_id);
+    const node = hasNodeId ? leavesById.get(item.after_node_id) : leaves.get(item.after.trim());
+    const afterText = hasNodeId ? (node?.number || node?.title || item.after_node_id) : item.after;
     const chapter = node ? scopeChapters.get(node.id) : null;
     const chapterAttachmentNames = new Set();
     if (chapter) {
@@ -603,7 +607,7 @@ function readGeneratedTemplates(items = [], scope, outline, pageNodes, issues, {
     }
     let section = item.title?.trim() || '';
     if (!node) {
-      issues.push(blockingIssue(outputFile, `${label} 的 after“${item.after}”不是 ${outlineInputFile} 中的目录叶子编号`));
+      issues.push(blockingIssue(outputFile, `${label} 的 after“${afterText}”不是 ${outlineInputFile} 中的目录叶子编号`));
     } else {
       const isManualChapter = node.content_mode === 'manual-fill' || chapter?.auto_fill === false;
       const hasLoadedBlocks = Boolean(chapter && Array.isArray(chapter.blocks));
@@ -616,22 +620,22 @@ function readGeneratedTemplates(items = [], scope, outline, pageNodes, issues, {
             : false);
       const canVerifyBodyMode = hasLoadedBlocks || hasBodyContentFlag;
       if (isManualChapter) {
-        issues.push(blockingIssue(outputFile, `${label} 的 after“${item.after}”（${node.title}）是人工填写章节，不得向人工填写章节挂载 generated 商务生成模板`));
+        issues.push(blockingIssue(outputFile, `${label} 的 after“${afterText}”（${node.title}）是人工填写章节，不得向人工填写章节挂载 generated 商务生成模板`));
       } else if (strictSelfScope && !scopedTargetSet.has(node.id)) {
-        issues.push(blockingIssue(outputFile, `${label} 的 after“${item.after}”（${node.title}）不在当前任务负责的目标章节范围内，仅允许挂载在当前目标章节下`));
+        issues.push(blockingIssue(outputFile, `${label} 的 after“${afterText}”（${node.title}）不在当前任务负责的目标章节范围内，仅允许挂载在当前目标章节下`));
       } else if (scopedTargetSet && ruleId === 'template-fill' && !scopedTargetSet.has(node.id) && activeTemplateSet?.has(node.id)) {
-        issues.push(blockingIssue(outputFile, `${label} 的 after“${item.after}”（${node.title}）由独立专项商务指南负责，请勿在通用模板填写中跨任务挂载`));
+        issues.push(blockingIssue(outputFile, `${label} 的 after“${afterText}”（${node.title}）由独立专项商务指南负责，请勿在通用模板填写中跨任务挂载`));
       } else if (item.mode === 'body') {
         if (!chapter) {
-          issues.push(blockingIssue(outputFile, `${label} 是 body，after“${item.after}”须是商务模版章节（见 ${fieldsInputFile} 的 chapters）`));
+          issues.push(blockingIssue(outputFile, `${label} 是 body，after“${afterText}”须是商务模版章节（见 ${fieldsInputFile} 的 chapters）`));
         } else {
           if (canVerifyBodyMode && !chapterTitleOnly) {
-            issues.push(blockingIssue(outputFile, `${label} 的 after“${item.after}”（${chapter.title}）已有正文或待填字段（非 title_only），请直接填写其既有字段，确需在其后附加额外证明材料时使用 mode="attach"`));
+            issues.push(blockingIssue(outputFile, `${label} 的 after“${afterText}”（${chapter.title}）已有正文或待填字段（非 title_only），请直接填写其既有字段，确需在其后附加额外证明材料时使用 mode="attach"`));
           }
           section = chapter.title;
         }
       } else if (item.mode === 'attach' && canVerifyBodyMode && chapterTitleOnly) {
-        issues.push(blockingIssue(outputFile, `${label} 的 after“${item.after}”（${chapter.title}）在 ${fieldsInputFile} 中为 title_only=true（仅有标题无正文），补充该章正文或附件材料必须使用 mode="body"（不写 title），禁止使用 mode="attach" 另建下级子标题`));
+        issues.push(blockingIssue(outputFile, `${label} 的 after“${afterText}”（${chapter.title}）在 ${fieldsInputFile} 中为 title_only=true（仅有标题无正文），补充该章正文或附件材料必须使用 mode="body"（不写 title），禁止使用 mode="attach" 另建下级子标题`));
       }
     }
     if (item.mode === 'attach' && !item.title) issues.push(blockingIssue(outputFile, `${label} 是 attach，必须写 title`));
@@ -1734,7 +1738,7 @@ function splitAndSaveUnifiedChapterArtifacts({
   }
 
   const numberedLeaves = collectOutlineLeaves(numberOutline(outline));
-  const leafNumberToId = new Map(numberedLeaves.map(({ item }) => [item.number, item.id]));
+  const leafNumberToId = new Map(numberedLeaves.filter(({ item }) => item.number).map(({ item }) => [item.number, item.id]));
   const crossTrackByNodeId = new Map();
   const effectiveFill = fill || { values: [], rows: [], unresolved: [], blank: [], links: [], generated: [] };
 
@@ -2313,7 +2317,7 @@ async function assembleBusinessTemplateFromChapterArtifacts({
         if (!localToGlobalNameByChapter.has(item.id)) localToGlobalNameByChapter.set(item.id, new Map());
         const renameMap = localToGlobalNameByChapter.get(item.id);
         for (const g of chArt.fill.generated) {
-          allGeneratedRaw.push(disambiguateGeneratedItem({ ...g, after: item.number }, renameMap, g.title?.trim() || item.title));
+          allGeneratedRaw.push(disambiguateGeneratedItem({ ...g, after_node_id: item.id }, renameMap, g.title?.trim() || item.title));
         }
       }
       const attArt = attachedArtifactMap.get(item.id);
@@ -2321,7 +2325,7 @@ async function assembleBusinessTemplateFromChapterArtifacts({
         if (!localToGlobalNameByAttached.has(item.id)) localToGlobalNameByAttached.set(item.id, new Map());
         const attRenameMap = localToGlobalNameByAttached.get(item.id);
         for (const g of attArt.generated) {
-          allGeneratedRaw.push(disambiguateGeneratedItem({ ...g, after: item.number }, attRenameMap, g.title?.trim() || item.title));
+          allGeneratedRaw.push(disambiguateGeneratedItem({ ...g, after_node_id: item.id }, attRenameMap, g.title?.trim() || item.title));
         }
       }
     }
@@ -2869,6 +2873,7 @@ async function persistUserOverridesToChapterArtifacts({ workspaceStore, openXmlH
 function summarizeBusinessChapterArtifacts({ workspaceStore, outline = [] }) {
   const leaves = collectOutlineLeaves(numberOutline(outline));
   const leafById = new Map(leaves.map(({ item }) => [item.id, item]));
+  const leafOrderById = new Map(leaves.map(({ item }, index) => [item.id, index]));
   const artifacts = workspaceStore.readBusinessChapterArtifacts();
   const chapters = [];
   const crossTrackAttachments = [];
@@ -2938,8 +2943,8 @@ function summarizeBusinessChapterArtifacts({ workspaceStore, outline = [] }) {
     });
   }
 
-  chapters.sort((a, b) => String(a.number).localeCompare(String(b.number), undefined, { numeric: true }));
-  crossTrackAttachments.sort((a, b) => String(a.after_number).localeCompare(String(b.after_number), undefined, { numeric: true }));
+  chapters.sort((a, b) => (leafOrderById.get(a.chapter_id) ?? Number.MAX_SAFE_INTEGER) - (leafOrderById.get(b.chapter_id) ?? Number.MAX_SAFE_INTEGER));
+  crossTrackAttachments.sort((a, b) => (leafOrderById.get(a.after_node_id) ?? Number.MAX_SAFE_INTEGER) - (leafOrderById.get(b.after_node_id) ?? Number.MAX_SAFE_INTEGER));
   return { chapters, cross_track_attachments: crossTrackAttachments };
 }
 
@@ -2978,7 +2983,7 @@ async function resetScopedBusinessTemplateFill({ workspaceStore, chapterIds, own
 function arrangeReviewChapters(chapters, outline) {
   const leaves = collectOutlineLeaves(numberOutline(outline));
   const order = new Map(leaves.map(({ item }, index) => [item.id, index]));
-  const labels = new Map(leaves.map(({ item }) => [item.id, `${item.number} ${item.title}`]));
+  const labels = new Map(leaves.map(({ item }) => [item.id, [item.number, item.title].filter(Boolean).join(' ')]));
   const bodies = new Map();
   for (const chapter of chapters.filter(item => item.generated?.mode === 'body')) {
     bodies.set(chapter.generated.after, [...(bodies.get(chapter.generated.after) || []), ...chapter.blocks]);

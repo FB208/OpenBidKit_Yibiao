@@ -1572,18 +1572,21 @@ test('结构规则：抽章只保留选中的块，跨章的书签补齐到章�
 const { convertAgentPageRefs, toAgentPageRefs, numberedNodes, createPageRefDisplay } = require('../electron/services/rulePageTables.cjs');
 
 test('页码引用：两种写法换成节点标记并可换回，字段值校验与确认换回，预览和相邻合并，助手按写法回填页码', async () => {
+  const C = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
   const A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const D = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
   const T = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
   const outline = [
+    { id: C, title: '投标文件', content_mode: 'template-fill' },
+    { id: T, title: '目录', content_mode: 'directory-generate' },
     { id: A, title: '中小企业声明函', content_mode: 'template-fill' },
     { id: D, title: '残疾人声明函', content_mode: 'template-fill' },
-    { id: T, title: '目录', content_mode: 'directory-generate' },
   ];
   const nodes = numberedNodes(outline);
+  assert.equal(nodes.has(''), false);
   assert.deepEqual(convertAgentPageRefs('见{{页码:1}}；{{页码文字：2}}', nodes, '目录.md'), { value: `见{{YBPAGE:${A}}}；{{YBPAGE:${D}|text}}`, problems: [] });
   assert.match(convertAgentPageRefs('{{页码:9}}', nodes, '目录.md').problems.join(''), /目录编号不存在，编号须取自 目录\.md/);
-  assert.match(convertAgentPageRefs('{{页码:3}}', nodes, '目录.md').problems.join(''), /指向投标文件目录/);
+  assert.match(convertAgentPageRefs('{{页码:3}}', new Map([['3', { id: T, title: '目录', content_mode: 'directory-generate' }]]), '目录.md').problems.join(''), /指向投标文件目录/);
   assert.match(convertAgentPageRefs('{{其他:1}}', nodes, '目录.md').problems.join(''), /无法识别的 \{\{…\}\}/);
   assert.equal(toAgentPageRefs(`{{YBPAGE:${A}}}、{{YBPAGE:${D}|text}}`, new Map([[A, '1'], [D, '2']])), '{{页码:1}}、{{页码文字:2}}');
 
@@ -3407,4 +3410,131 @@ test('评审三轮回归：规则表改名防丢、重复条目人工值隔离�
     mode: 'normal',
   });
   assert.deepEqual(nhAttachPassed.issues, [], `无标题单段真实正文应允许 mode="attach" 附材料：${JSON.stringify(nhAttachPassed.issues)}`);
+});
+
+test('目录编号统一：前置页与目录生成节点不编号，正文从1起编且与导出入口一致', () => {
+  const { numberOutline, buildOutlineInput } = require('../electron/services/technicalPlanOutline.cjs');
+  const { collectOutlineExportEntries } = require('../electron/services/exportService.cjs');
+
+  // 1. 有封面（含子树）+ 一级目录生成节点 + 正文章节
+  const withFront = [
+    {
+      id: 'cover', title: '投标文件',
+      children: [{ id: 'cover-sub', title: '封面说明', content_mode: 'template-fill' }],
+    },
+    { id: 'toc', title: '文件总目录', content_mode: 'directory-generate' },
+    { id: 'score', title: '评分因素及评标标准页码检索', content_mode: 'rule-page' },
+    {
+      id: 'tech', title: '整体服务方案',
+      children: [
+        { id: 'tech-1', title: '项目实施团队配置', content_mode: 'ai-generate' },
+        { id: 'tech-2', title: '施工方案', content_mode: 'ai-generate' },
+      ],
+    },
+  ];
+  const numbered = numberOutline(withFront);
+  assert.equal(numbered[0].number, '');
+  assert.equal(numbered[0].children[0].number, '');
+  assert.equal(numbered[1].number, '');
+  assert.equal(numbered[2].number, '1');
+  assert.equal(numbered[3].number, '2');
+  assert.equal(numbered[3].children[0].number, '2.1');
+  assert.equal(numbered[3].children[1].number, '2.2');
+
+  const md = buildOutlineInput(withFront);
+  assert.match(md, /- 投标文件（前置页，不编号）/);
+  assert.match(md, /- 文件总目录（目录生成）/);
+  assert.match(md, /- 1 评分因素及评标标准页码检索/);
+  assert.match(md, /- 2\.1 项目实施团队配置/);
+
+  const exportEntries = collectOutlineExportEntries(withFront, false);
+  assert.deepEqual(
+    exportEntries.map(({ item }) => [item.id, item.number]),
+    [
+      ['cover', ''],
+      ['cover-sub', ''],
+      ['toc', ''],
+      ['score', '1'],
+      ['tech', '2'],
+      ['tech-1', '2.1'],
+      ['tech-2', '2.2'],
+    ],
+  );
+
+  // 2. 纯技术标（无目录生成节点）：一级节点直接从 1 起编
+  const pureTech = [
+    { id: 'p1', title: '总体建设方案', content_mode: 'ai-generate' },
+    { id: 'p2', title: '售后服务方案', content_mode: 'ai-generate' },
+  ];
+  assert.deepEqual(numberOutline(pureTech).map(item => item.number), ['1', '2']);
+
+  // 3. 非一级子树内的目录生成节点：自身不编号，同级正文顺延
+  const nestedToc = [
+    {
+      id: 'n1', title: '技术方案',
+      children: [
+        { id: 'n1-toc', title: '分册目录', content_mode: 'directory-generate' },
+        { id: 'n1-a', title: '实施计划', content_mode: 'ai-generate' },
+        { id: 'n1-b', title: '质量保障', content_mode: 'ai-generate' },
+      ],
+    },
+    { id: 'n2', title: '其他资料', content_mode: 'template-fill' },
+  ];
+  const nestedNumbered = numberOutline(nestedToc);
+  assert.equal(nestedNumbered[0].number, '1');
+  assert.deepEqual(nestedNumbered[0].children.map(item => item.number), ['', '1.1', '1.2']);
+  assert.equal(nestedNumbered[1].number, '2');
+
+  // 4. 组装阶段通过 after_node_id 定位移至总目录前的无编号章节，不丢生成附件；AI 路径传空 after 仍报错
+  const { readGeneratedTemplates } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
+  const { numberedNodes } = require('../electron/services/rulePageTables.cjs');
+  const movedOutline = [
+    { id: 'moved-front', title: '投标函', content_mode: 'bid-letter' },
+    { id: 'toc', title: '文件总目录', content_mode: 'directory-generate' },
+    { id: 'body-1', title: '资格声明', content_mode: 'template-fill' },
+  ];
+  const scope = {
+    chapters: [
+      { id: 'moved-front', title: '投标函', auto_fill: true, has_body_content: true },
+      { id: 'body-1', title: '资格声明', auto_fill: true, has_body_content: true },
+    ],
+    fields: [],
+  };
+  const pageNodes = numberedNodes(movedOutline);
+  const byIdIssues = [];
+  const byIdResult = readGeneratedTemplates([
+    {
+      mode: 'attach',
+      after: '',
+      after_node_id: 'moved-front',
+      title: '补充承诺函',
+      basis: '招标要求',
+      blocks: [{ text: '说明：{{补充项}}' }],
+      fields: [{ name: '补充项', subject: '投标人', kind: 'text', fill_by: 'ai' }],
+    },
+    {
+      mode: 'attach',
+      after: '',
+      after_node_id: 'body-1',
+      title: '资格附表',
+      basis: '招标要求',
+      blocks: [{ text: '资格：{{资格项}}' }],
+      fields: [{ name: '资格项', subject: '投标人', kind: 'text', fill_by: 'ai' }],
+    },
+  ], scope, movedOutline, pageNodes, byIdIssues);
+  assert.deepEqual(byIdIssues, [], `按 after_node_id 定位无编号前置章不应报错：${JSON.stringify(byIdIssues)}`);
+  assert.deepEqual(byIdResult.chapters.map(ch => ch.after), ['moved-front', 'body-1']);
+
+  const agentIssues = [];
+  readGeneratedTemplates([
+    {
+      mode: 'attach',
+      after: '',
+      title: '非法空编号挂载',
+      basis: '测试',
+      blocks: [{ text: '说明：{{补充项}}' }],
+      fields: [{ name: '补充项', subject: '投标人', kind: 'text', fill_by: 'ai' }],
+    },
+  ], scope, movedOutline, pageNodes, agentIssues);
+  assert.ok(agentIssues.some(issue => issue.severity === 'blocking' && /不是 .* 中的目录叶子编号/.test(issue.message)), JSON.stringify(agentIssues));
 });

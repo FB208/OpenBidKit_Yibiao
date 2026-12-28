@@ -92,7 +92,7 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
         const section = readAiSection(snapshot.workspaceDir, file);
         if (section.body === undefined) continue;
         const problems = findHtmlStructureIssues(section.body, { checkSourceCompleteness: true });
-        if (problems.length) issues.push({ id: item.id, section: `${item.number} ${item.title}`, file, problems });
+        if (problems.length) issues.push({ id: item.id, section: [item.number, item.title].filter(Boolean).join(' '), file, problems });
       }
       return issues;
     },
@@ -173,15 +173,10 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
         // 目录在第一个目录生成小节处按实际页码生成；目录页只允许一个，老项目多出的保留待填写提示。
         const tocItems = entries.filter(({ item }) => !item.children?.length && item.content_mode === 'directory-generate').map(({ item }) => item);
         const tocId = tocItems[0]?.id;
-        // 前置页：目录生成小节是一级节点时，它之前的一级节点（含子树）和它自己是封面等前置页，不编号；
-        // 其余节点的导出编号首段减去前置页个数，商务章节和 AI 标题统一使用，软件内目录编号不变。目录标题始终不编号。
+        // 前置页：目录生成小节是一级节点时，它之前的一级节点（含子树）和它自己是封面等前置页；
+        // 目录编号已由 numberOutline() 统一排除前置页和目录生成节点，导出直接使用 item.number。
         const tocTopIndex = entries.findIndex(({ item, level }) => level === 1 && item.id === tocId);
-        const frontCount = entries.slice(0, tocTopIndex + 1).filter(({ level }) => level === 1).length;
-        const exportNumbers = entries.map(({ item }, index) => {
-          if (index <= tocTopIndex || item.id === tocId) return '';
-          const [first, ...rest] = item.number.split('.');
-          return [Number(first) - frontCount, ...rest].join('.');
-        });
+        const exportNumbers = entries.map(({ item }) => item.number || '');
         const numberAttribute = number => (number ? ` data-yb-outline-number="${number}"` : '');
         // 页面归属：模版章节和外部 Word 章节单独成组并使用各自原文档页面；父目录跟随首个子目录，避免孤立标题页。
         const pageKinds = new Array(entries.length);
@@ -235,7 +230,7 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
         const layoutSources = [];
         const warnings = [];
         const tocNotes = tocItems.length > 1
-          ? [`目录中有 ${tocItems.length} 个“目录生成”小节，只在“${tocItems[0].number} ${tocItems[0].title}”生成目录，其余保留待填写提示，请删除多余小节`]
+          ? [`目录中有 ${tocItems.length} 个“目录生成”小节，只在“${[tocItems[0].number, tocItems[0].title].filter(Boolean).join(' ')}”生成目录，其余保留待填写提示，请删除多余小节`]
           : [];
         let skippedCount = 0;
         // 图片引用所属小节及各小节无法导出的图片原因，转换结束后按小节汇总提示。
@@ -261,7 +256,7 @@ function createTechnicalPlanExport({ app, technicalPlanStore, templateStore, age
         for (const [index, entry] of entries.entries()) {
           const { item, level, useTemplate } = entry;
           if (level > 6) throw new Error('当前转换器最多支持六级章节标题');
-          const label = `${item.number} ${item.title}`;
+          const label = [item.number, item.title].filter(Boolean).join(' ');
           if (externalDocxIds.has(item.id)) {
             const generated = (generatedByNode.get(item.id) || []).filter(chapter => chapter.generated.mode === 'attach');
             const number = snapshot.unify_heading_numbering === false ? '' : exportNumbers[index];

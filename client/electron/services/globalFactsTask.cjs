@@ -288,7 +288,8 @@ function formatOutlineForPrompt(items, level = 1, lines = []) {
     const number = singleLine(item.number);
     const title = singleLine(item?.title || '未命名章节');
     const description = singleLine(item?.description || '');
-    lines.push(`${'  '.repeat(Math.max(0, level - 1))}- ${number} ${title}${description ? `：${description}` : ''}`);
+    const label = number ? `${number} ${title}` : title;
+    lines.push(`${'  '.repeat(Math.max(0, level - 1))}- ${label}${description ? `：${description}` : ''}`);
     if (item?.children?.length) formatOutlineForPrompt(item.children, level + 1, lines);
   }
   return lines.join('\n');

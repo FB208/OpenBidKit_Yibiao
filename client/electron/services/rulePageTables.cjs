@@ -12,12 +12,12 @@ function formatPageToken(nodeId, form) {
   return `{{YBPAGE:${nodeId}${form === 'text' ? '|text' : ''}}}`;
 }
 
-// 目录编号到节点（含父节点），页码引用按编号指向小节。
+// 目录编号到节点（含父节点），页码引用按编号指向小节；无编号的前置页与目录节点不建索引。
 function numberedNodes(outline) {
   const nodes = new Map();
   const visit = (items) => {
     for (const item of items || []) {
-      nodes.set(item.number, item);
+      if (item.number) nodes.set(item.number, item);
       visit(item.children);
     }
   };

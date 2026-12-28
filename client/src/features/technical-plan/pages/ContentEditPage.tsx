@@ -182,21 +182,12 @@ function buildTocPreviewEntries(items: OutlineItem[], headings: ExportFormatConf
   const firstToc = flat.find(({ item }) => !item.children?.length && item.content_mode === 'directory-generate')?.item;
   const tocId = firstToc?.id;
   const tocTopIndex = tocId ? flat.findIndex(({ item, level }) => level === 1 && item.id === tocId) : -1;
-  const frontCount = tocTopIndex >= 0
-    ? flat.slice(0, tocTopIndex + 1).filter(({ level }) => level === 1).length
-    : 0;
 
   return flat
     .map((entry, index) => ({ ...entry, index }))
     .filter(({ item, index }) => index > tocTopIndex && item.id !== tocId)
     .map(({ item, level }) => {
-      let exportNumber = item.number || '';
-      if (frontCount > 0 && exportNumber) {
-        const [first, ...rest] = exportNumber.split('.');
-        const shifted = Number(first) - frontCount;
-        exportNumber = shifted > 0 ? [shifted, ...rest].join('.') : exportNumber;
-      }
-      const displayTitle = formatOutlineTitle(exportNumber, item.title, headings[Math.min(level - 1, 5)]);
+      const displayTitle = formatOutlineTitle(item.number || '', item.title, headings[Math.min(level - 1, 5)]);
       return {
         id: item.id,
         item,
@@ -1331,7 +1322,7 @@ function ContentEditPage({
           <div className="content-reader-head">
             <div>
               <span className="section-kicker">正文内容</span>
-              <strong>{selectedItem ? `${selectedItem.number} ${selectedItem.title}` : '选择小节'}</strong>
+              <strong>{selectedItem ? [selectedItem.number, selectedItem.title].filter(Boolean).join(' ') : '选择小节'}</strong>
               <p>{selectedItem?.description || '选择左侧目录项查看生成正文。'}</p>
             </div>
             <div className="content-reader-actions">
@@ -1516,7 +1507,7 @@ function ContentEditPage({
           <Dialog.Content className="content-regenerate-card">
             <div className="content-regenerate-card-head">
               <span className="section-kicker">重新生成</span>
-              <Dialog.Title>{requirementItem?.number} {requirementItem?.title}</Dialog.Title>
+              <Dialog.Title>{requirementItem ? [requirementItem.number, requirementItem.title].filter(Boolean).join(' ') : ''}</Dialog.Title>
               <Dialog.Description>输入本次重新生成的具体要求，AI 会只覆盖当前小节正文。</Dialog.Description>
             </div>
             <textarea
