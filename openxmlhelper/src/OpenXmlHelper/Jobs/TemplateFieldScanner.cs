@@ -20,6 +20,9 @@ static class TemplateFieldScanner
     static readonly Regex TrailingLabelPattern = new(
         @"(?<label>[\p{L}\p{N}（）()《》/·\-]{2,30})[：:]\s*$",
         PatternOptions);
+    static readonly Regex SpacedLabelPrefixPattern = new(
+        @"^\s*(?<label>[\p{L}\p{N}](?:[ 　\t]+[\p{L}\p{N}]){1,5})[：:]",
+        PatternOptions);
     static readonly Regex ExplicitNamePattern = new(
         @"【\s*待填写\s*[：:]\s*(?<name>[^】]+)】",
         PatternOptions);
@@ -847,8 +850,11 @@ static class TemplateFieldScanner
             AddBlank(TemplateFieldKinds.HintPlaceholder, start, end - start, CleanName(hint));
         }
 
+        var spacedLabel = SpacedLabelPrefixPattern.Match(text);
         foreach (var blank in FindUnderlinedWhitespace(underlined, text))
         {
+            // 分散对齐标签（如“地    址：”）字间夹的对齐空白不是填空位，跳过。
+            if (spacedLabel.Success && blank.Start + blank.Length <= spacedLabel.Length) continue;
             AddBlank(TemplateFieldKinds.UnderlinedSpace, blank.Start, blank.Length);
         }
 
@@ -889,6 +895,14 @@ static class TemplateFieldScanner
         {
             var label = trailing.Groups["label"].Value.Trim();
             hits.Add(new ParagraphHit(TemplateFieldKinds.AfterLabel, text.Length, 0, CleanName(label)));
+        }
+        else if (spacedLabel.Success
+            && text[spacedLabel.Length..].Trim().Length == 0
+            && !hits.Any(hit => hit.Start >= spacedLabel.Length)
+            && !Overlaps(text.Length, 0))
+        {
+            var compactLabel = Regex.Replace(spacedLabel.Groups["label"].Value, @"[ 　\t]+", "");
+            hits.Add(new ParagraphHit(TemplateFieldKinds.AfterLabel, text.Length, 0, CleanName(compactLabel)));
         }
 
         return hits.OrderBy(hit => hit.Start).ThenBy(hit => hit.Length).ToList();
@@ -1196,6 +1210,11 @@ static class TemplateFieldScanner
         var value = WordWorkspace.Normalize(context);
         var explicitName = ExplicitNamePattern.Match(value).Groups["name"].Value.Trim();
         if (explicitName.Length > 0) return CleanName(explicitName);
+        var spaced = SpacedLabelPrefixPattern.Match(value);
+        if (spaced.Success && spaced.Length == value.Length)
+        {
+            return CleanName(Regex.Replace(spaced.Groups["label"].Value, @"[ 　\t]+", ""));
+        }
         var label = TrailingLabelPattern.Match(value).Groups["label"].Value.Trim();
         if (label.Length > 0) return TakeUnclosedBracketText(CleanName(label));
         var pieces = Regex.Split(value, @"[：:；;，,。\s]+", RegexOptions.CultureInvariant)

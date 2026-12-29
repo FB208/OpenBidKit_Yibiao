@@ -2203,6 +2203,15 @@ async function assembleBusinessTemplateFromChapterArtifacts({
       });
       for (const exp of tpl.table_expansions || []) mergedTableExpansions.push({ ...exp });
 
+      const readLocalScalarValue = (fieldName) => {
+        const key = textOf(fieldName);
+        if (!key) return null;
+        const ov = art.user_overrides?.[`name\u0000${key}`];
+        if (ov) return textOf(ov.value) || null;
+        const matched = (art.fill?.values || []).find(v => textOf(v?.name) === key);
+        return textOf(matched?.value) || null;
+      };
+
       for (const field of tpl.fields || []) {
         const mappedCids = (field.candidate_ids || []).map(mapCandRef);
         for (const m of mappedCids) classifiedSet.add(m);
@@ -2212,6 +2221,7 @@ async function assembleBusinessTemplateFromChapterArtifacts({
           autoFill: scanChapter.auto_fill !== false,
           tableExpansions: tpl.table_expansions || [],
           repeats: tpl.repeats || [],
+          filledValue: readLocalScalarValue(field.name),
           field: {
             ...field,
             candidate_ids: mappedCids,
@@ -2229,9 +2239,20 @@ async function assembleBusinessTemplateFromChapterArtifacts({
 
     // 跨章字段合并与类型/清单列消歧，确保 100% 满足 C# ApplyTemplateFieldsAction 同名一致性不变量
     const posById = new Map(mergedPositions.map(p => [p.id, p]));
+    // 判断补充位置是否属于覆盖实质原文文字的 op="span"（排除纯空白/下划线或纯日期槽替换）。
+    const isLiteralTextSpan = (pos) => {
+      if (!pos || pos.op !== 'span') return false;
+      return String(pos.text || '').replace(/[␣_\uff3f\s\u3000\u00a0年月日]/g, '').trim().length > 0;
+    };
     const expandedTableSet = new Set(mergedTableExpansions.map(e => e.table_id));
     const finalFields = [];
     const scalarBuckets = new Map();
+    const scalarBucketsByOrigKey = new Map();
+    const registerScalarBucket = (origKey, finalKey, bucket) => {
+      scalarBuckets.set(finalKey, bucket);
+      if (!scalarBucketsByOrigKey.has(origKey)) scalarBucketsByOrigKey.set(origKey, []);
+      scalarBucketsByOrigKey.get(origKey).push(bucket);
+    };
     const takenNames = new Map(); // name -> { kind, isList }
 
     const isListFieldInChapter = (entry) => {
@@ -2307,7 +2328,7 @@ async function assembleBusinessTemplateFromChapterArtifacts({
           takenNames.set(finalPartName, { kind: 'attachment', isList: false, subject: partSubject });
           const finalPartBucketKey = `${finalPartName}\u0000attachment\u0000${partSubject}`;
           if (!scalarBuckets.has(finalPartBucketKey)) {
-            scalarBuckets.set(finalPartBucketKey, {
+            registerScalarBucket(partBucketKey, finalPartBucketKey, {
               name: finalPartName,
               kind: 'attachment',
               subject: partSubject,
@@ -2333,11 +2354,29 @@ async function assembleBusinessTemplateFromChapterArtifacts({
       const isList = isListFieldInChapter(entry);
       const origName = field.name.trim();
       const normSubject = textOf(field.subject);
+      const hasLiteralSpan = (field.candidate_ids || []).some(cid => isLiteralTextSpan(posById.get(cid)));
+      const ownFilledValue = entry.filledValue || null;
       if (!isList) {
-        const bucketKey = `${origName}\u0000${kind}\u0000${normSubject}`;
-        const taken = takenNames.get(origName);
-        if (scalarBuckets.has(bucketKey) && (!taken || (!taken.isList && taken.kind === kind && taken.subject === normSubject))) {
-          const bucket = scalarBuckets.get(bucketKey);
+        const origBucketKey = `${origName}\u0000${kind}\u0000${normSubject}`;
+        const candidates = scalarBucketsByOrigKey.get(origBucketKey) || [];
+        // 任一方使用覆盖实质原文的 op="span"（如连带“地址：”标签替换）且两章实填值不同时不合并，避免跨章吞前缀或叠字；
+        // 若已有因冲突拆出的同格式同值分组，则直接复用而非再次拆出重复确认项。
+        const canMergeIntoBucket = (candidate) => {
+          const taken = takenNames.get(candidate.name);
+          if (taken && (taken.isList || taken.kind !== kind || taken.subject !== normSubject)) return false;
+          const conflictWithLiteralSpan = Boolean(
+            (hasLiteralSpan || candidate.hasLiteralSpan)
+            && ownFilledValue
+            && candidate.filledValue
+            && ownFilledValue !== candidate.filledValue,
+          );
+          return !conflictWithLiteralSpan;
+        };
+        const bucket = candidates.find(item => item.hasLiteralSpan === hasLiteralSpan && canMergeIntoBucket(item))
+          || candidates.find(canMergeIntoBucket)
+          || null;
+        if (bucket) {
+          if (bucket.name !== origName) renameMap.set(origName, bucket.name);
           if (autoFill && field.fill_by === 'ai' && bucket.fill_by !== 'ai') {
             bucket.fill_by = 'ai';
             if (bucket.fieldRef) {
@@ -2348,11 +2387,13 @@ async function assembleBusinessTemplateFromChapterArtifacts({
             bucket.instruction = field.instruction;
             if (bucket.fieldRef) bucket.fieldRef.instruction = field.instruction;
           }
+          if (hasLiteralSpan) bucket.hasLiteralSpan = true;
+          if (!bucket.filledValue && ownFilledValue) bucket.filledValue = ownFilledValue;
           if (bucket.fieldRef) {
             bucket.fieldRef.candidate_ids.push(...field.candidate_ids);
           } else {
             const created = {
-              name: origName,
+              name: bucket.name,
               subject: bucket.subject,
               fill_by: bucket.fill_by,
               ...(bucket.instruction ? { instruction: bucket.instruction } : {}),
@@ -2379,14 +2420,20 @@ async function assembleBusinessTemplateFromChapterArtifacts({
         candidate_ids: [...field.candidate_ids],
       };
       if (!isList) {
-        scalarBuckets.set(`${finalName}\u0000${kind}\u0000${normSubject}`, {
-          name: finalName,
-          kind,
-          subject: createdField.subject,
-          fill_by: createdField.fill_by,
-          instruction: createdField.instruction,
-          fieldRef: createdField,
-        });
+        registerScalarBucket(
+          `${origName}\u0000${kind}\u0000${normSubject}`,
+          `${finalName}\u0000${kind}\u0000${normSubject}`,
+          {
+            name: finalName,
+            kind,
+            subject: createdField.subject,
+            fill_by: createdField.fill_by,
+            instruction: createdField.instruction,
+            hasLiteralSpan,
+            filledValue: ownFilledValue,
+            fieldRef: createdField,
+          },
+        );
       }
       finalFields.push(createdField);
     }
@@ -2579,6 +2626,7 @@ async function assembleBusinessTemplateFromChapterArtifacts({
 
     const allEntries = {};
     const overrideEntries = {};
+    const localNameByFieldId = new Map();
     const pendingCrossLinks = [];
     const unitsByOwnerKey = new Map();
     const isCrossChapterLink = lnk => Boolean(lnk?.source?.source_chapter_id || lnk?.source?.source_attached_node_id);
@@ -2588,13 +2636,23 @@ async function assembleBusinessTemplateFromChapterArtifacts({
       if (!ownedSet?.size) return;
       const ownedFields = assembledFields.filter(f => ownedSet.has(f.id) && (!isAttached || f.generated));
       if (!ownedFields.length) return;
+      const renameMap = isAttached
+        ? (localToGlobalNameByAttached.get(ownerNodeId) || new Map())
+        : (localToGlobalNameByChapter.get(ownerNodeId) || new Map());
+      const globalToLocalName = new Map();
+      for (const [localName, globalName] of renameMap.entries()) {
+        globalToLocalName.set(globalName, localName);
+      }
+      for (const field of ownedFields) {
+        const localName = globalToLocalName.get(field.name);
+        if (localName && localName !== field.name) {
+          localNameByFieldId.set(field.id, localName);
+        }
+      }
       const units = buildFillUnits(ownedFields);
       unitsByOwnerKey.set(isAttached ? `_attached_${ownerNodeId}` : ownerNodeId, units);
       if (!units.length && !Object.keys(art.user_overrides || {}).length) return;
 
-      const renameMap = isAttached
-        ? (localToGlobalNameByAttached.get(ownerNodeId) || new Map())
-        : (localToGlobalNameByChapter.get(ownerNodeId) || new Map());
       const repeatMap = isAttached ? new Map() : (localToGlobalRepeatByChapter.get(ownerNodeId) || new Map());
       const rawFill = art.fill || { values: [], rows: [], unresolved: [] };
       const rawLinks = rawFill.links || [];
@@ -2635,21 +2693,17 @@ async function assembleBusinessTemplateFromChapterArtifacts({
 
       if (art.user_overrides && typeof art.user_overrides === 'object') {
         const localTableIndex = buildLocalTableIndexMap(ownedFields);
-        const globalToLocalName = new Map();
-        for (const [localName, globalName] of renameMap.entries()) {
-          globalToLocalName.set(globalName, localName);
-        }
         for (const unit of groupFieldUnits(ownedFields)) {
           const localName = globalToLocalName.get(unit.name) || unit.name;
           let ov;
           if (unit.table_id) {
             const localIdx = localTableIndex.get(unit.table_id);
-            // 表格与重复条目只按章内稳定序号匹配，绝不使用会随前置章增删而顺延漂移的全局 unit.key。
-            ov = (localIdx !== undefined ? art.user_overrides[`rowIdx\u0000${localIdx}\u0000${unit.row}\u0000${unit.name}`] : undefined)
-              || (localIdx !== undefined && localName !== unit.name ? art.user_overrides[`rowIdx\u0000${localIdx}\u0000${unit.row}\u0000${localName}`] : undefined);
+            // 表格与重复条目只按章内稳定序号与本地列名匹配，绝不使用会随前置章增删或跨章消歧而漂移的全局名。
+            ov = localIdx !== undefined
+              ? art.user_overrides[`rowIdx\u0000${localIdx}\u0000${unit.row}\u0000${localName}`]
+              : undefined;
           } else {
-            ov = art.user_overrides[unit.key]
-              || (localName !== unit.name ? art.user_overrides[`name\u0000${localName}`] : undefined);
+            ov = art.user_overrides[`name\u0000${localName}`];
           }
           if (!ov) continue;
           for (const fid of unit.field_ids) {
@@ -2670,6 +2724,7 @@ async function assembleBusinessTemplateFromChapterArtifacts({
     const cleanField = f => Object.fromEntries(Object.entries(f).filter(([k]) => !UNIT_STATE_KEYS.includes(k)));
     let populatedFields = assembledFields.map(f => ({
       ...cleanField(f),
+      ...(localNameByFieldId.has(f.id) ? { local_name: localNameByFieldId.get(f.id) } : {}),
       ...(mergedEntries[f.id] || {}),
     }));
 
@@ -3007,12 +3062,13 @@ async function persistUserOverridesToChapterArtifacts({ workspaceStore, openXmlH
       }
       const art = dirtyArtifacts.get(artKey);
       if (art) {
+        const localName = nextById.get(fid)?.local_name || unit.name;
         let patch;
         if (unit.table_id) {
           const localIdx = localTableIndexByArtKey.get(artKey)?.get(unit.table_id);
-          patch = localIdx !== undefined ? { [`rowIdx\u0000${localIdx}\u0000${unit.row}\u0000${unit.name}`]: afterState } : {};
+          patch = localIdx !== undefined ? { [`rowIdx\u0000${localIdx}\u0000${unit.row}\u0000${localName}`]: afterState } : {};
         } else {
-          patch = { [unit.key]: afterState };
+          patch = { [`name\u0000${localName}`]: afterState };
         }
         art.user_overrides = { ...(art.user_overrides || {}), ...patch };
       }

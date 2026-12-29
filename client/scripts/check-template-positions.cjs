@@ -3836,3 +3836,433 @@ test('零强语义正则、方案 A 纯格式表格扫描、规则表单元补�
     '表尾说明|原样保留说明|无',
   ]);
 });
+
+test('分散对齐冒号标签扫描与跨章带文字 span 汇总自动隔离回归', async () => {
+  const {
+    assembleBusinessTemplateFromChapterArtifacts,
+    renderBusinessTemplate,
+    splitAndSaveUnifiedChapterArtifacts,
+  } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
+
+  const uRun = (txt) => `<w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">${txt}</w:t></w:r>`;
+
+  // 1. 源头扫描：地<u>    </u>址：/电<u>    </u>话：/传<u>    </u>真：/联 系 人：____/日  期：<u>      </u>
+  const spacedName = 'spaced-label-scan-source';
+  const spacedScan = await scanFile(spacedName, [
+    para('投标书', '<w:pStyle w:val="1"/>'),
+    `<w:p>${run('地')}${uRun('    ')}${run('址：')}</w:p>`,
+    `<w:p>${run('电')}${uRun('    ')}${run('话：')}</w:p>`,
+    `<w:p>${run('传')}${uRun('    ')}${run('真：')}</w:p>`,
+    para('联 系 人：______'),
+    `<w:p>${run('日')}${uRun('  ')}${run('期：')}${uRun('      ')}</w:p>`,
+    sectPr(),
+  ].join(''), [{ id: 'ch_spaced', title: '投标书', auto_fill: true, start_block: 0, end_block: 6 }]);
+
+  assert.equal(spacedScan.candidates.length, 5, `5 行应各恰好产出 1 个有效候选，绝不把字间对齐空格扫成假空位：${JSON.stringify(spacedScan.candidates)}`);
+  assert.deepEqual(
+    spacedScan.candidates.map(c => [c.kind, c.suggested_name]),
+    [
+      ['after-label', '地址'],
+      ['after-label', '电话'],
+      ['after-label', '传真'],
+      ['text-placeholder', '联系人'],
+      ['underlined-space', '日期'],
+    ],
+  );
+  assert.match(spacedScan.text, /^b1 {2}地␣␣␣␣址：〔c_[0-9a-f]+〕$/m);
+  assert.match(spacedScan.text, /^b2 {2}电␣␣␣␣话：〔c_[0-9a-f]+〕$/m);
+
+  // 2. 汇总层跨章带文字 span 隔离：封面纯值 vs 投标书 span 吞标签带前缀，正反顺序均不吞前缀也不叠字，且同值日期与 unresolved 包号仍照常共享
+  for (const letterFirst of [false, true]) {
+    const tag = letterFirst ? 'rev' : 'fwd';
+    const isoName = `span-isolate-${tag}-source`;
+    const coverBlocks = [
+      para('投标文件封面', '<w:pStyle w:val="1"/>'),
+      para('投标人地址：'),
+      para('项目包号：__________'),
+      para('日期：  年  月  日'),
+    ];
+    const letterBlocks = [
+      para('投标书', '<w:pStyle w:val="1"/>'),
+      para('通讯地址：'),
+      para('项目包号：__________'),
+      para('日期：  年  月  日  '),
+    ];
+    const bodyXml = (letterFirst ? [...letterBlocks, ...coverBlocks] : [...coverBlocks, ...letterBlocks]).concat([sectPr()]).join('');
+    const coverId = `c_cover_${tag}`;
+    const letterId = `c_letter_${tag}`;
+    const chapters = letterFirst
+      ? [
+          { id: letterId, title: '投标书', auto_fill: true, start_block: 0, end_block: 4 },
+          { id: coverId, title: '投标文件封面', auto_fill: true, start_block: 4, end_block: 8 },
+        ]
+      : [
+          { id: coverId, title: '投标文件封面', auto_fill: true, start_block: 0, end_block: 4 },
+          { id: letterId, title: '投标书', auto_fill: true, start_block: 4, end_block: 8 },
+        ];
+    const isoScan = await scanFile(isoName, bodyXml, chapters);
+    const letterBase = letterFirst ? 0 : 4;
+    const coverBase = letterFirst ? 4 : 0;
+
+    const coverAddrCand = isoScan.candidates.find(c => c.chapter_id === coverId && c.kind === 'after-label');
+    const coverPkgCand = isoScan.candidates.find(c => c.chapter_id === coverId && c.kind === 'text-placeholder');
+    const coverDateCands = isoScan.candidates.filter(c => c.chapter_id === coverId && c.kind === 'blank-gap').map(c => c.candidate_id);
+
+    const letterAddrCand = isoScan.candidates.find(c => c.chapter_id === letterId && c.kind === 'after-label');
+    const letterPkgCand = isoScan.candidates.find(c => c.chapter_id === letterId && c.kind === 'text-placeholder');
+    const letterDateCands = isoScan.candidates.filter(c => c.chapter_id === letterId && c.kind === 'blank-gap').map(c => c.candidate_id);
+
+    const outline = letterFirst
+      ? [
+          { id: letterId, title: '投标书', content_mode: 'bid-letter' },
+          { id: coverId, title: '投标文件封面', content_mode: 'template-fill' },
+        ]
+      : [
+          { id: coverId, title: '投标文件封面', content_mode: 'template-fill' },
+          { id: letterId, title: '投标书', content_mode: 'bid-letter' },
+        ];
+
+    const artifacts = new Map();
+    let fieldsPayload = null;
+    const blankRel = `technical-plan/span-isolate-${tag}-blank.docx`;
+    const genBaseRel = `technical-plan/span-isolate-${tag}-gen-base.docx`;
+    const filledRel = `technical-plan/span-isolate-${tag}-filled.docx`;
+    const fieldsRel = `technical-plan/span-isolate-${tag}-fields.json`;
+    const store = {
+      hasBidTemplate: () => true,
+      readBidTemplateScan: () => ({ version: 1, chapters: isoScan.chapters, contexts: isoScan.contexts, candidates: isoScan.candidates }),
+      readBidTemplateText: () => isoScan.text,
+      readContentGenerationRuntime: () => ({ runtimeFacts: {} }),
+      getBidTemplateSourceRelativePath: () => `technical-plan/${isoName}.docx`,
+      getBidTemplateBlankRelativePath: () => blankRel,
+      getBidTemplateGeneratedBaseRelativePath: () => genBaseRel,
+      getBidTemplateBaseRelativePath: () => (fs.existsSync(path.join(workspace, genBaseRel)) ? genBaseRel : blankRel),
+      getBidTemplateRelativePath: () => filledRel,
+      getBidTemplateFieldsRelativePath: () => fieldsRel,
+      resolveWorkspaceFilePath: rel => path.join(workspace, rel),
+      readBidTemplateFields: () => JSON.parse(fs.readFileSync(path.join(workspace, fieldsRel), 'utf8')),
+      writeBidTemplateFieldsPayload: next => {
+        fieldsPayload = JSON.parse(JSON.stringify(next));
+        fs.writeFileSync(path.join(workspace, fieldsRel), JSON.stringify(next, null, 2), 'utf8');
+        return fieldsPayload;
+      },
+      readRulePageTables: () => null,
+      writeRulePageTables: () => {},
+      readBusinessChapterArtifact: id => (artifacts.has(id) ? JSON.parse(JSON.stringify(artifacts.get(id))) : null),
+      writeBusinessChapterArtifact: (id, payload) => { artifacts.set(id, JSON.parse(JSON.stringify(payload))); },
+      readBusinessChapterArtifacts: () => [...artifacts.entries()].map(([key, data]) => ({ key, data: JSON.parse(JSON.stringify(data)) })),
+      removeBusinessChapterArtifacts: () => {},
+      loadTechnicalPlan: () => ({ outlineData: { outline } }),
+    };
+
+    // 封面：标准 after-label 填裸地址、日期 span 填标准日期、包号 unresolved
+    splitAndSaveUnifiedChapterArtifacts({
+      workspaceStore: store,
+      scopedChapterIds: [coverId],
+      ruleId: 'template-fill',
+      template: {
+        fields: [
+          { name: '投标人地址', subject: '投标人', fill_by: 'ai', candidate_ids: [coverAddrCand.candidate_id] },
+          { name: '项目包号', subject: '本项目', fill_by: 'ai', candidate_ids: [coverPkgCand.candidate_id] },
+          { name: '投标日期', subject: '投标人', fill_by: 'ai', candidate_ids: ['p_date'] },
+        ],
+        ignored_candidate_ids: coverDateCands,
+        positions: [{ id: 'p_date', at: `b${coverBase + 3}`, op: 'span', before: '日期：', text: '␣年␣月␣日' }],
+      },
+      fill: {
+        values: [
+          { name: '投标人地址', value: '上海市浦东新区测试路88号' },
+          { name: '投标日期', value: '2023年12月12日' },
+        ],
+        rows: [],
+        unresolved: [{ name: '项目包号', reason: '封面未写包号待同步' }],
+      },
+      outline,
+    });
+
+    // 投标书：故意用 op="span" 吞掉“通讯地址：”标签并自带前缀填写；包号实填 "1"；日期同值
+    splitAndSaveUnifiedChapterArtifacts({
+      workspaceStore: store,
+      scopedChapterIds: [letterId],
+      ruleId: 'bid-letter',
+      template: {
+        fields: [
+          { name: '投标人地址', subject: '投标人', fill_by: 'ai', candidate_ids: ['p_addr'] },
+          { name: '项目包号', subject: '本项目', fill_by: 'ai', candidate_ids: [letterPkgCand.candidate_id] },
+          { name: '投标日期', subject: '投标人', fill_by: 'ai', candidate_ids: ['p_date'] },
+        ],
+        ignored_candidate_ids: [letterAddrCand.candidate_id, ...letterDateCands],
+        positions: [
+          { id: 'p_addr', at: `b${letterBase + 1}`, op: 'span', text: '通讯地址：' },
+          { id: 'p_date', at: `b${letterBase + 3}`, op: 'span', before: '日期：', text: '␣年␣月␣日␣' },
+        ],
+      },
+      fill: {
+        values: [
+          { name: '投标人地址', value: '地址：上海市浦东新区测试路88号' },
+          { name: '项目包号', value: '1' },
+          { name: '投标日期', value: '2023年12月12日' },
+        ],
+        rows: [],
+        unresolved: [],
+      },
+      outline,
+    });
+
+    await assembleBusinessTemplateFromChapterArtifacts({
+      workspaceStore: store,
+      openXmlHelperService: service,
+      credentialLibraryService: { load: () => ({ images: [] }) },
+    });
+
+    // 地址必须拆成两个独立字段并各自保留完整值；日期（同值）和包号（unresolved 补齐）仍共享同名
+    const addrFields = fieldsPayload.fields.filter(f => f.name.startsWith('投标人地址'));
+    assert.equal(addrFields.length, 2, `[${tag}] 带文字 span 且值不同时必须拆成独立字段`);
+    assert.deepEqual(
+      addrFields.map(f => f.value).sort(),
+      ['上海市浦东新区测试路88号', '地址：上海市浦东新区测试路88号'],
+    );
+    const dateNames = new Set(fieldsPayload.fields.filter(f => f.name.startsWith('投标日期')).map(f => f.name));
+    assert.equal(dateNames.size, 1, `[${tag}] 同值日期 span 仍应共享同一字段名`);
+    const pkgFields = fieldsPayload.fields.filter(f => f.name === '项目包号');
+    assert.equal(pkgFields.length, 2, `[${tag}] 普通空位包号仍应跨章合并`);
+    assert.ok(pkgFields.every(f => f.value === '1' && !f.unresolved_reason), `[${tag}] 封面 unresolved 包号应自动补齐为 "1"`);
+
+    await renderBusinessTemplate({
+      workspaceStore: store,
+      credentialLibraryService: { load: () => ({ images: [] }) },
+      openXmlHelperService: service,
+      fields: fieldsPayload.fields,
+      runtimeFacts: {},
+    });
+    const plain = documentXml(filledRel).replace(/<\/w:p>/g, '\n').replace(/<[^>]+>/g, '');
+    assert.match(plain, /投标人地址：上海市浦东新区测试路88号/, `[${tag}] 封面应保留单前缀、不叠字`);
+    assert.match(plain, /\n地址：上海市浦东新区测试路88号\n/, `[${tag}] 投标书应保留自带“地址：”前缀、不被裸值吞掉`);
+  }
+});
+
+test('跨章消歧字段按本地名保存人工修改且多章同值 span 复用已拆出分组回归', async () => {
+  const {
+    assembleBusinessTemplateFromChapterArtifacts,
+    buildConfirmedEntries,
+    groupFieldUnits,
+    persistUserOverridesToChapterArtifacts,
+    renderBusinessTemplate,
+    splitAndSaveUnifiedChapterArtifacts,
+  } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
+
+  const name = 'span-override-and-reuse-source';
+  const coverId = 'c_ovr_cover';
+  const letterId = 'c_ovr_letter';
+  const annexId = 'c_ovr_annex';
+  const scan = await scanFile(name, [
+    para('投标文件封面', '<w:pStyle w:val="1"/>'),
+    para('投标人地址：'),
+    para('投标书', '<w:pStyle w:val="1"/>'),
+    para('通讯地址：'),
+    para('廉洁承诺书', '<w:pStyle w:val="1"/>'),
+    para('联系地址：'),
+    sectPr(),
+  ].join(''), [
+    { id: coverId, title: '投标文件封面', auto_fill: true, start_block: 0, end_block: 2 },
+    { id: letterId, title: '投标书', auto_fill: true, start_block: 2, end_block: 4 },
+    { id: annexId, title: '廉洁承诺书', auto_fill: true, start_block: 4, end_block: 6 },
+  ]);
+
+  const coverAddrCand = scan.candidates.find(c => c.chapter_id === coverId && c.kind === 'after-label');
+  const letterAddrCand = scan.candidates.find(c => c.chapter_id === letterId && c.kind === 'after-label');
+  const annexAddrCand = scan.candidates.find(c => c.chapter_id === annexId && c.kind === 'after-label');
+  const outline = [
+    { id: coverId, title: '投标文件封面', content_mode: 'template-fill' },
+    { id: letterId, title: '投标书', content_mode: 'bid-letter' },
+    { id: annexId, title: '廉洁承诺书', content_mode: 'template-fill' },
+  ];
+
+  const artifacts = new Map();
+  let fieldsPayload = null;
+  const blankRel = 'technical-plan/span-override-reuse-blank.docx';
+  const genBaseRel = 'technical-plan/span-override-reuse-gen-base.docx';
+  const filledRel = 'technical-plan/span-override-reuse-filled.docx';
+  const fieldsRel = 'technical-plan/span-override-reuse-fields.json';
+  const store = {
+    hasBidTemplate: () => true,
+    hasAssembledBidTemplate: () => fs.existsSync(path.join(workspace, fieldsRel)),
+    readBidTemplateScan: () => ({ version: 1, chapters: scan.chapters, contexts: scan.contexts, candidates: scan.candidates }),
+    readBidTemplateText: () => scan.text,
+    readContentGenerationRuntime: () => ({ runtimeFacts: {} }),
+    getBidTemplateSourceRelativePath: () => `technical-plan/${name}.docx`,
+    getBidTemplateBlankRelativePath: () => blankRel,
+    getBidTemplateGeneratedBaseRelativePath: () => genBaseRel,
+    getBidTemplateBaseRelativePath: () => (fs.existsSync(path.join(workspace, genBaseRel)) ? genBaseRel : blankRel),
+    getBidTemplateRelativePath: () => filledRel,
+    getBidTemplateFieldsRelativePath: () => fieldsRel,
+    resolveWorkspaceFilePath: rel => path.join(workspace, rel),
+    readBidTemplateFields: () => JSON.parse(fs.readFileSync(path.join(workspace, fieldsRel), 'utf8')),
+    writeBidTemplateFieldsPayload: next => {
+      fieldsPayload = JSON.parse(JSON.stringify(next));
+      fs.writeFileSync(path.join(workspace, fieldsRel), JSON.stringify(next, null, 2), 'utf8');
+      return fieldsPayload;
+    },
+    readRulePageTables: () => null,
+    writeRulePageTables: () => {},
+    readBusinessChapterArtifact: id => (artifacts.has(id) ? JSON.parse(JSON.stringify(artifacts.get(id))) : null),
+    writeBusinessChapterArtifact: (id, payload) => { artifacts.set(id, JSON.parse(JSON.stringify(payload))); },
+    readBusinessChapterArtifacts: () => [...artifacts.entries()].map(([key, data]) => ({ key, data: JSON.parse(JSON.stringify(data)) })),
+    removeBusinessChapterArtifacts: () => {},
+    loadTechnicalPlan: () => ({ outlineData: { outline } }),
+  };
+
+  // 1. 三章汇总：封面填裸地址；投标书与廉洁承诺书均用带文字 span 填同一带前缀地址 -> 应只拆出 2 个确认项（后两章复用同一分组）
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: store,
+    scopedChapterIds: [coverId],
+    ruleId: 'template-fill',
+    template: {
+      fields: [{ name: '投标人地址', subject: '投标人', fill_by: 'ai', candidate_ids: [coverAddrCand.candidate_id] }],
+      ignored_candidate_ids: [],
+      positions: [],
+    },
+    fill: { values: [{ name: '投标人地址', value: '上海市A路1号' }], rows: [], unresolved: [] },
+    outline,
+  });
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: store,
+    scopedChapterIds: [letterId],
+    ruleId: 'bid-letter',
+    template: {
+      fields: [{ name: '投标人地址', subject: '投标人', fill_by: 'ai', candidate_ids: ['p_letter_addr'] }],
+      ignored_candidate_ids: [letterAddrCand.candidate_id],
+      positions: [{ id: 'p_letter_addr', at: 'b3', op: 'span', text: '通讯地址：' }],
+    },
+    fill: { values: [{ name: '投标人地址', value: '地址：上海市A路1号' }], rows: [], unresolved: [] },
+    outline,
+  });
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: store,
+    scopedChapterIds: [annexId],
+    ruleId: 'template-fill',
+    template: {
+      fields: [{ name: '投标人地址', subject: '投标人', fill_by: 'ai', candidate_ids: ['p_annex_addr'] }],
+      ignored_candidate_ids: [annexAddrCand.candidate_id],
+      positions: [{ id: 'p_annex_addr', at: 'b5', op: 'span', text: '联系地址：' }],
+    },
+    fill: { values: [{ name: '投标人地址', value: '地址：上海市A路1号' }], rows: [], unresolved: [] },
+    outline,
+  });
+
+  await assembleBusinessTemplateFromChapterArtifacts({
+    workspaceStore: store,
+    openXmlHelperService: service,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+  });
+
+  const unitsRound1 = groupFieldUnits(fieldsPayload.fields);
+  assert.equal(unitsRound1.length, 2, `同格式同值的后两章应复用已拆出分组，只生成 2 个确认项：${JSON.stringify(unitsRound1.map(u => u.name))}`);
+  const sharedPrefixedUnit = unitsRound1.find(u => u.name === '投标人地址（投标书）');
+  assert.ok(sharedPrefixedUnit, '应生成带后缀的共享分组“投标人地址（投标书）”');
+  assert.equal(sharedPrefixedUnit.field_ids.length, 2, '投标书和廉洁承诺书应共用同一确认项');
+  assert.ok(
+    sharedPrefixedUnit.field_ids.every(fid => fieldsPayload.fields.find(f => f.id === fid)?.local_name === '投标人地址'),
+    '共用拆出分组的两章控件均应记录稳定本地名 local_name',
+  );
+
+  // 2. 手工修改共享拆出分组为新地址，验证两章单章 JSON 均按本地名键写入 user_overrides，绝不写入带章节后缀的易变全局键
+  const prevFields = fieldsPayload.fields;
+  const coverUnit = unitsRound1.find(u => u.name === '投标人地址');
+  const confirmedEntries = buildConfirmedEntries(prevFields, [
+    { key: coverUnit.key, value: '上海市A路1号' },
+    { key: sharedPrefixedUnit.key, value: '地址：上海市B路99号' },
+  ], outline, {});
+  await persistUserOverridesToChapterArtifacts({
+    workspaceStore: store,
+    openXmlHelperService: service,
+    prevFields,
+    nextEntries: confirmedEntries,
+  });
+  assert.equal(artifacts.get(letterId).user_overrides['name\u0000投标人地址']?.value, '地址：上海市B路99号');
+  assert.equal(artifacts.get(annexId).user_overrides['name\u0000投标人地址']?.value, '地址：上海市B路99号');
+  assert.equal(artifacts.get(letterId).user_overrides['name\u0000投标人地址（投标书）'], undefined, '不得以带章节后缀的全局名写回 user_overrides');
+
+  // 3a. 重生成封面使其原始值等于投标书的旧 AI 值“地址：上海市A路1号” -> 投标书/附件仍读到最新人工值，不误合并、不丢人工值
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: store,
+    scopedChapterIds: [coverId],
+    ruleId: 'template-fill',
+    template: {
+      fields: [{ name: '投标人地址', subject: '投标人', fill_by: 'ai', candidate_ids: [coverAddrCand.candidate_id] }],
+      ignored_candidate_ids: [],
+      positions: [],
+    },
+    fill: { values: [{ name: '投标人地址', value: '地址：上海市A路1号' }], rows: [], unresolved: [] },
+    outline,
+  });
+  await assembleBusinessTemplateFromChapterArtifacts({
+    workspaceStore: store,
+    openXmlHelperService: service,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+    preferredNodeIds: [coverId],
+  });
+  const unitsRound2 = groupFieldUnits(fieldsPayload.fields);
+  assert.equal(unitsRound2.length, 2, '重生成封面为旧 AI 值时，不应与已有不同人工值的后两章误合并');
+  assert.equal(
+    fieldsPayload.fields.filter(f => f.name === '投标人地址（投标书）').every(f => f.value === '地址：上海市B路99号'),
+    true,
+    '后两章的人工修改值必须完整保留',
+  );
+
+  // 3b. 重生成封面使其值也变为“地址：上海市B路99号” -> 重新合并为单一字段后，仍保持人工值绝不回滚旧值
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: store,
+    scopedChapterIds: [coverId],
+    ruleId: 'template-fill',
+    template: {
+      fields: [{ name: '投标人地址', subject: '投标人', fill_by: 'ai', candidate_ids: [coverAddrCand.candidate_id] }],
+      ignored_candidate_ids: [],
+      positions: [],
+    },
+    fill: { values: [{ name: '投标人地址', value: '地址：上海市B路99号' }], rows: [], unresolved: [] },
+    outline,
+  });
+  await assembleBusinessTemplateFromChapterArtifacts({
+    workspaceStore: store,
+    openXmlHelperService: service,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+    preferredNodeIds: [coverId],
+  });
+  assert.equal(groupFieldUnits(fieldsPayload.fields).length, 1, '三章值一致时应重新合并为 1 个确认项');
+  assert.ok(fieldsPayload.fields.every(f => f.value === '地址：上海市B路99号'), '重新合并后应保持最新人工值');
+
+  // 3c. 重生成封面移除该地址字段 -> 投标书/附件恢复无后缀全局名“投标人地址”，仍通过本地名命中人工修改值并准确渲染到 Word
+  splitAndSaveUnifiedChapterArtifacts({
+    workspaceStore: store,
+    scopedChapterIds: [coverId],
+    ruleId: 'template-fill',
+    template: {
+      fields: [],
+      ignored_candidate_ids: [coverAddrCand.candidate_id],
+      positions: [],
+    },
+    fill: { values: [], rows: [], unresolved: [] },
+    outline,
+  });
+  await assembleBusinessTemplateFromChapterArtifacts({
+    workspaceStore: store,
+    openXmlHelperService: service,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+    preferredNodeIds: [coverId],
+  });
+  assert.equal(groupFieldUnits(fieldsPayload.fields).length, 1);
+  assert.equal(fieldsPayload.fields[0].name, '投标人地址', '不再撞名时应恢复无后缀全局名');
+  assert.ok(fieldsPayload.fields.every(f => f.value === '地址：上海市B路99号'), '恢复原名后仍应完整保留人工修改值');
+
+  await renderBusinessTemplate({
+    workspaceStore: store,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+    openXmlHelperService: service,
+    fields: fieldsPayload.fields,
+    runtimeFacts: {},
+  });
+  const renderedPlain = documentXml(filledRel).replace(/<\/w:p>/g, '\n').replace(/<[^>]+>/g, '');
+  const hits = renderedPlain.match(/地址：上海市B路99号/g) || [];
+  assert.equal(hits.length, 2, `投标书与廉洁承诺书均应渲染最新人工修改值，实际正文：\n${renderedPlain}`);
+});
