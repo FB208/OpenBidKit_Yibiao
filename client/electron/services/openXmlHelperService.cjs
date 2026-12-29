@@ -618,9 +618,29 @@ function createOpenXmlHelperService({ app } = {}) {
         assetRoot = path.basename(temporaryAssets);
       }
       // 页眉页脚装饰：SVG 栅格化成 PNG 落工作区，C# 侧嵌成锚定浮动图。
-      // 段落底纹画不出渐变和斜切，装饰必须走图片。
-      const chrome = await buildChromeAssets(app, exportFormat?.page);
-      pruneChromeAssets(app, [chrome.header, chrome.footer]);
+      // 整本导出同时构建反方向装饰资产，供横纵混排分节匹配对应尺寸与页脚坐标。
+      const toChromeAssetsPayload = (item) => ({
+        root: item.assetRoot,
+        header: item.header,
+        footer: item.footer,
+        header_height_cm: item.layout.headerHeightCm,
+        footer_height_cm: item.layout.footerHeightCm,
+        footer_top_cm: item.layout.footerTopCm,
+        footer_distance_cm: item.layout.footerDistanceCm,
+        header_distance_cm: item.layout.headerDistanceCm,
+        margin_top_cm: item.layout.marginTopCm,
+        margin_bottom_cm: item.layout.marginBottomCm,
+        text_layout: item.textLayout,
+      });
+      const pageConfig = exportFormat?.page || {};
+      const chrome = await buildChromeAssets(app, pageConfig);
+      const altChrome = options.wholeDocument
+        ? await buildChromeAssets(app, {
+            ...pageConfig,
+            orientation: pageConfig.orientation === 'landscape' ? 'portrait' : 'landscape',
+          })
+        : null;
+      pruneChromeAssets(app, [chrome.header, chrome.footer, altChrome?.header, altChrome?.footer]);
       result = await (options.wholeDocument ? runner : previewRunner).runJob({
         action: 'render-restricted-html-docx',
         request: {
@@ -629,19 +649,8 @@ function createOpenXmlHelperService({ app } = {}) {
           export_format: exportFormat,
           asset_root: assetRoot,
           asset_types: assetTypes,
-          chrome_assets: {
-            root: chrome.assetRoot,
-            header: chrome.header,
-            footer: chrome.footer,
-            header_height_cm: chrome.layout.headerHeightCm,
-            footer_height_cm: chrome.layout.footerHeightCm,
-            footer_top_cm: chrome.layout.footerTopCm,
-            footer_distance_cm: chrome.layout.footerDistanceCm,
-            header_distance_cm: chrome.layout.headerDistanceCm,
-            margin_top_cm: chrome.layout.marginTopCm,
-            margin_bottom_cm: chrome.layout.marginBottomCm,
-            text_layout: chrome.textLayout,
-          },
+          chrome_assets: toChromeAssetsPayload(chrome),
+          ...(altChrome ? { alt_chrome_assets: toChromeAssetsPayload(altChrome) } : {}),
           // 整本导出并入的已填商务模版（工作区相对路径）及各章节块号。
           ...(options.businessTemplate ? { business_template: options.businessTemplate } : {}),
           // 整本导出原样并入的外部单文件 Word 章节（如用户上传的已标价工程量清单 docx）。

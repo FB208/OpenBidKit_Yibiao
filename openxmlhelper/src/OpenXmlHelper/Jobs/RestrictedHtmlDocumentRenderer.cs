@@ -106,11 +106,12 @@ static class RestrictedHtmlDocumentRenderer
         bool wholeDocument = false,
         IReadOnlyDictionary<string, string>? assetTypes = null,
         BusinessTemplateSource? businessTemplate = null,
-        IReadOnlyList<ExternalChapterSource>? externalChapters = null)
+        IReadOnlyList<ExternalChapterSource>? externalChapters = null,
+        ChromeAssets? altChrome = null)
     {
         chrome ??= ChromeAssets.Empty;
         var assets = new FigureAssets(assetTypes);
-        if (wholeDocument) return RenderWholeDocument(assetRoot, outputPath, html, exportFormat, chrome, assets, businessTemplate, externalChapters);
+        if (wholeDocument) return RenderWholeDocument(assetRoot, outputPath, html, exportFormat, chrome, altChrome, assets, businessTemplate, externalChapters);
         var format = new FormatReader(exportFormat);
         var prepared = PrepareHtml(html, format);
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
@@ -133,17 +134,19 @@ static class RestrictedHtmlDocumentRenderer
     }
 
     /// <summary>
-    /// 在同一 Word 包内转换各样式范围，共享图片关系；仅在页面范围切换时分节。
-    /// 商务模版章节以空的 business 范围标记，按模版原样并入，单独成页面组并使用模版的页面设置。
+    /// 在同一 Word 包内转换各样式范围，共享图片关系；仅在页面范围或纸张方向切换时分节。
+    /// 商务模版章节统一纸张大小、页边距与页眉页脚，但保留各章在招标原件中的原始纸张方向。
     /// </summary>
-    static RenderResult RenderWholeDocument(string assetRoot, string outputPath, string html, JsonElement exportFormat, ChromeAssets chrome, FigureAssets assets, BusinessTemplateSource? businessTemplate, IReadOnlyList<ExternalChapterSource>? externalChapters = null)
+    static RenderResult RenderWholeDocument(string assetRoot, string outputPath, string html, JsonElement exportFormat, ChromeAssets chrome, ChromeAssets? altChrome, FigureAssets assets, BusinessTemplateSource? businessTemplate, IReadOnlyList<ExternalChapterSource>? externalChapters = null)
     {
         var format = new FormatReader(exportFormat);
-        // 纸张、方向、双栏、页边距和一级标题另起页始终全文生效；各级标题外观由模板样式范围控制，基础配置仅保留编号格式以与整本目录序号一致。
-        var basicPage = new Dictionary<string, JsonElement>();
-        foreach (var name in new[] { "paper_size", "orientation", "two_column", "margin_top_cm", "margin_bottom_cm", "margin_left_cm", "margin_right_cm" })
+        // 纸张大小、双栏、页边距、页眉、页脚、页码和一级标题另起页全局生效；商务模版章与外部 Word 章保留各自原有纸张方向。
+        var fullPage = format.Section("page");
+        var defaultLandscape = format.Text(fullPage, "orientation", "portrait") == "landscape";
+        var plainPage = new Dictionary<string, JsonElement>();
+        foreach (var name in new[] { "paper_size", "orientation", "margin_top_cm", "margin_bottom_cm", "margin_left_cm", "margin_right_cm" })
         {
-            if (format.Section("page").TryGetProperty(name, out var value)) basicPage[name] = value;
+            if (fullPage.TryGetProperty(name, out var value)) plainPage[name] = value;
         }
         var level1PageBreak = format.Bool(format.Root, "heading_level1_page_break_before", false);
         var basicHeadings = format.Root.TryGetProperty("headings", out var headingList) && headingList.ValueKind == JsonValueKind.Array
@@ -155,12 +158,26 @@ static class RestrictedHtmlDocumentRenderer
                     : [])
                 .ToList()
             : [];
-        var basic = new FormatReader(JsonSerializer.SerializeToElement(new { page = basicPage, heading_level1_page_break_before = level1PageBreak, headings = basicHeadings }));
+        var basic = new FormatReader(JsonSerializer.SerializeToElement(new
+        {
+            page = fullPage.ValueKind == JsonValueKind.Object ? fullPage : JsonSerializer.SerializeToElement(new { }),
+            heading_level1_page_break_before = level1PageBreak,
+            headings = basicHeadings,
+        }));
+        var coverPageFormat = new FormatReader(JsonSerializer.SerializeToElement(new { page = plainPage }));
+        var portraitFormat = defaultLandscape ? FormatWithOrientation(format, false) : format;
+        var landscapeFormat = defaultLandscape ? format : FormatWithOrientation(format, true);
+        var portraitBasic = defaultLandscape ? FormatWithOrientation(basic, false) : basic;
+        var landscapeBasic = defaultLandscape ? basic : FormatWithOrientation(basic, true);
+        var portraitCoverFormat = defaultLandscape ? FormatWithOrientation(coverPageFormat, false) : coverPageFormat;
+        var landscapeCoverFormat = defaultLandscape ? coverPageFormat : FormatWithOrientation(coverPageFormat, true);
+        var portraitChrome = defaultLandscape ? (altChrome ?? chrome) : chrome;
+        var landscapeChrome = defaultLandscape ? chrome : (altChrome ?? chrome);
         var ranges = ParseHtml(html).Body!.Children.ToList();
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
         using var document = WordprocessingDocument.Create(outputPath, WordprocessingDocumentType.Document);
-        // 默认样式保持基础值，模板字体由选中的段落直接格式承载。
-        CreateSkeleton(document, basic, ChromeAssets.Empty);
+        // 默认样式保持基础值，骨架仅承载基础纸张边距，避免生成多余的孤立页眉页脚部件。
+        CreateSkeleton(document, coverPageFormat, ChromeAssets.Empty);
         var mainPart = document.MainDocumentPart!;
         var body = mainPart.Document!.Body!;
         using var merger = businessTemplate is null ? null : BusinessTemplateMerger.Open(businessTemplate, mainPart);
@@ -178,6 +195,7 @@ static class RestrictedHtmlDocumentRenderer
                 }
             }
         }
+        var rangeOrientations = ResolveRangeOrientations(ranges, defaultLandscape, merger, externalMergers);
         var result = new List<OpenXmlElement>();
         var blockCount = 0;
         var index = 0;
@@ -187,20 +205,30 @@ static class RestrictedHtmlDocumentRenderer
         while (index < ranges.Count)
         {
             var pageKind = ranges[index].GetAttribute("data-yb-export-page-template") ?? "false";
+            var coverPage = ranges[index].GetAttribute("data-yb-cover-page") == "true";
+            var sectionLandscape = rangeOrientations[index];
             var businessPage = pageKind == BusinessPageTemplate;
             var externalPage = pageKind.StartsWith(ExternalPagePrefix, StringComparison.Ordinal);
             var externalId = externalPage ? pageKind[ExternalPagePrefix.Length..] : "";
-            // 模版页面与外部文档页面的页眉页脚沿用样式范围：范围为全文时组内范围都套用模板，否则留空。
             var pageTemplate = businessPage || externalPage
-                ? ranges.Skip(index).TakeWhile(item => (item.GetAttribute("data-yb-export-page-template") ?? "false") == pageKind)
+                ? ranges.Skip(index).TakeWhile((item, offset) =>
+                    (item.GetAttribute("data-yb-export-page-template") ?? "false") == pageKind
+                    && (item.GetAttribute("data-yb-cover-page") == "true") == coverPage
+                    && rangeOrientations[index + offset] == sectionLandscape)
                     .Any(item => item.GetAttribute("data-yb-export-template") == "true")
                 : pageKind == "true";
-            var pageFormat = pageTemplate ? format : basic;
-            // 首页不同为封面预留；整本导出尚未接入封面，暂不应用该设置。
-            var section = CreateSectionProperties(mainPart, pageFormat, pageTemplate ? chrome : ChromeAssets.Empty, firstPageDifferent: false);
+            var activeFormat = sectionLandscape ? landscapeFormat : portraitFormat;
+            var activeBasic = sectionLandscape ? landscapeBasic : portraitBasic;
+            var activeCoverFormat = sectionLandscape ? landscapeCoverFormat : portraitCoverFormat;
+            var pageFormat = pageTemplate ? activeFormat : activeBasic;
+            // 封面分节不显示页眉、页脚与页码，仅统一纸张大小和页边距；其余分节全本统一页眉、页脚与连续页码，并按分节实际方向匹配装饰资产。
+            var sectionFormat = coverPage ? activeCoverFormat : pageFormat;
+            var sectionChrome = coverPage ? ChromeAssets.Empty : (sectionLandscape ? landscapeChrome : portraitChrome);
+            var firstPageDifferent = !coverPage && result.Count == 0 && format.Bool(fullPage, "first_page_different", false);
+            var section = CreateSectionProperties(mainPart, sectionFormat, sectionChrome, firstPageDifferent: firstPageDifferent);
             if (businessPage)
             {
-                (merger ?? throw new InvalidOperationException("整本导出缺少商务模版")).ApplyPageSettings(section, pageTemplate && chrome.HasLayout);
+                (merger ?? throw new InvalidOperationException("整本导出缺少商务模版")).ApplyBusinessLayoutSettings(section);
             }
             else if (externalPage)
             {
@@ -208,12 +236,12 @@ static class RestrictedHtmlDocumentRenderer
                 {
                     throw new InvalidOperationException($"整本导出缺少外部 Word 章节：{externalId}");
                 }
-                extMerger.ApplyPageSettings(section, pageTemplate && chrome.HasLayout);
+                extMerger.ApplyPageSettings(section, sectionChrome.HasLayout);
             }
             AddEmptyChromeReferences(mainPart, section);
             WordStructure.RemoveChildren<Wp.PageNumberType>(section);
-            if (result.Count == 0 && format.Bool(format.Section("page"), "page_number_enabled", false))
-                section.AddChild(new Wp.PageNumberType { Start = Math.Max(1, format.Integer(format.Section("page"), "page_number_start", 1)) }, true);
+            if (result.Count == 0 && format.Bool(fullPage, "page_number_enabled", false))
+                section.AddChild(new Wp.PageNumberType { Start = Math.Max(1, format.Integer(fullPage, "page_number_start", 1)) }, true);
             var pageElements = new List<OpenXmlElement>();
             var afterChapter = false;
             var afterGenerated = false;
@@ -236,7 +264,28 @@ static class RestrictedHtmlDocumentRenderer
                     var movedStartPageNumber = false;
                     Wp.SectionProperties BuildExternalInternalSection(Wp.SectionProperties sourceSect)
                     {
-                        var internalSect = (Wp.SectionProperties)section.CloneNode(true);
+                        var internalLandscape = BusinessTemplateMerger.IsLandscape(sourceSect);
+                        var internalChrome = coverPage ? ChromeAssets.Empty : (internalLandscape ? landscapeChrome : portraitChrome);
+                        Wp.SectionProperties internalSect;
+                        if (internalLandscape == sectionLandscape)
+                        {
+                            internalSect = (Wp.SectionProperties)section.CloneNode(true);
+                        }
+                        else
+                        {
+                            var internalFormat = coverPage
+                                ? (internalLandscape ? landscapeCoverFormat : portraitCoverFormat)
+                                : (pageTemplate
+                                    ? (internalLandscape ? landscapeFormat : portraitFormat)
+                                    : (internalLandscape ? landscapeBasic : portraitBasic));
+                            internalSect = CreateSectionProperties(mainPart, internalFormat, internalChrome, firstPageDifferent: firstPageDifferent && !movedStartPageNumber);
+                            AddEmptyChromeReferences(mainPart, internalSect);
+                            WordStructure.RemoveChildren<Wp.PageNumberType>(internalSect);
+                            if (!movedStartPageNumber && section.GetFirstChild<Wp.PageNumberType>() is { } startPageNum)
+                            {
+                                internalSect.AddChild(startPageNum.CloneNode(true), true);
+                            }
+                        }
                         if (!movedStartPageNumber)
                         {
                             movedStartPageNumber = true;
@@ -246,7 +295,7 @@ static class RestrictedHtmlDocumentRenderer
                         {
                             WordStructure.RemoveChildren<Wp.PageNumberType>(internalSect);
                         }
-                        BusinessTemplateMerger.ApplySectionPageSettings(internalSect, sourceSect, pageTemplate && chrome.HasLayout, copySectionType: true);
+                        BusinessTemplateMerger.ApplySectionPageSettings(internalSect, sourceSect, internalChrome.HasLayout, copySectionType: true);
                         return internalSect;
                     }
                     var extStartOnNewPage = afterChapter && (pendingPageBreak || afterGenerated || (level == 1 && level1PageBreak));
@@ -320,7 +369,7 @@ static class RestrictedHtmlDocumentRenderer
                 afterChapter = false;
                 afterGenerated = false;
                 pendingPageBreak = false;
-                var rangeFormat = range.GetAttribute("data-yb-export-template") == "true" ? format : basic;
+                var rangeFormat = range.GetAttribute("data-yb-export-template") == "true" ? activeFormat : activeBasic;
                 WordStructure.ClearContent(body);
                 body.AppendChild(section.CloneNode(true));
                 var prepared = PrepareHtml(range.InnerHtml, rangeFormat, outlineOnly: true);
@@ -344,12 +393,15 @@ static class RestrictedHtmlDocumentRenderer
                     pageElements.Add(WordStructure.Detach(element));
                 }
             }
-            while (index < ranges.Count && (ranges[index].GetAttribute("data-yb-export-page-template") ?? "false") == pageKind);
+            while (index < ranges.Count
+                && (ranges[index].GetAttribute("data-yb-export-page-template") ?? "false") == pageKind
+                && (ranges[index].GetAttribute("data-yb-cover-page") == "true") == coverPage
+                && rangeOrientations[index] == sectionLandscape);
 
             WordStructure.ClearContent(body);
             body.Append(pageElements);
             body.AppendChild(section);
-            if (!businessPage && !externalPage && !ChapterFrameEnabled(pageFormat)) ApplyTwoColumnHeadingSections(mainPart, body, pageFormat);
+            if (!coverPage && !businessPage && !externalPage && !ChapterFrameEnabled(pageFormat)) ApplyTwoColumnHeadingSections(mainPart, body, pageFormat);
             RemoveLeadingPageBreak(body);
             if (toc is { StartBlock: null } && ReferenceEquals(toc.Sdt.Parent, body)) PlaceTableOfContents(toc);
             // 同一页面范围内的父标题和正文连续；仅在模板页面切换时另起一页。
@@ -393,6 +445,82 @@ static class RestrictedHtmlDocumentRenderer
         {
             foreach (var extMerger in externalMergers.Values) extMerger.Dispose();
         }
+    }
+
+    /// <summary>派生一份仅切换 page.orientation 的格式配置，供横纵混排分节复用尺寸、栏宽与装饰计算。</summary>
+    static FormatReader FormatWithOrientation(FormatReader source, bool landscape)
+    {
+        var root = source.Root.ValueKind == JsonValueKind.Object
+            ? source.Root.EnumerateObject().ToDictionary(item => item.Name, item => item.Value)
+            : new Dictionary<string, JsonElement>();
+        var page = root.TryGetValue("page", out var rawPage) && rawPage.ValueKind == JsonValueKind.Object
+            ? rawPage.EnumerateObject().ToDictionary(item => item.Name, item => item.Value)
+            : new Dictionary<string, JsonElement>();
+        page["orientation"] = JsonSerializer.SerializeToElement(landscape ? "landscape" : "portrait");
+        root["page"] = JsonSerializer.SerializeToElement(page);
+        return new FormatReader(JsonSerializer.SerializeToElement(root));
+    }
+
+    /// <summary>推导每个导出片段的实际纸张方向：商务章保留各自原始方向，外部章节取源文档末节方向，其余沿用导出模板方向。</summary>
+    static bool[] ResolveRangeOrientations(
+        IReadOnlyList<IElement> ranges,
+        bool defaultLandscape,
+        BusinessTemplateMerger? merger,
+        IReadOnlyDictionary<string, BusinessTemplateMerger> externalMergers)
+    {
+        var orientations = new bool?[ranges.Count];
+        for (var i = 0; i < ranges.Count; i += 1)
+        {
+            var range = ranges[i];
+            var pageKind = range.GetAttribute("data-yb-export-page-template") ?? "false";
+            if (pageKind == BusinessPageTemplate)
+            {
+                var chapterId = range.GetAttribute("data-yb-business-chapter");
+                if (!string.IsNullOrEmpty(chapterId))
+                {
+                    var generated = range.GetAttribute("data-yb-generated");
+                    if (generated is not null)
+                    {
+                        var prevSameGroup = i > 0
+                            && (ranges[i - 1].GetAttribute("data-yb-export-page-template") ?? "false") == BusinessPageTemplate
+                            && (ranges[i - 1].GetAttribute("data-yb-cover-page") == "true") == (range.GetAttribute("data-yb-cover-page") == "true")
+                            && orientations[i - 1].HasValue;
+                        orientations[i] = prevSameGroup
+                            ? orientations[i - 1]!.Value
+                            : (merger?.IsDocumentLandscape() ?? defaultLandscape);
+                    }
+                    else
+                    {
+                        orientations[i] = (merger ?? throw new InvalidOperationException("整本导出缺少商务模版")).IsChapterLandscape(chapterId);
+                    }
+                }
+                continue;
+            }
+            if (pageKind.StartsWith(ExternalPagePrefix, StringComparison.Ordinal))
+            {
+                var externalId = pageKind[ExternalPagePrefix.Length..];
+                orientations[i] = externalMergers.TryGetValue(externalId, out var extMerger)
+                    ? extMerger.IsDocumentLandscape()
+                    : defaultLandscape;
+                continue;
+            }
+            orientations[i] = defaultLandscape;
+        }
+
+        // 商务页面组里的 HTML 父目录标题继承其后首个同组商务章的方向，避免与子章拆节产生孤立标题页。
+        for (var i = ranges.Count - 1; i >= 0; i -= 1)
+        {
+            if (orientations[i].HasValue) continue;
+            var nextSameGroup = i + 1 < ranges.Count
+                && (ranges[i + 1].GetAttribute("data-yb-export-page-template") ?? "false") == BusinessPageTemplate
+                && (ranges[i + 1].GetAttribute("data-yb-cover-page") == "true") == (ranges[i].GetAttribute("data-yb-cover-page") == "true")
+                && orientations[i + 1].HasValue;
+            orientations[i] = nextSameGroup
+                ? orientations[i + 1]!.Value
+                : (merger?.IsDocumentLandscape() ?? defaultLandscape);
+        }
+
+        return orientations.Select(item => item ?? defaultLandscape).ToArray();
     }
 
     /// <summary>

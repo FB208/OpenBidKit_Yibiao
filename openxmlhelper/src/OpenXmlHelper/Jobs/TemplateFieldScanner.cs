@@ -143,6 +143,7 @@ static class TemplateFieldScanner
                 Title = chapter.Title,
                 AutoFill = chapter.AutoFill,
                 RulePage = chapter.RulePage,
+                Orientation = chapter.Orientation,
                 StartBlock = chapter.StartBlock,
                 EndBlock = chapter.EndBlock,
                 DefaultHeadingLocator = defaultHeading?.Locator,
@@ -483,6 +484,7 @@ static class TemplateFieldScanner
                 Title = title,
                 AutoFill = item.AutoFill,
                 RulePage = item.RulePage,
+                Orientation = Optional(item.Orientation),
                 StartBlock = item.StartBlock,
                 EndBlock = item.EndBlock,
             });

@@ -4266,3 +4266,406 @@ test('跨章消歧字段按本地名保存人工修改且多章同值 span 复�
   const hits = renderedPlain.match(/地址：上海市B路99号/g) || [];
   assert.equal(hits.length, 2, `投标书与廉洁承诺书均应渲染最新人工修改值，实际正文：\n${renderedPlain}`);
 });
+
+test('整本导出全局页眉页脚页码与纸张页边距统一（封面隐藏、外部横向 Word 保留原纸张边距）', async () => {
+  const { defaultExportFormat } = require('../electron/services/exportFormatDefaults.cjs');
+
+  // 1. 构造商务模版源文档（使用 2.54cm=1440 twips 页边距与 Letter 纸张，验证导出后统一被导出模板 A4 + 2.0cm 覆盖）
+  const bizDocRel = 'technical-plan/global-page-biz-source.docx';
+  const bizSect = '<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="851" w:footer="992" w:gutter="0"/></w:sectPr>';
+  samples.buildDocx(planDir, 'global-page-biz-source.docx', [
+    para('投标文件封面'),
+    para('招标项目封面信息'),
+    para('投标书', '<w:pStyle w:val="1"/>'),
+    para('商务投标书正文'),
+    bizSect,
+  ].join(''));
+
+  // 2. 构造外部上传横向宽表 Word 文档（如已标价工程量清单：A4 横向 16838x11906 + 1.5cm=850 twips 边距），验证保留自身纸张/方向/边距同时带全局页眉页脚页码
+  const extDocRel = 'technical-plan/global-page-ext-boq.docx';
+  const extSect = '<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="850" w:right="850" w:bottom="850" w:left="850" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>';
+  samples.buildDocx(planDir, 'global-page-ext-boq.docx', [
+    para('已标价工程量清单', '<w:pStyle w:val="1"/>'),
+    para('横向宽表工程量清单内容'),
+    extSect,
+  ].join(''));
+
+  const exportFormat = {
+    ...defaultExportFormat,
+    page: {
+      ...defaultExportFormat.page,
+      paper_size: 'a4',
+      orientation: 'portrait',
+      margin_top_cm: 2,
+      margin_bottom_cm: 2,
+      margin_left_cm: 2,
+      margin_right_cm: 2,
+      header_enabled: true,
+      header_text: '全本统一页眉',
+      footer_enabled: false,
+      page_number_enabled: true,
+      page_number_format: '第{page}页',
+      page_number_start: 1,
+    },
+  };
+
+  // 模拟 exportTemplateScope = 'ai-only' 组装出的整本 HTML：
+  // 节 1：商务封面（cover-page=true）
+  // 节 2：总目录（ai-only 下 useTemplate=false）
+  // 节 3：商务模版章（ai-only 下 useTemplate=false，pageKind=business）
+  // 节 4：技术方案 HTML 正文（useTemplate=true）
+  // 节 5：外部横向工程量清单（ai-only 下 useTemplate=false，pageKind=external:ext_boq）
+  const html = [
+    '<section data-yb-business-chapter="ch_cover" data-yb-business-level="1" data-yb-business-title="投标文件封面" data-yb-anchor-start="" data-yb-anchor-end="" data-yb-front-page="true" data-yb-cover-page="true" data-yb-export-template="false" data-yb-export-page-template="business"></section>',
+    '<section data-yb-export-template="false" data-yb-export-page-template="false"><h1>总目录</h1><p>YIBIAOTOC</p></section>',
+    '<section data-yb-business-chapter="ch_letter" data-yb-business-level="1" data-yb-business-title="投标书" data-yb-outline-number="1" data-yb-anchor-start="" data-yb-anchor-end="" data-yb-export-template="false" data-yb-export-page-template="business"></section>',
+    '<section data-yb-export-template="true" data-yb-export-page-template="true"><h1 data-yb-outline-number="2">技术方案</h1><p>技术方案正文内容</p></section>',
+    '<section data-yb-external-chapter="ext_boq" data-yb-business-level="1" data-yb-business-title="已标价工程量清单" data-yb-outline-number="3" data-yb-anchor-start="" data-yb-anchor-end="" data-yb-export-template="false" data-yb-export-page-template="external:ext_boq"></section>',
+  ].join('\n');
+
+  const converted = await service.createRestrictedHtmlDocx(html, exportFormat, {
+    copyAssets: true,
+    wholeDocument: true,
+    businessTemplate: {
+      input: bizDocRel,
+      chapters: [
+        { id: 'ch_cover', title: '投标文件封面', auto_fill: true, start_block: 0, end_block: 2 },
+        { id: 'ch_letter', title: '投标书', auto_fill: true, start_block: 2, end_block: 4 },
+      ],
+    },
+    externalChapters: [{ id: 'ext_boq', input: extDocRel }],
+  });
+
+  const zip = new AdmZip(Buffer.from(converted.bytes));
+  const relsXml = zip.readAsText('word/_rels/document.xml.rels');
+  const rels = new Map([...relsXml.matchAll(/<Relationship\b[^>]*>/g)].map((m) => {
+    const id = m[0].match(/\bId="([^"]+)"/)?.[1];
+    const target = m[0].match(/\bTarget="([^"]+)"/)?.[1];
+    return [id, target ? target.replace(/^\/?(?:word\/)?/, 'word/') : ''];
+  }));
+  const docXml = zip.readAsText('word/document.xml');
+  const sectXmls = [...docXml.matchAll(/<w:sectPr\b[^>]*>[\s\S]*?<\/w:sectPr>/g)].map(m => m[0]);
+  const stripTags = xml => xml.replace(/<[^>]+>/g, '');
+  const sections = sectXmls.map((sp) => {
+    const pgSz = sp.match(/<w:pgSz\b([^>]*)\/>/)?.[1] || '';
+    const pgMar = sp.match(/<w:pgMar\b([^>]*)\/>/)?.[1] || '';
+    const pgNum = sp.match(/<w:pgNumType\b([^>]*)\/>/)?.[1] || '';
+    const hId = sp.match(/<w:headerReference\b[^>]*r:id="([^"]+)"/)?.[1] || null;
+    const fId = sp.match(/<w:footerReference\b[^>]*r:id="([^"]+)"/)?.[1] || null;
+    const hXml = hId && rels.has(hId) ? zip.readAsText(rels.get(hId)) : '';
+    const fXml = fId && rels.has(fId) ? zip.readAsText(rels.get(fId)) : '';
+    const attr = (str, key) => str.match(new RegExp(`${key}="([^"]+)"`))?.[1] ?? null;
+    return {
+      w: attr(pgSz, 'w:w') ? Number(attr(pgSz, 'w:w')) : null,
+      h: attr(pgSz, 'w:h') ? Number(attr(pgSz, 'w:h')) : null,
+      orient: attr(pgSz, 'w:orient'),
+      left: attr(pgMar, 'w:left') ? Number(attr(pgMar, 'w:left')) : null,
+      top: attr(pgMar, 'w:top') ? Number(attr(pgMar, 'w:top')) : null,
+      pgStart: attr(pgNum, 'w:start'),
+      header: stripTags(hXml),
+      footer: stripTags(fXml),
+      hasPageField: fXml.includes('PAGE'),
+    };
+  });
+  assert.equal(sections.length, 5, `应产出 5 个分节（封面、目录、商务、技术、外部清单），实际：${JSON.stringify(sections)}`);
+
+  // 以技术方案 HTML 节的模板纸张/边距为基准（A4 纵向 + 2.0cm），断言封面、总目录、商务模版章与之 100% 一致
+  const tplWidth = sections[3].w;
+  const tplHeight = sections[3].h;
+  const tplLeft = sections[3].left;
+  assert.ok(Math.abs(tplWidth - 11906) <= 2, `模板 A4 纸宽应约 11906 twips，实际 ${tplWidth}`);
+  assert.ok(Math.abs(tplHeight - 16838) <= 3, `模板 A4 纸高应约 16838 twips，实际 ${tplHeight}`);
+  assert.equal(tplLeft, 1134, '模板 2.0cm 左边距应为 1134 twips');
+
+  // 1. 封面节：统一采用模板 A4 与 2.0cm 边距，不显示页眉、页脚与页码
+  assert.equal(sections[0].w, tplWidth, '封面应统一为导出模板 A4 纸宽');
+  assert.equal(sections[0].h, tplHeight, '封面应统一为导出模板 A4 纸高');
+  assert.equal(sections[0].left, tplLeft, '封面应统一为导出模板 2.0cm 左边距');
+  assert.equal(sections[0].header, '', '封面不得显示页眉');
+  assert.equal(sections[0].hasPageField, false, '封面不得显示页码');
+  assert.equal(sections[0].pgStart, '1', '全书仅第 1 节写起始页码');
+
+  // 2~4. 总目录、商务模版章（原 2.54cm Letter）、技术方案 HTML 章：全部统一为 A4 + 2.0cm 边距 + 全局页眉 + 连续页码
+  for (const [idx, label] of [[1, '总目录'], [2, '商务模版章'], [3, '技术方案 HTML 章']]) {
+    assert.equal(sections[idx].w, tplWidth, `${label}应统一为导出模板 A4 纸宽`);
+    assert.equal(sections[idx].h, tplHeight, `${label}应统一为导出模板 A4 纸高`);
+    assert.equal(sections[idx].left, tplLeft, `${label}应统一为导出模板 2.0cm 边距（覆盖商务原 2.54cm）`);
+    assert.equal(sections[idx].header, '全本统一页眉', `${label}应显示全局页眉`);
+    assert.equal(sections[idx].hasPageField, true, `${label}应显示连续页码`);
+    assert.equal(sections[idx].pgStart, null, `${label}不得重启页码`);
+  }
+
+  // 5. 外部上传横向 Word 章（选项 A）：保留原横向纸张（16838x11906）与原边距（850 twips），同时带上全局页眉与连续页码
+  assert.equal(sections[4].w, 16838, '外部上传横向 Word 应保留自身横向纸宽');
+  assert.equal(sections[4].h, 11906, '外部上传横向 Word 应保留自身横向纸高');
+  assert.equal(sections[4].orient, 'landscape', '外部上传横向 Word 应保留横向方向');
+  assert.equal(sections[4].left, 850, '外部上传 Word 应保留原文档边距');
+  assert.equal(sections[4].header, '全本统一页眉', '外部上传 Word 应显示全局页眉');
+  assert.equal(sections[4].hasPageField, true, '外部上传 Word 应显示连续页码');
+  assert.equal(sections[4].pgStart, null, '外部上传 Word 不得重启页码');
+});
+
+test('混合方向商务模版抽章与整本导出（统一纸张大小保留原方向、双方向装饰页眉页脚与外部多分节适配）', async () => {
+  const { pathToFileURL } = require('node:url');
+  const { defaultExportFormat } = require('../electron/services/exportFormatDefaults.cjs');
+  const chromeMod = await import(pathToFileURL(path.join(__dirname, '..', 'electron', 'shared', 'chrome', 'index.mjs')).href);
+
+  // 1. 构造混合方向原招标文件（3 章：章1纵向 Letter、章2横向宽表 Letter 且开头夹带上一节分节空段、章3纵向 Letter）
+  const tenderName = 'mixed-orient-tender.docx';
+  const tenderRel = `technical-plan/${tenderName}`;
+  const portraitLetterSect = '<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>';
+  const landscapeLetterSect = '<w:sectPr><w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/><w:pgMar w:top="1000" w:right="1000" w:bottom="1000" w:left="1000"/></w:sectPr>';
+  samples.buildDocx(planDir, tenderName, [
+    // b0..b1：第 1 章（纵向）
+    para('投标函', '<w:pStyle w:val="1"/>'),
+    para('投标人名称：_____'),
+    // b2：结束第 1 章纵向节的空分节段落（特意划入第 2 章开头，验证不会被误判为纵向）
+    `<w:p><w:pPr>${portraitLetterSect}</w:pPr></w:p>`,
+    // b3..b5：第 2 章（横向宽表，24.7cm ≈ 14005 twips；b5 结束横向节）
+    para('分项报价表', '<w:pStyle w:val="1"/>'),
+    table([[cell(para('序号')), cell(para('货物名称')), cell(para('总价'))]], 'TableGrid'),
+    `<w:p><w:pPr>${landscapeLetterSect}</w:pPr><w:r><w:t>报价说明：_____</w:t></w:r></w:p>`,
+    // b6..b7：第 3 章（回到纵向，归属文档末尾纵向 sectPr）
+    para('中小企业声明函', '<w:pStyle w:val="1"/>'),
+    para('本公司郑重声明。'),
+    portraitLetterSect,
+  ].join(''));
+
+  const extractedRel = 'technical-plan/mixed-orient-extracted.docx';
+  const blankRel = 'technical-plan/mixed-orient-blank.docx';
+  const fieldsRel = 'technical-plan/mixed-orient-fields.json';
+  await service.runJob({
+    action: 'extract-chapters',
+    request: {
+      sources: [tenderRel],
+      output: extractedRel,
+      chapters: [
+        { id: 'c_p1', title: '投标函', source: tenderRel, startBlock: 0, endBlock: 2, auto_fill: true },
+        { id: 'c_l2', title: '分项报价表', source: tenderRel, startBlock: 2, endBlock: 6, auto_fill: true },
+        { id: 'c_p3', title: '中小企业声明函', source: tenderRel, startBlock: 6, endBlock: 8, auto_fill: true },
+      ],
+    },
+    timeoutMs: 60000,
+  });
+
+  // 1a. 验证 .chapters.json、scan 与 apply 全程透传每章原始纸张方向
+  const extractedChapters = readJson('technical-plan/mixed-orient-extracted.chapters.json').chapters;
+  assert.deepEqual(
+    extractedChapters.map(ch => [ch.id, ch.orientation]),
+    [['c_p1', 'portrait'], ['c_l2', 'landscape'], ['c_p3', 'portrait']],
+    '抽章应准确记录每章在原招标文件中的纸张方向（忽略章首前节分节空段）',
+  );
+  const scanRes = await service.runJob({
+    action: 'scan-template-fields',
+    request: { input: extractedRel },
+    timeoutMs: 60000,
+  });
+  const scannedPayload = JSON.parse(fs.readFileSync(path.join(scanRes.jobDir, 'template-field-candidates.json'), 'utf8'));
+  assert.deepEqual(
+    scannedPayload.chapters.map(ch => [ch.id, ch.orientation]),
+    [['c_p1', 'portrait'], ['c_l2', 'landscape'], ['c_p3', 'portrait']],
+    '预扫描摘要应完整透传各章纸张方向',
+  );
+  await service.runJob({
+    action: 'apply-template-fields',
+    request: {
+      input: extractedRel,
+      output: blankRel,
+      fields_output: fieldsRel,
+      fields: [],
+      ignored_candidate_ids: scannedPayload.candidates.map(c => c.candidate_id),
+    },
+    timeoutMs: 60000,
+  });
+  const finalChapters = readJson(fieldsRel).chapters;
+  assert.deepEqual(
+    finalChapters.map(ch => [ch.id, ch.orientation]),
+    [['c_p1', 'portrait'], ['c_l2', 'landscape'], ['c_p3', 'portrait']],
+    '最终字段定义应完整透传各章纸张方向',
+  );
+
+  // 2. 构造内部含“纵向 + 横向”双分节的外部上传 Word（如封面纵向、清单表横向的已标价工程量清单）
+  const extMultiRel = 'technical-plan/mixed-orient-ext-multi.docx';
+  const extPortraitSect = '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="850" w:right="850" w:bottom="850" w:left="850"/></w:sectPr>';
+  const extLandscapeSect = '<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="850" w:right="850" w:bottom="850" w:left="850"/></w:sectPr>';
+  samples.buildDocx(planDir, 'mixed-orient-ext-multi.docx', [
+    `<w:p><w:pPr><w:pStyle w:val="1"/>${extPortraitSect}</w:pPr><w:r><w:t>已标价工程量清单编制说明</w:t></w:r></w:p>`,
+    para('横向清单明细表内容'),
+    extLandscapeSect,
+  ].join(''));
+
+  // 3. 准备纵向 A4 + 装饰样式（band 通栏色带）的双方向装饰资产（纯 Node 下用 1x1 最小合法 PNG 代替 BrowserWindow 截图，验证 C# 双方向装饰装配与坐标）
+  const chromeDir = path.join(workspace, 'chrome-assets');
+  fs.mkdirSync(chromeDir, { recursive: true });
+  const tinyPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=', 'base64');
+  for (const name of ['h-portrait.png', 'f-portrait.png', 'h-landscape.png', 'f-landscape.png']) {
+    fs.writeFileSync(path.join(chromeDir, name), tinyPng);
+  }
+  const bandPage = {
+    ...defaultExportFormat.page,
+    paper_size: 'a4',
+    orientation: 'portrait',
+    margin_top_cm: 2,
+    margin_bottom_cm: 2,
+    margin_left_cm: 2,
+    margin_right_cm: 2,
+    header_enabled: true,
+    header_text: '通栏装饰页眉',
+    header_footer_style: 'band',
+    footer_enabled: true,
+    footer_text: '通栏装饰页脚',
+    footer_distance_cm: 1.0,
+    page_number_enabled: true,
+    page_number_format: '第{page}页',
+    page_number_start: 1,
+  };
+  const bandExportFormat = { ...defaultExportFormat, page: bandPage };
+  const portraitResolved = chromeMod.resolveChromeLayoutWithText(bandPage);
+  const landscapeResolved = chromeMod.resolveChromeLayoutWithText({ ...bandPage, orientation: 'landscape' });
+  const makeChromePayload = (resolved, header, footer) => ({
+    root: 'chrome-assets',
+    header,
+    footer,
+    header_height_cm: resolved.layout.headerHeightCm,
+    footer_height_cm: resolved.layout.footerHeightCm,
+    footer_top_cm: resolved.layout.footerTopCm,
+    footer_distance_cm: resolved.layout.footerDistanceCm,
+    header_distance_cm: resolved.layout.headerDistanceCm,
+    margin_top_cm: resolved.layout.marginTopCm,
+    margin_bottom_cm: resolved.layout.marginBottomCm,
+    text_layout: resolved.textLayout,
+  });
+
+  // 整本 HTML：商务父目录（应自动跟随首章方向） + 商务章1(纵) + 商务章2(横) + 商务章3(纵) + 外部双分节 Word(纵+横)
+  const mixedHtml = [
+    '<section data-yb-export-template="false" data-yb-export-page-template="business"><h1 data-yb-outline-number="1">商务文件</h1></section>',
+    '<section data-yb-business-chapter="c_p1" data-yb-business-level="2" data-yb-business-title="投标函" data-yb-outline-number="1.1" data-yb-anchor-start="" data-yb-anchor-end="" data-yb-export-template="false" data-yb-export-page-template="business"></section>',
+    '<section data-yb-business-chapter="c_l2" data-yb-business-level="2" data-yb-business-title="分项报价表" data-yb-outline-number="1.2" data-yb-anchor-start="" data-yb-anchor-end="" data-yb-export-template="false" data-yb-export-page-template="business"></section>',
+    '<section data-yb-business-chapter="c_p3" data-yb-business-level="2" data-yb-business-title="中小企业声明函" data-yb-outline-number="1.3" data-yb-anchor-start="" data-yb-anchor-end="" data-yb-export-template="false" data-yb-export-page-template="business"></section>',
+    '<section data-yb-external-chapter="ext_multi" data-yb-business-level="1" data-yb-business-title="已标价工程量清单" data-yb-outline-number="2" data-yb-anchor-start="" data-yb-anchor-end="" data-yb-export-template="false" data-yb-export-page-template="external:ext_multi"></section>',
+  ].join('\n');
+
+  const renderedJob = await service.runJob({
+    action: 'render-restricted-html-docx',
+    request: {
+      html: mixedHtml,
+      whole_document: true,
+      export_format: bandExportFormat,
+      asset_root: 'technical-plan',
+      asset_types: {},
+      chrome_assets: makeChromePayload(portraitResolved, 'h-portrait.png', 'f-portrait.png'),
+      alt_chrome_assets: makeChromePayload(landscapeResolved, 'h-landscape.png', 'f-landscape.png'),
+      business_template: { input: blankRel, chapters: finalChapters },
+      external_chapters: [{ id: 'ext_multi', input: extMultiRel }],
+    },
+    timeoutMs: 60000,
+  });
+
+  const zip = new AdmZip(path.join(renderedJob.jobDir, 'preview.docx'));
+  const relsXml = zip.readAsText('word/_rels/document.xml.rels');
+  const rels = new Map([...relsXml.matchAll(/<Relationship\b[^>]*>/g)].map((m) => {
+    const id = m[0].match(/\bId="([^"]+)"/)?.[1];
+    const target = m[0].match(/\bTarget="([^"]+)"/)?.[1];
+    return [id, target ? target.replace(/^\/?(?:word\/)?/, 'word/') : ''];
+  }));
+  const docXml = zip.readAsText('word/document.xml');
+  const sectXmls = [...docXml.matchAll(/<w:sectPr\b[^>]*>[\s\S]*?<\/w:sectPr>/g)].map(m => m[0]);
+  const inspectChrome = (xml) => {
+    const extentCx = [...xml.matchAll(/<wp:extent\b[^>]*cx="(\d+)"/g)].map(m => Number(m[1]));
+    const posV = [...xml.matchAll(/<wp:positionV\b[^>]*><wp:posOffset>(-?\d+)<\/wp:posOffset><\/wp:positionV>/g)].map(m => Number(m[1]));
+    return {
+      maxWidthCm: extentCx.length ? Math.max(...extentCx) / 360000 : 0,
+      maxTopCm: posV.length ? Math.max(...posV) / 360000 : 0,
+    };
+  };
+  const sections = sectXmls.map((sp) => {
+    const pgSz = sp.match(/<w:pgSz\b([^>]*)\/>/)?.[1] || '';
+    const pgMar = sp.match(/<w:pgMar\b([^>]*)\/>/)?.[1] || '';
+    const pgNum = sp.match(/<w:pgNumType\b([^>]*)\/>/)?.[1] || '';
+    const hId = sp.match(/<w:headerReference\b[^>]*r:id="([^"]+)"/)?.[1] || null;
+    const fId = sp.match(/<w:footerReference\b[^>]*r:id="([^"]+)"/)?.[1] || null;
+    const hXml = hId && rels.has(hId) ? zip.readAsText(rels.get(hId)) : '';
+    const fXml = fId && rels.has(fId) ? zip.readAsText(rels.get(fId)) : '';
+    const attr = (str, key) => str.match(new RegExp(`${key}="([^"]+)"`))?.[1] ?? null;
+    return {
+      w: Number(attr(pgSz, 'w:w')),
+      h: Number(attr(pgSz, 'w:h')),
+      orient: attr(pgSz, 'w:orient'),
+      left: Number(attr(pgMar, 'w:left')),
+      pgStart: attr(pgNum, 'w:start'),
+      headerChrome: inspectChrome(hXml),
+      footerChrome: inspectChrome(fXml),
+      hasPageField: fXml.includes('PAGE'),
+    };
+  });
+
+  // 应产出 5 节：商务(父标题+章1 纵) | 商务(章2 横) | 商务(章3 纵) | 外部Word第1节(纵) | 外部Word第2节(横)
+  assert.equal(sections.length, 5, `混合方向导出应产出 5 个分节，实际：${JSON.stringify(sections)}`);
+
+  // 节 0：商务父标题 + 章 1（原纵向 Letter → 统一为 A4 纵向 + 2.0cm 边距 + 纵向装饰 21cm 宽、页脚 y ≈ 28cm）
+  assert.equal(sections[0].w, 11907);
+  assert.equal(sections[0].h, 16840);
+  assert.equal(sections[0].orient, 'portrait');
+  assert.equal(sections[0].left, 1134);
+  assert.equal(sections[0].pgStart, '1');
+  assert.ok(Math.abs(sections[0].headerChrome.maxWidthCm - 21.0) < 0.2, `纵向节页眉装饰应约 21cm 宽，实际 ${sections[0].headerChrome.maxWidthCm}`);
+  assert.ok(sections[0].footerChrome.maxTopCm > 26 && sections[0].footerChrome.maxTopCm < 29.7, `纵向节页脚应落在 29.7cm 纸底附近，实际 ${sections[0].footerChrome.maxTopCm}`);
+
+  // 节 1：商务章 2（原横向 Letter 宽表 → 统一纸张大小为 A4 但保留横向 29.7x21cm + 2.0cm 边距 + 横向装饰 29.7cm 宽、页脚 y 落在 21cm 纸高内！）
+  assert.equal(sections[1].w, 16840, '横向商务章应统一为 A4 横向纸宽（29.7cm）');
+  assert.equal(sections[1].h, 11907, '横向商务章应统一为 A4 横向纸高（21.0cm）');
+  assert.equal(sections[1].orient, 'landscape', '横向商务章必须保留横向方向，不得压回纵向');
+  assert.equal(sections[1].left, 1134, '横向商务章应统一采用导出模板 2.0cm 左边距');
+  assert.equal(sections[1].pgStart, null, '后续分节不得重启页码');
+  assert.equal(sections[1].hasPageField, true);
+  assert.ok(Math.abs(sections[1].headerChrome.maxWidthCm - 29.7) < 0.2, `横向节页眉装饰应按 29.7cm 铺满，实际 ${sections[1].headerChrome.maxWidthCm}`);
+  assert.ok(sections[1].footerChrome.maxTopCm > 18 && sections[1].footerChrome.maxTopCm < 21.0, `横向节页脚必须落在 21cm 纸高内，实际 ${sections[1].footerChrome.maxTopCm}`);
+
+  // 节 2：商务章 3（自动切回 A4 纵向 + 纵向装饰）
+  assert.equal(sections[2].w, 11907);
+  assert.equal(sections[2].h, 16840);
+  assert.equal(sections[2].orient, 'portrait');
+  assert.ok(Math.abs(sections[2].headerChrome.maxWidthCm - 21.0) < 0.2);
+  assert.ok(sections[2].footerChrome.maxTopCm > 26 && sections[2].footerChrome.maxTopCm < 29.7);
+
+  // 节 3 & 节 4：外部双分节 Word（第 1 节纵向 + 纵向装饰，第 2 节横向 + 横向装饰，且各自保留 850 twips 边距）
+  assert.equal(sections[3].w, 11906);
+  assert.equal(sections[3].h, 16838);
+  assert.equal(sections[3].left, 850);
+  assert.ok(Math.abs(sections[3].headerChrome.maxWidthCm - 21.0) < 0.2, `外部纵向节页眉装饰应约 21cm，实际 ${sections[3].headerChrome.maxWidthCm}`);
+  assert.ok(sections[3].footerChrome.maxTopCm > 26 && sections[3].footerChrome.maxTopCm < 29.7, `外部纵向节页脚应落在 29.7cm 内，实际 ${sections[3].footerChrome.maxTopCm}`);
+
+  assert.equal(sections[4].w, 16838);
+  assert.equal(sections[4].h, 11906);
+  assert.equal(sections[4].orient, 'landscape');
+  assert.equal(sections[4].left, 850);
+  assert.ok(Math.abs(sections[4].headerChrome.maxWidthCm - 29.7) < 0.2, `外部横向节页眉装饰应约 29.7cm，实际 ${sections[4].headerChrome.maxWidthCm}`);
+  assert.ok(sections[4].footerChrome.maxTopCm > 18 && sections[4].footerChrome.maxTopCm < 21.0, `外部横向节页脚必须落在 21cm 内，实际 ${sections[4].footerChrome.maxTopCm}`);
+
+  // 4. 回归：未记录章节级 orientation 的整份横向商务底稿，经 createRestrictedHtmlDocx 导出仍自动沿用底稿横向方向
+  const legacyLandRel = 'technical-plan/legacy-landscape-biz.docx';
+  samples.buildDocx(planDir, 'legacy-landscape-biz.docx', [
+    para('宽表商务报价单', '<w:pStyle w:val="1"/>'),
+    table([[cell(para('列1')), cell(para('列2')), cell(para('列3'))]], 'TableGrid'),
+    landscapeLetterSect,
+  ].join(''));
+  const plainExport = await service.createRestrictedHtmlDocx(
+    '<section data-yb-business-chapter="ch_land" data-yb-business-level="1" data-yb-business-title="宽表商务报价单" data-yb-anchor-start="" data-yb-anchor-end="" data-yb-export-template="false" data-yb-export-page-template="business"></section>',
+    {
+      ...defaultExportFormat,
+      page: { ...defaultExportFormat.page, paper_size: 'a4', orientation: 'portrait', page_number_enabled: true },
+    },
+    {
+      copyAssets: true,
+      wholeDocument: true,
+      businessTemplate: {
+        input: legacyLandRel,
+        chapters: [{ id: 'ch_land', title: '宽表商务报价单', auto_fill: true, start_block: 0, end_block: 2 }],
+      },
+    },
+  );
+  const legacyDocXml = new AdmZip(Buffer.from(plainExport.bytes)).readAsText('word/document.xml');
+  const legacyPgSz = legacyDocXml.match(/<w:pgSz\b([^>]*)\/>/)?.[1] || '';
+  assert.ok(legacyPgSz.includes('w:w="16840"') && legacyPgSz.includes('w:h="11907"') && legacyPgSz.includes('w:orient="landscape"'),
+    `未带单章 orientation 的横向商务底稿应保持 A4 横向，实际：${legacyPgSz}`);
+});

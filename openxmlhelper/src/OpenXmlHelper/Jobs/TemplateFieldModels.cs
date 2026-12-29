@@ -32,6 +32,9 @@ sealed class TemplateScannedChapterSummary
     [JsonPropertyName("rule_page")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? RulePage { get; set; }
+    /// <summary>章节在招标原件中的原始纸张方向（portrait / landscape）。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Orientation { get; set; }
     [JsonPropertyName("start_block")]
     public int StartBlock { get; set; }
     [JsonPropertyName("end_block")]
@@ -201,6 +204,9 @@ sealed class TemplateChapterRange
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? Heading { get; set; }
+    /// <summary>章节在招标原件中的原始纸张方向（portrait / landscape）；为空时沿用模版底稿末尾分节方向。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Orientation { get; set; }
     [JsonPropertyName("start_block")]
     public int StartBlock { get; set; }
     [JsonPropertyName("end_block")]

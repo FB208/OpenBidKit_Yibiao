@@ -229,8 +229,40 @@ sealed class BusinessTemplateMerger : IDisposable
         return blocks;
     }
 
+    /// <summary>判断分节的纸张方向是否为横向：优先看显式 orient，其次比较宽高。</summary>
+    public static bool IsLandscape(Wp.SectionProperties? section)
+    {
+        var size = section?.GetFirstChild<Wp.PageSize>();
+        if (size is null) return false;
+        if (size.Orient?.Value == Wp.PageOrientationValues.Landscape) return true;
+        return size.Width?.Value is uint width && size.Height?.Value is uint height && width > height;
+    }
+
+    /// <summary>返回源文档末尾分节是否为横向。</summary>
+    public bool IsDocumentLandscape() => IsLandscape(_section);
+
+    /// <summary>返回指定商务章节的原始纸张方向是否为横向；章节未记录方向时沿用底稿末尾分节方向。</summary>
+    public bool IsChapterLandscape(string chapterId)
+    {
+        if (_chapters.TryGetValue(chapterId, out var chapter) && !string.IsNullOrWhiteSpace(chapter.Orientation))
+        {
+            return string.Equals(chapter.Orientation, "landscape", StringComparison.OrdinalIgnoreCase);
+        }
+        return IsLandscape(_section);
+    }
+
     /// <summary>
-    /// 模版部分使用模版自己的纸张、方向、页边距和字符网格，不分栏。
+    /// 商务模版节沿用导出模板的纸张大小、页边距与页眉页脚，方向由外层按章节原始方向决定；仅移除分栏并保留原模版字符/行网格。
+    /// </summary>
+    public void ApplyBusinessLayoutSettings(Wp.SectionProperties section)
+    {
+        WordStructure.RemoveChildren<Wp.Columns>(section);
+        WordStructure.RemoveChildren<Wp.DocGrid>(section);
+        if (_section?.GetFirstChild<Wp.DocGrid>() is { } grid) section.AddChild(grid.CloneNode(true), true);
+    }
+
+    /// <summary>
+    /// 外部独立 Word 章节保留自身的纸张、方向、页边距和字符网格，不分栏。
     /// 有页眉页脚装饰时，上下边距取两者较大值、页眉页脚距离沿用装饰布局，避免与装饰重叠。
     /// </summary>
     public void ApplyPageSettings(Wp.SectionProperties section, bool keepChromeMargins) =>

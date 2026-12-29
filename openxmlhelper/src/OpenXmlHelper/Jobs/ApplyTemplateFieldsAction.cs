@@ -260,6 +260,7 @@ static class ApplyTemplateFieldsAction
             AutoFill = item.AutoFill,
             RulePage = item.RulePage,
             Heading = hasHeadings[index],
+            Orientation = item.Orientation,
             StartBlock = starts[index],
             EndBlock = index + 1 < starts.Count ? starts[index + 1] : blockCount,
         }).ToList();

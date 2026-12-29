@@ -29,6 +29,10 @@ sealed class RenderRestrictedHtmlDocxRequest
     [JsonPropertyName("chrome_assets")]
     public JsonElement ChromeAssets { get; set; }
 
+    /// <summary>整本导出横纵混排时的反方向页眉页脚装饰资产（仅 whole_document 时使用）。</summary>
+    [JsonPropertyName("alt_chrome_assets")]
+    public JsonElement AltChromeAssets { get; set; }
+
     /// <summary>整本导出并入的商务模版；仅 whole_document 时使用。</summary>
     [JsonPropertyName("business_template")]
     public BusinessTemplateRequest? BusinessTemplate { get; set; }
@@ -97,6 +101,9 @@ static class RenderRestrictedHtmlDocxAction
 
             // 页眉页脚装饰图与配图分开存放：装饰随配置变化，配图在多次预览之间不变。
             var chrome = ChromeAssets.From(workspace, request.ChromeAssets);
+            var altChrome = request.AltChromeAssets.ValueKind == JsonValueKind.Object
+                ? ChromeAssets.From(workspace, request.AltChromeAssets)
+                : null;
 
             var outputPath = Path.Combine(jobDirectory, outputName);
             var businessTemplatePath = request.WholeDocument && request.BusinessTemplate is { } business
@@ -132,7 +139,8 @@ static class RenderRestrictedHtmlDocxAction
                 request.WholeDocument,
                 request.AssetTypes,
                 businessTemplatePath is null ? null : new BusinessTemplateSource(businessTemplatePath, request.BusinessTemplate!.Chapters),
-                externalChapters);
+                externalChapters,
+                altChrome);
             var result = JobResult.Success(Name, outputName, rendered.BlockCount);
             result.ParagraphRoles = rendered.ParagraphRoles;
             result.ImageWarnings = rendered.ImageWarnings;
