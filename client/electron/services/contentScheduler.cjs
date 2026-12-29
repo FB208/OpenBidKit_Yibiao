@@ -39,6 +39,11 @@ function isPauseError(err) {
   return err?.code === CONTENT_GENERATION_PAUSED || err?.code === AI_QUEUE_SCOPE_PAUSED;
 }
 
+// 解析正文规划调度器的最大并发 Agent 数，直接复用用户设置的文本并发上限（不额外二次封顶）。
+function resolveMaxConcurrentAgents(aiConfig = {}) {
+  return Math.max(1, Math.round(Number(aiConfig?.concurrency_limit) || 10));
+}
+
 // 合并内置规则层与专项指南的双源分类声明与固定流程声明。
 function loadMergedDeclarations({ orchestratorService, hasSpecializedModes }) {
   const builtin = contentRules.getBuiltinDeclarations();
@@ -334,6 +339,25 @@ function buildExecutionPlan({
     });
   }
 
+  // 拓扑去冗余：若分类任务 T 同时依赖上游分类 A 与 B，且 B 依赖 A 并仅复述 A 已产出的动态事实（无额外新事实产出），
+  // 说明 B 属于同源下游二次确认节点（如同时存在分项报价表与开标一览表），移除 T 对 B 的冗余等待以便并行启动。
+  const catTaskById = new Map(categoryTasks.map(t => [t.taskId, t]));
+  for (const taskT of categoryTasks) {
+    if (taskT.dependsOnTaskIds.length < 2) continue;
+    const depSet = new Set(taskT.dependsOnTaskIds);
+    taskT.dependsOnTaskIds = taskT.dependsOnTaskIds.filter((depIdB) => {
+      const taskB = catTaskById.get(depIdB);
+      if (!taskB || !taskB.producedFacts.length) return true;
+      const redundant = taskB.dependsOnTaskIds.some((depIdA) => {
+        if (!depSet.has(depIdA)) return false;
+        const taskA = catTaskById.get(depIdA);
+        if (!taskA || !taskA.producedFacts.length) return false;
+        return taskB.producedFacts.every(fk => taskA.producedFacts.includes(fk));
+      });
+      return !redundant;
+    });
+  }
+
   // 5. 按序解析 6 项内置固定流程任务及其拓扑衔接（零硬编码）
   const baseProjectContext = catalog.buildProjectContext({
     mode,
@@ -476,8 +500,7 @@ async function runContentSchedule({
   });
 
   const aiConfig = aiService?.getConfig ? aiService.getConfig() : {};
-  const textConcurrency = Math.max(1, Math.round(Number(aiConfig.concurrency_limit) || 10));
-  const maxConcurrentAgents = Math.max(1, Math.min(3, textConcurrency));
+  const maxConcurrentAgents = resolveMaxConcurrentAgents(aiConfig);
 
   const prevRuntime = regenerate ? {} : (initialPlan?.contentGenerationRuntime || {});
   const directGenerationIds = new Set(prevRuntime.direct_generation_item_ids || []);
@@ -1433,6 +1456,7 @@ module.exports = {
   RUNTIME_VERSION,
   CONTENT_GENERATION_PAUSED,
   isPauseError,
+  resolveMaxConcurrentAgents,
   buildExecutionPlan,
   runContentSchedule,
 };

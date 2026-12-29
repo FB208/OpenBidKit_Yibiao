@@ -923,6 +923,115 @@ function testNewAdaptiveBusinessDualModeRules() {
   }
 }
 
+// 10. 验证正文调度器并发上限直接复用用户设置，且同时存在分项报价表与开标一览表时自动消解商务冗余等待。
+function testContentSchedulerConcurrencyAndRedundantFactDeps() {
+  const {
+    resolveMaxConcurrentAgents,
+    buildExecutionPlan,
+  } = require('../electron/services/contentScheduler.cjs');
+
+  // 直接复用用户设置的并发上限，不做 3 或 10 的二次封顶
+  assert.equal(resolveMaxConcurrentAgents({ concurrency_limit: 300 }), 300);
+  assert.equal(resolveMaxConcurrentAgents({ concurrency_limit: 2 }), 2);
+  assert.equal(resolveMaxConcurrentAgents({}), 10);
+
+  function buildPlanForLeaves(leafSpecs) {
+    const outline = leafSpecs.map((spec, idx) => ({
+      id: spec.id,
+      number: String(idx + 1),
+      title: spec.title,
+      content_mode: spec.mode,
+      children: [],
+    }));
+    const leaves = outline.map(item => ({ item }));
+    const templateChapterIds = leafSpecs
+      .filter(spec => spec.hasTemplate)
+      .map(spec => ({ id: spec.id, title: spec.title, auto_fill: true, rule_page: spec.mode === 'rule-page' }));
+    const catalog = {
+      read(key) {
+        if (key === 'outline.tree') return { outline, leaves };
+        if (key === 'bid_template.fields') return { chapters: templateChapterIds };
+        throw new Error(`unexpected catalog.read(${key})`);
+      },
+      has(key) {
+        return key === 'bid_template.base_docx';
+      },
+      getContentBodyDir() {
+        return path.join(os.tmpdir(), 'yibiao-check-scheduler-body');
+      },
+      buildProjectContext({ mode, targetNodes }) {
+        return {
+          mode,
+          targetNodes: (targetNodes || []).map(id => ({ id })),
+          hasOriginalPlan: false,
+          hasRestoredDrafts: false,
+          tableRequirement: 'moderate',
+          layoutCheck: false,
+        };
+      },
+    };
+    const workspaceStore = {
+      getContentWordOutputDir() {
+        return path.join(os.tmpdir(), 'yibiao-check-scheduler-word');
+      },
+      hasBidTemplate() {
+        return true;
+      },
+      readBidTemplateScan() {
+        return { chapters: templateChapterIds };
+      },
+      readBidTemplateChapterMetadata() {
+        return { chapters: templateChapterIds };
+      },
+      readRulePageTables() {
+        return null;
+      },
+    };
+    return buildExecutionPlan({
+      mode: 'normal',
+      payload: { regenerate: true },
+      plan: {},
+      catalog,
+      workspaceStore,
+      orchestratorService: orchestrator,
+    });
+  }
+
+  // 场景 A：同时存在开标分项一览表与开标一览表 -> 商务与开标一览表在分项表完成后并行，后置审计与转 Word 仍等待开标一览表
+  const dualPlan = buildPlanForLeaves([
+    { id: 'n_ai', title: '技术方案', mode: 'ai-generate', hasTemplate: false },
+    { id: 'n_item', title: '开标分项一览表', mode: 'itemized-pricing', hasTemplate: false },
+    { id: 'n_sum', title: '开标一览表', mode: 'bid-opening-summary', hasTemplate: false },
+    { id: 'n_letter', title: '投标书', mode: 'bid-letter', hasTemplate: true },
+    { id: 'n_policy', title: '政策声明函', mode: 'policy-declaration', hasTemplate: true },
+    { id: 'n_eco', title: '节能环保清单', mode: 'energy-eco-list', hasTemplate: true },
+    { id: 'n_cfg', title: '产品配置清单', mode: 'product-config-list', hasTemplate: true },
+    { id: 'n_tpl', title: '通用商务章节', mode: 'template-fill', hasTemplate: true },
+    { id: 'n_rule', title: '规则应答表', mode: 'rule-page', hasTemplate: true },
+  ]);
+  const byIdDual = new Map(dualPlan.tasks.map(t => [t.taskId, t]));
+  assert.deepEqual(byIdDual.get('cat:bid-opening-summary').dependsOnTaskIds, ['cat:itemized-pricing']);
+  for (const bizId of ['cat:bid-letter', 'cat:policy-declaration', 'cat:energy-eco-list', 'cat:product-config-list', 'cat:template-fill']) {
+    const deps = byIdDual.get(bizId).dependsOnTaskIds;
+    assert.ok(deps.includes('cat:itemized-pricing'), `${bizId} 应依赖分项报价表`);
+    assert.ok(!deps.includes('cat:bid-opening-summary'), `${bizId} 不应冗余等待开标一览表`);
+  }
+  assert.ok(byIdDual.get('cat:rule-page').dependsOnTaskIds.includes('cat:template-fill'));
+  assert.ok(!byIdDual.get('cat:rule-page').dependsOnTaskIds.includes('cat:bid-opening-summary'));
+  assert.ok(byIdDual.get('flow:audit').dependsOnTaskIds.includes('cat:bid-opening-summary'));
+  assert.ok(byIdDual.get('flow:word-convert').dependsOnTaskIds.includes('flow:audit'));
+
+  // 场景 B：无分项报价表、仅有开标一览表 -> 商务任务依然严格等待开标一览表
+  const summaryOnlyPlan = buildPlanForLeaves([
+    { id: 'n_sum', title: '开标一览表', mode: 'bid-opening-summary', hasTemplate: false },
+    { id: 'n_letter', title: '投标书', mode: 'bid-letter', hasTemplate: true },
+    { id: 'n_tpl', title: '通用商务章节', mode: 'template-fill', hasTemplate: true },
+  ]);
+  const byIdOnly = new Map(summaryOnlyPlan.tasks.map(t => [t.taskId, t]));
+  assert.deepEqual(byIdOnly.get('cat:bid-letter').dependsOnTaskIds, ['cat:bid-opening-summary']);
+  assert.deepEqual(byIdOnly.get('cat:template-fill').dependsOnTaskIds, ['cat:bid-opening-summary']);
+}
+
 async function main() {
   testMissingAndCorruptedWasmThrows();
   testGuideDeclarations();
@@ -933,7 +1042,8 @@ async function main() {
   testItemizedPricingAndBidOpeningSummaryRules();
   testEnergyEcoListDualModeRules();
   testNewAdaptiveBusinessDualModeRules();
-  console.log('[check-orchestrator] 全部 8 类专项指南纯规则三接口、全分支 Ajv 严格 Schema、双模态商务规则、二维原表切片与 fact_ref 精确重代入隔离自检全部通过。');
+  testContentSchedulerConcurrencyAndRedundantFactDeps();
+  console.log('[check-orchestrator] 全部 8 类专项指南纯规则三接口、全分支 Ajv 严格 Schema、双模态商务规则、二维原表切片、fact_ref 精确重代入隔离与正文调度并发依赖自检全部通过。');
 }
 
 main().catch((error) => {
