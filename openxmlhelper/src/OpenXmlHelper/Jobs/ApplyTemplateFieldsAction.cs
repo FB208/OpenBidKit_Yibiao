@@ -105,9 +105,8 @@ static class ApplyTemplateFieldsAction
                             Subject = part.Subject,
                             Section = ResolveSection(item.Candidate),
                             FillBy = part.FillBy,
-                            // 人工字段的位置标签或 Agent 定的字段名符合扫描器的签字、签章、手印、盖章规则时，记为签章位置。
-                            Signature = part.FillBy == "manual"
-                                && (item.Candidate.SuggestedFillBy == "manual" || TemplateFieldScanner.SuggestFillBy(part.Name, "") == "manual")
+                            // 自动填写章节中的人工字段按规则限定为线下签字或盖章位置；整章人工填写章节不标记签章。
+                            Signature = part.FillBy == "manual" && item.Candidate.Chapter?.AutoFill != false
                                 ? true
                                 : null,
                             Instruction = part.Instruction,
@@ -393,9 +392,11 @@ static class ApplyTemplateFieldsAction
         foreach (var item in knownSelections)
         {
             var candidate = candidateMap[item.CandidateId];
-            if (candidate.FromPosition && IsRule(item) && candidate.Kind != TemplateFieldKinds.TableSlot)
+            var allowedRulePosition = candidate.Kind == TemplateFieldKinds.TableSlot
+                || (candidate.TableId is not null && candidate.Kind is TemplateFieldKinds.TextSpan or TemplateFieldKinds.InsertedBlank);
+            if (candidate.FromPosition && IsRule(item) && !allowedRulePosition)
             {
-                ruleErrors.Add($"{item.CandidateId} 是补充位置，只有 op=table 的位置能使用 fill_by=rule");
+                ruleErrors.Add($"{item.CandidateId} 是补充位置，只有 op=table 或表格单元格内的 op=span/insert 位置能使用 fill_by=rule");
             }
             else if (candidate.Kind == TemplateFieldKinds.TableSlot && !IsRule(item))
             {

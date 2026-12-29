@@ -1202,10 +1202,11 @@ function validateRulePageResult(payload, specs, outline, {
         const names = template.cells.map(cell => cell.label);
         const unknown = Object.keys(values).filter(key => !names.includes(key));
         if (unknown.length) issues.push(blockingIssue(outputFile, `${label}有第 ${reference} 行没有的格子：${unknown.join('、')}；该行的格子为：${names.join('、')}`));
-        const targets = row.from !== undefined ? template.cells.filter(cell => cell.fill) : template.cells;
+        const isLike = row.like !== undefined;
+        const targets = isLike ? template.cells : template.cells.filter(cell => cell.fill);
         return {
-          ...(row.from !== undefined ? { from: row.from } : { like: row.like }),
-          cells: targets.map(cell => ({ column: cell.column, value: resolveCell(values[cell.label], cell.fill, index, cell.label, label) })),
+          ...(isLike ? { like: row.like } : { from: row.from }),
+          cells: targets.map(cell => ({ column: cell.column, value: resolveCell(values[cell.label], isLike || cell.fill, index, cell.label, label) })),
         };
       }).filter(Boolean);
       tables.push({ id: spec.id, node_id: spec.node_id, field_ids: spec.field_ids, rows });
@@ -1537,6 +1538,159 @@ function renderFilledPreviewText({
         outLines.push(`  ${lineText}`);
       }
     }
+  }
+
+  return `${outLines.join('\n')}\n`;
+}
+
+// 读取单元格排除指定规则字段控件后剩余的纯文本，与 RuleTableWriter.IsBlankDataRow 同口径判断空白数据行。
+function collectLiteralOutsideRuleFields(blocks = [], ruleFieldIdSet) {
+  let literal = '';
+  const visit = (list = []) => {
+    for (const block of list || []) {
+      if (block.type === 'paragraph') {
+        for (const seg of block.segments || []) {
+          if (!seg.field_id && seg.text) literal += seg.text;
+        }
+      } else if (block.type === 'field') {
+        if (!ruleFieldIdSet.has(block.field_id)) visit(block.blocks);
+      } else if (block.type === 'table') {
+        for (const row of block.rows || []) {
+          for (const cell of row.cells || []) visit(cell.blocks);
+        }
+      }
+    }
+  };
+  visit(blocks);
+  return literal;
+}
+
+// 按与 RuleTableWriter.FillListTable / WriteCells 一致的口径计算照模版填写表的最终行列表与各格文字。
+function buildRuleListPreviewRows(spec, table, fieldsById) {
+  const entries = (spec?.rows || []).map((specRow, idx) => ({
+    kind: 'orig',
+    origIndex: idx + 1,
+    specRow,
+    used: false,
+    valuesByCol: null,
+  }));
+  const origByIndex = new Map(entries.map(item => [item.origIndex, item]));
+  let cursorEntry = null;
+  let cursorOrder = 0;
+
+  for (const row of table.rows || []) {
+    const byCol = new Map((row.cells || []).map(item => [item.column, item.value]));
+    if (row.from !== undefined) {
+      const target = origByIndex.get(row.from);
+      if (!target) continue;
+      target.used = true;
+      target.valuesByCol = byCol;
+      cursorEntry = target;
+      cursorOrder = row.from;
+      continue;
+    }
+    const refIndex = row.like;
+    const refOrig = origByIndex.get(refIndex);
+    if (!refOrig) continue;
+    const cloneEntry = {
+      kind: 'like',
+      specRow: refOrig.specRow,
+      used: true,
+      valuesByCol: byCol,
+    };
+    if (cursorEntry === null || refIndex > cursorOrder) {
+      entries.splice(entries.indexOf(refOrig), 0, cloneEntry);
+      cursorOrder = refIndex - 0.5;
+    } else {
+      entries.splice(entries.indexOf(cursorEntry) + 1, 0, cloneEntry);
+    }
+    cursorEntry = cloneEntry;
+  }
+
+  const ruleFieldIdSet = new Set(spec?.field_ids || []);
+  const finalEntries = entries.filter((entry) => {
+    if (entry.kind !== 'orig' || entry.used) return true;
+    const hasRuleControl = entry.specRow.cells.some(cell => (cell.rule_field_ids || []).length > 0);
+    if (!hasRuleControl || entry.specRow.has_vmerge) return true;
+    const literal = entry.specRow.cells
+      .map(cell => collectLiteralOutsideRuleFields(cell.blocks, ruleFieldIdSet))
+      .join('');
+    return !/^[\s\p{Nd}\p{P}]*$/u.test(literal);
+  });
+
+  return finalEntries.map(entry => (entry.specRow.cells || []).map((cell) => {
+    const ruleIds = cell.rule_field_ids || [];
+    if (ruleIds.length > 0) {
+      const cellMarkers = new Map();
+      if (entry.valuesByCol && entry.valuesByCol.has(cell.column)) {
+        cellMarkers.set(ruleIds[0], entry.valuesByCol.get(cell.column));
+        for (const extraId of ruleIds.slice(1)) cellMarkers.set(extraId, '');
+      } else {
+        for (const fid of ruleIds) {
+          cellMarkers.set(fid, `【待填写：${fieldsById.get(fid)?.name || cell.label}】`);
+        }
+      }
+      return renderLayoutText(cell.blocks, fieldsById, cellMarkers).join(' ');
+    }
+    if (entry.kind === 'like') return entry.valuesByCol?.get(cell.column) ?? '';
+    return cell.text;
+  }));
+}
+
+// 将规则和页码校验通过的表格编制结果（含可选表外字段）渲染为带行号的 Markdown 预览文本，供 Agent 自检核对。
+function renderRulePagePreviewText({
+  specs = [],
+  tables = [],
+  outline = [],
+  previewText = '',
+  fields = [],
+  entries = {},
+}) {
+  const numbersById = new Map([...numberedNodes(outline)].map(([number, item]) => [item.id, number]));
+  const readableCell = val => toAgentPageRefs(String(val ?? ''), numbersById).replace(/\r?\n+/g, ' ').replace(/\|/g, '｜').trim();
+  const specById = new Map((specs || []).map(spec => [spec.id, spec]));
+  const fieldsById = new Map((fields || []).map(field => [field.id, field]));
+  const outLines = [
+    '规则和页码编制结果预览：以下为按你提交的 template 槽位与 tables 编制内容渲染出的最终表格（与导出 Word 一致，包含原表保留行与格内前后缀文字），请逐行核对序号、列名、每格取值与页码引用，确认无空白格、无漏填保留行、无虚指页码。',
+  ];
+
+  for (const table of tables || []) {
+    const spec = specById.get(table.id);
+    const modeLabel = table.rebuild ? '重建表' : (spec?.kind === 'new' ? '新建表' : '照模版填写');
+
+    if (Array.isArray(table.columns) && table.columns.length) {
+      outLines.push('', `### ${table.id}：${spec?.chapter || table.id}（${modeLabel}，共 ${(table.rows || []).length} 行）`);
+      outLines.push(`| 行 | ${table.columns.map(readableCell).join(' | ')} |`);
+      outLines.push(`| --- | ${table.columns.map(() => '---').join(' | ')} |`);
+      (table.rows || []).forEach((row, index) => {
+        if (row.group !== undefined) {
+          outLines.push(`| ${index + 1} | **分组：${readableCell(row.group)}** |`);
+        } else {
+          outLines.push(`| ${index + 1} | ${(row.values || []).map(readableCell).join(' | ')} |`);
+        }
+      });
+      continue;
+    }
+
+    const finalRows = buildRuleListPreviewRows(spec, table, fieldsById);
+    outLines.push('', `### ${table.id}：${spec?.chapter || table.id}（${modeLabel}，共 ${finalRows.length} 行）`);
+    finalRows.forEach((rawCells, index) => {
+      const cells = rawCells.map(readableCell);
+      outLines.push(`| ${index + 1} | ${cells.join(' | ')} |`);
+      if (index === 0 && cells.length) {
+        outLines.push(`| --- | ${cells.map(() => '---').join(' | ')} |`);
+      }
+    });
+  }
+
+  const nonRuleFields = (fields || []).filter(field => !isRuleField(field));
+  if (nonRuleFields.length && previewText) {
+    outLines.push('', '---', '', renderFilledPreviewText({
+      previewText,
+      fields: nonRuleFields,
+      entries,
+      outline,
+    }));
   }
 
   return `${outLines.join('\n')}\n`;
@@ -3267,11 +3421,11 @@ function renderLayoutText(blocks = [], fieldsById, markers) {
   for (const block of blocks) {
     if (block.type === 'paragraph') {
       const text = (block.segments || []).map(segment => (segment.field_id
-        ? markers.get(segment.field_id) || `［${fieldsById.get(segment.field_id)?.name || '待填写'}］`
+        ? (markers.has(segment.field_id) ? markers.get(segment.field_id) : `［${fieldsById.get(segment.field_id)?.name || '待填写'}］`)
         : segment.break ? '\n' : segment.tab ? ' ' : segment.text || '')).join('');
       if (text.trim()) lines.push(text);
     } else if (block.type === 'field') {
-      lines.push(markers.get(block.field_id) || renderLayoutText(block.blocks, fieldsById, markers).join('\n'));
+      lines.push(markers.has(block.field_id) ? markers.get(block.field_id) : renderLayoutText(block.blocks, fieldsById, markers).join('\n'));
     } else if (block.type === 'table') {
       const marked = new Set();
       for (const row of block.rows || []) {
@@ -3301,7 +3455,16 @@ function findLayoutTable(blocks = [], fieldIds) {
   return null;
 }
 
+// 提取模版表格各行各格的标签、可填状态、原始版式块与纵向合并标记，供规则表校验和预览复用。
 function describeTableRows(table, ids, fieldsById, markers) {
+  const vMergeRows = new Set();
+  (table.rows || []).forEach((row, rowIndex) => {
+    for (const cell of row.cells || []) {
+      if (cell.row_span > 1) {
+        for (let offset = 0; offset < cell.row_span; offset += 1) vMergeRows.add(rowIndex + offset);
+      }
+    }
+  });
   const result = [];
   (table.rows || []).forEach((row, rowIndex) => {
     const cells = (row.cells || []).filter(cell => cell.column !== undefined);
@@ -3314,9 +3477,16 @@ function describeTableRows(table, ids, fieldsById, markers) {
       labels.push(label);
       const cellMarkers = new Map([...markers, ...fieldIds.map(fieldId => [fieldId, `［待填：${label}］`])]);
       const text = renderLayoutText(cell.blocks, fieldsById, cellMarkers).join(' ').replace(/\s+/g, ' ').trim();
-      return { column: cell.column, label, fill: fieldIds.length > 0, text };
+      return {
+        column: cell.column,
+        label,
+        fill: fieldIds.length > 0,
+        text,
+        blocks: cell.blocks,
+        rule_field_ids: fieldIds,
+      };
     });
-    result.push({ row: rowIndex + 1, cells: described });
+    result.push({ row: rowIndex + 1, has_vmerge: vMergeRows.has(rowIndex), cells: described });
   });
   return result;
 }
@@ -3722,6 +3892,7 @@ module.exports = {
   validateRulePageResult,
   inferTableExpansions,
   renderFilledPreviewText,
+  renderRulePagePreviewText,
   splitAndSaveUnifiedChapterArtifacts,
   assembleBusinessTemplateFromChapterArtifacts,
   persistUserOverridesToChapterArtifacts,

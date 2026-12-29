@@ -109,15 +109,13 @@ after(async () => {
   fs.rmSync(userData, { recursive: true, force: true });
 });
 
-// 规则候选的默认分类：两个下划线空位和附件说明作为字段，其余忽略。
+// 规则候选的默认分类：两个下划线空位作为字段，其余忽略（附件位改由 Agent 语义通过 positions 标注）。
 function baseClassification() {
   const blank1 = candidate((item) => item.kind === 'text-placeholder' && item.context?.includes('兹证明'), '证明书姓名空位');
   const blank2 = candidate((item) => item.kind === 'text-placeholder' && item.context?.includes('系本单位员工'), '员工姓名空位');
-  const note = candidate((item) => item.kind === 'attachment-note', '身份证复印件附后');
   const fields = [
     { candidate_id: blank1.candidate_id, name: '法定代表人姓名', subject: '法定代表人', fill_by: 'ai' },
     { candidate_id: blank2.candidate_id, name: '投标代表人姓名', subject: '投标代表人', fill_by: 'ai' },
-    { candidate_id: note.candidate_id, name: '法定代表人身份证复印件', subject: '法定代表人', fill_by: 'ai' },
   ];
   const used = new Set(fields.map((item) => item.candidate_id));
   return { fields, ignored: scan.candidates.filter((item) => !used.has(item.candidate_id)).map((item) => item.candidate_id) };
@@ -129,6 +127,7 @@ const POSITIONS = [
   { id: 'p3', at: 'b1', op: 'choose', text: '先生/女士', options: ['先生', '女士'] },
   { id: 'p4', at: 'b2', op: 'insert', before: '从业人员', after: '人' },
   { id: 'p5', at: 'b4.r1.c1.p1', op: 'attachment' },
+  { id: 'p5_note', at: 'b4.r1.c2.p1', op: 'attachment' },
   { id: 'p6', at: 'b5', op: 'span', text: '（请填写本项目采购文件中明确的所属行业）' },
   { id: 'p7', at: 'b8', op: 'span', text: 'XX项目' },
   { id: 'p8', at: 'b3', op: 'span', text: '␣␣' },
@@ -140,6 +139,7 @@ const POSITION_FIELDS = [
   { candidate_id: 'p3', name: '法定代表人称谓', subject: '法定代表人', fill_by: 'ai' },
   { candidate_id: 'p4', name: '投标人从业人员人数', subject: '投标人', fill_by: 'ai' },
   { candidate_id: 'p5', name: '法定代表人身份证正面', subject: '法定代表人', fill_by: 'ai' },
+  { candidate_id: 'p5_note', name: '法定代表人身份证复印件', subject: '法定代表人', fill_by: 'ai' },
   { candidate_id: 'p6', name: '本项目所属行业', subject: '本项目', fill_by: 'ai' },
   { candidate_id: 'p7', name: '项目名称', subject: '本项目', fill_by: 'ai' },
   { candidate_id: 'p8', name: '中小企业声明函所在页码', subject: '投标文件', fill_by: 'manual' },
@@ -170,10 +170,13 @@ test('模版正文：定位号、候选标记、章节 id 与默认标题段、�
   assert.match(scan.text, /^b3 {2}该声明函见投标文件第␣␣页。$/m);
   assert.match(scan.text, /^b2 {2}从业人员人，营业收入为万元。$/m, '带书签的段落应可写、不标〔不可标记〕');
   assert.match(scan.text, /^b7 {2}〔不可标记〕/m, '含超链接的段落不可写');
-  assert.match(scan.text, /^b4\.r1\.c2\.p1 {2}身份证号码：1234 （身份证复印件附后）〔c_[0-9a-f]+〕$/m);
+  assert.match(scan.text, /^b4\.r1\.c2\.p1 {2}身份证号码：1234 （身份证复印件附后）$/m, '强语义附件说明不再由正则自动扫描，由 Agent 用 op=attachment 标注');
   assert.ok(!/^b4\.r1\.c1\.p2/m.test(scan.text), '空段落应省略');
   const kinds = new Set(scan.candidates.map((item) => item.kind));
-  for (const kind of ['bracket-note', 'alternatives', 'space-gap', 'format-text', 'table-slot']) assert.ok(!kinds.has(kind), `不应再有 ${kind} 候选`);
+  for (const kind of ['bracket-note', 'alternatives', 'space-gap', 'format-text', 'table-slot', 'attachment-note', 'attachment-slot', 'hint-placeholder']) {
+    assert.ok(!kinds.has(kind), `不应再有强语义或已废弃的 ${kind} 候选`);
+  }
+  assert.ok(scan.candidates.every((item) => item.suggested_fill_by === undefined), '扫描器不再基于语义词表输出 suggested_fill_by');
 });
 
 test('只做可执行性校验：定位不唯一、找不到、补充位置没有字段、选项自拟、不可标记、去掉的文字找不到或与字段重叠、标题段无效', async () => {
@@ -404,6 +407,7 @@ test('规则表：分段表格新增行落在所照行的分段、照分段行�
   assert.match(messages({ rows: [{ from: 3, values: { 投标应答: 'a', 页码: 'b' } }, { from: 2, values: { 投标应答: 'a', 页码: 'b' } }] }), /没有按行号递增/);
   assert.match(messages({ rows: [{ like: 9, values: {} }] }), /模版表格只有 7 行/);
   assert.match(messages({ rows: [{ from: 2, values: { 页码: 'x' } }] }), /“投标应答”没有取值/);
+  assert.match(messages({ rows: [{ like: 2, values: { 招标要求: '甲二要求', 投标应答: '响应甲二', 页码: '{{页码:3}}' } }] }), /“序号”没有取值/);
   assert.match(messages({ rows: [{ from: 2, values: { 投标应答: 'a', 页码: 'b', 备注: 'c' } }] }), /第 2 行没有的格子：备注/);
   assert.match(messages({ rows: [{ group: '三' }] }), /不写 group/);
   assert.match(messages({ columns: ['a', 'b'], rows: [] }), /不写 columns/);
@@ -1878,10 +1882,12 @@ test('双模态商务一体化底座：has_body_content 空壳判定、table_exp
 
   // 2.3 c_cfg（投标产品配置清单）：原表只有 1 行样板数据行（row=2，首列印死 "1"）+ 表底行（row=3），通过 fill.rows 自动推理扩行至 23 行！
   const cfgCands = scanned.candidates.filter(c => c.chapter_id === 'c_cfg');
+  const cfgSeqCand = cfgCands.find(c => c.row_number === 2 && c.column_number === 1);
   const cfgNameCand = cfgCands.find(c => c.row_number === 2 && c.column_number === 2);
   const cfgModelCand = cfgCands.find(c => c.row_number === 2 && c.column_number === 3);
   const cfgFooterCand = cfgCands.find(c => c.row_number === 3);
-  assert.ok(cfgNameCand && cfgModelCand && cfgFooterCand);
+  assert.ok(cfgSeqCand && cfgNameCand && cfgModelCand && cfgFooterCand, '空数据样板行首列纯数字 1 应自动扫为候选');
+  assert.notEqual(cfgNameCand.suggested_name, '1', '首列纯数字序号不得污染右侧单元格的 suggested_name');
   const cfgRows = Array.from({ length: 23 }, (_, idx) => ({
     table_id: cfgNameCand.table_id,
     row: 2 + idx,
@@ -1894,19 +1900,23 @@ test('双模态商务一体化底座：has_body_content 空壳判定、table_exp
   const cfgUnified = {
     template: {
       fields: [
-        { name: '产品序号', subject: '投标产品', fill_by: 'ai', candidate_ids: ['p1'] },
+        { name: '产品序号', subject: '投标产品', fill_by: 'ai', candidate_ids: [cfgSeqCand.candidate_id] },
         { name: '产品名称', subject: '投标产品', fill_by: 'ai', candidate_ids: [cfgNameCand.candidate_id] },
         { name: '品牌及规格型号', subject: '投标产品', fill_by: 'ai', candidate_ids: [cfgModelCand.candidate_id] },
         { name: '供货周期承诺', subject: '本项目', fill_by: 'ai', candidate_ids: [cfgFooterCand.candidate_id] },
+        { name: '配置表响应结论', subject: '本项目', fill_by: 'ai', candidate_ids: ['p1'] },
       ],
       ignored_candidate_ids: [],
-      // 注意这里故意同样使用 id="p1"，验证多章汇总时自动加章节前缀 ch03_p1 与 c_bid 的 p1 互不冲突！
+      // 注意这里故意同样使用 id="p1"，验证多章汇总时自动加章节前缀与 c_bid 的 p1 互不冲突，并验证表底顺延行上的 positions 正确移位！
       positions: [
-        { id: 'p1', at: 'b7.r2.c1.p1', op: 'span', text: '1' },
+        { id: 'p1', at: 'b7.r3.c3.p1', op: 'span', text: '完全响应' },
       ],
     },
     fill: {
-      values: [{ name: '供货周期承诺', value: '合同签订后30日历天内全部交付安装完毕' }],
+      values: [
+        { name: '供货周期承诺', value: '合同签订后30日历天内全部交付安装完毕' },
+        { name: '配置表响应结论', value: '全部完全响应' },
+      ],
       rows: cfgRows,
       unresolved: [],
     },
@@ -2404,20 +2414,21 @@ test('评审五项缺陷回归：规则表乱序防串位、清单单行人工�
   const compOutline = [{ id: 'c_comp', title: '产品配置清单', content_mode: 'product-config-list' }];
   const compCands = compScanned.candidates;
   const headerCand = compCands.find(c => c.row_number === 1);
+  const seqCand = compCands.find(c => c.row_number === 3 && c.column_number === 1);
   const prodCand = compCands.find(c => c.row_number === 3 && c.column_number === 2);
   const qtyCand = compCands.find(c => c.row_number === 3 && c.column_number === 3);
   const totalCand = compCands.find(c => c.row_number === 4);
+  assert.ok(seqCand, '复合表第 3 行空数据样板行首列数字 1 应自动扫为候选');
   const compTableId = prodCand.table_id;
   const compTemplate = {
     fields: [
       { name: '投标人名称', subject: '投标人', fill_by: 'ai', candidate_ids: [headerCand.candidate_id] },
-      { name: '序号', subject: '投标产品', fill_by: 'ai', candidate_ids: ['p_seq'] },
+      { name: '序号', subject: '投标产品', fill_by: 'ai', candidate_ids: [seqCand.candidate_id] },
       { name: '产品名称', subject: '投标产品', fill_by: 'ai', candidate_ids: [prodCand.candidate_id] },
       { name: '数量', subject: '投标产品', fill_by: 'ai', candidate_ids: [qtyCand.candidate_id] },
       { name: '总数量', subject: '投标产品', fill_by: 'ai', candidate_ids: [totalCand.candidate_id] },
     ],
     ignored_candidate_ids: [],
-    positions: [{ id: 'p_seq', at: 'b1.r3.c1.p1', op: 'span', text: '1' }],
   };
   const makeCompFill = (count) => ({
     values: [
@@ -3537,4 +3548,291 @@ test('目录编号统一：前置页与目录生成节点不编号，正文从1�
     },
   ], scope, movedOutline, pageNodes, agentIssues);
   assert.ok(agentIssues.some(issue => issue.severity === 'blocking' && /不是 .* 中的目录叶子编号/.test(issue.message)), JSON.stringify(agentIssues));
+});
+
+test('零强语义正则、方案 A 纯格式表格扫描、规则表单元补位与填后表格预览回归', async () => {
+  const {
+    validateUnifiedRulePageContract,
+    FILLED_PREVIEW_OUTPUT_FILE,
+  } = require('../electron/services/contentTools/businessAndRuleValidatorTool.cjs');
+
+  // 1. 零强语义正则 + 零正则签章判定（auto_fill=true 的 manual -> signature=true；auto_fill=false 不标签章）
+  const semName = 'zero-semantic-regex-source';
+  const semScan = await scanFile(semName, [
+    para('自动填写声明', '<w:pStyle w:val="1"/>'),
+    para('联系人（姓名），地址（住所），营业执照（复印件附后）。'),
+    para('此处粘贴营业执照扫描件'),
+    para('供应商签字：    （签字）'),
+    para('手动填写页', '<w:pStyle w:val="1"/>'),
+    para('手工录入项：__________'),
+    sectPr(),
+  ].join(''), [
+    { id: 's_auto', title: '自动填写声明', auto_fill: true, start_block: 0, end_block: 4 },
+    { id: 's_manual', title: '手动填写页', auto_fill: false, start_block: 4, end_block: 6 },
+  ]);
+  const semAutoCands = semScan.candidates.filter(c => c.chapter_id === 's_auto');
+  assert.equal(semAutoCands.length, 1, `不应因姓名/住所/复印件/扫描件词表产生强语义候选，仅应命中纯格式 BlankGap：${JSON.stringify(semAutoCands)}`);
+  assert.equal(semAutoCands[0].kind, 'blank-gap');
+  assert.equal(semAutoCands[0].suggested_fill_by, undefined);
+  const semManualCand = semScan.candidates.find(c => c.chapter_id === 's_manual');
+  assert.ok(semManualCand);
+  await service.runJob({
+    action: 'apply-template-fields',
+    request: {
+      input: `technical-plan/${semName}.docx`,
+      output: 'technical-plan/zero-sem-template.docx',
+      fields_output: 'technical-plan/zero-sem-fields.json',
+      fields: [
+        { candidate_id: semAutoCands[0].candidate_id, name: '代表手写确认栏', subject: '投标人', fill_by: 'manual' },
+        { candidate_id: semManualCand.candidate_id, name: '手工录入项', subject: '投标人', fill_by: 'manual' },
+      ],
+      ignored_candidate_ids: [],
+    },
+    timeoutMs: 60000,
+  });
+  const semDefs = readJson('technical-plan/zero-sem-fields.json');
+  const sigField = semDefs.fields.find(f => f.name === '代表手写确认栏');
+  const manualPageField = semDefs.fields.find(f => f.name === '手工录入项');
+  assert.equal(sigField?.signature, true, 'auto_fill=true 章节中的 manual 字段无需正则词表即可判定 signature=true');
+  assert.equal(manualPageField?.signature, undefined, 'auto_fill=false 整章手动页中的 manual 字段不得误标 signature');
+
+  // 2. 方案 A 纯格式表格扫描 + 左侧序号不污染列头 + 预印条款/合计行零误伤 + 规则表单元格 positions(span) 放开 + like 缺列拦阻 + 规则表填后预览
+  const rpName = 'plan-a-rule-table-source';
+  const rpTable = tableN([
+    ['序号', '招标要求', '投标应答', '备注'],
+    ['1', '', '', ''],
+    ['2', '', '', ''],
+    ['…', '', '', ''],
+    ['3', '预印固定条款要求', '', ''],
+    ['合计', '', '', '0'],
+  ]);
+  const rTechId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const rSrvId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const rpScan = await scanFile(rpName, [
+    para('附件1'),
+    para('技术要求点对点应答表', '<w:pStyle w:val="1"/>'),
+    rpTable,
+    sectPr(),
+  ].join(''), [
+    { id: rTechId, title: '技术要求点对点应答表', auto_fill: true, rule_page: true, start_block: 0, end_block: 3 },
+  ]);
+
+  const byRC = (r, c) => rpScan.candidates.find(item => item.row_number === r && item.column_number === c);
+  assert.equal(byRC(2, 1)?.kind, 'text-placeholder', '空数据样板行第 2 行首列纯数字 1 自动扫为候选');
+  assert.equal(byRC(3, 1)?.kind, 'text-placeholder', '空数据样板行第 3 行首列纯数字 2 自动扫为候选');
+  assert.equal(byRC(4, 1)?.kind, 'text-placeholder', '纯省略号单元格 … 自动扫为候选');
+  assert.equal(byRC(5, 1), undefined, '含预印条款文字的第 5 行首列数字 3 不得被误扫');
+  assert.equal(byRC(6, 1), undefined, '合计行首列不得被误扫');
+  assert.equal(byRC(6, 4), undefined, '合计行末列数字 0（同行含“合计”）不得被误扫');
+  assert.notEqual(byRC(2, 2)?.suggested_name, '1', '第 2 行第 2 列 suggested_name 不被左侧序号 1 污染');
+  assert.notEqual(byRC(4, 2)?.suggested_name, '…', '第 4 行第 2 列 suggested_name 不被左侧省略号污染');
+
+  // 演示规则表单元格内用 positions(op="span") 建 fill_by="rule" 槽位（覆盖第 5 行预印条款格，及用自动候选覆盖第 2-4 行序号）
+  const ruleFieldDefs = [];
+  for (const row of [2, 3, 4]) {
+    ruleFieldDefs.push(
+      { name: '序号', subject: '技术应答', fill_by: 'rule', candidate_ids: [byRC(row, 1).candidate_id] },
+      { name: '招标要求', subject: '技术应答', fill_by: 'rule', candidate_ids: [byRC(row, 2).candidate_id] },
+      { name: '投标应答', subject: '技术应答', fill_by: 'rule', candidate_ids: [byRC(row, 3).candidate_id] },
+      { name: '备注', subject: '技术应答', fill_by: 'rule', candidate_ids: [byRC(row, 4).candidate_id] },
+    );
+  }
+  // 合并同名字段的 candidate_ids（符合 Schema 唯一字段名约定）
+  const mergedFieldsMap = new Map();
+  for (const item of ruleFieldDefs) {
+    if (!mergedFieldsMap.has(item.name)) mergedFieldsMap.set(item.name, { ...item, candidate_ids: [...item.candidate_ids] });
+    else mergedFieldsMap.get(item.name).candidate_ids.push(...item.candidate_ids);
+  }
+  mergedFieldsMap.get('招标要求').candidate_ids.push('p_preprint');
+  mergedFieldsMap.get('投标应答').candidate_ids.push(byRC(5, 3).candidate_id);
+  mergedFieldsMap.get('备注').candidate_ids.push(byRC(5, 4).candidate_id);
+  const usedIds = new Set([...mergedFieldsMap.values()].flatMap(f => f.candidate_ids));
+  const ignoredIds = rpScan.candidates.filter(c => !usedIds.has(c.candidate_id)).map(c => c.candidate_id);
+
+  const rpOutline = [
+    { id: rTechId, title: '技术要求点对点应答表', content_mode: 'rule-page', rule_basis: 'technical' },
+    { id: rSrvId, title: '技术方案', content_mode: 'ai-generate' },
+  ];
+  const rpStore = {
+    hasBidTemplate: () => true,
+    readBidTemplateScan: () => ({ version: 1, chapters: rpScan.chapters, contexts: rpScan.contexts, candidates: rpScan.candidates }),
+    getBidTemplateSourceRelativePath: () => `technical-plan/${rpName}.docx`,
+    getBidTemplateRelativePath: () => 'technical-plan/plan-a-rule-filled.docx',
+    resolveWorkspaceFilePath: rel => path.join(workspace, rel),
+  };
+  const rpCatalog = {
+    read(key) {
+      if (key === 'outline.tree') return { outline: rpOutline };
+      if (key === 'tender.analysis') return { scoringReferences: {} };
+      if (key === 'credentials.library') return { imageIds: new Set() };
+      if (key === 'runtime.facts') return {};
+      throw new Error(`unexpected key: ${key}`);
+    },
+  };
+  const rpTemplate = {
+    fields: [...mergedFieldsMap.values()],
+    ignored_candidate_ids: ignoredIds,
+    positions: [{ id: 'p_preprint', at: 'b2.r5.c2.p1', op: 'span', text: '预印固定条款要求' }],
+  };
+
+  // 2.1 like 行省略“序号”列 -> 必须拦截报错
+  const missingSeqReport = await validateUnifiedRulePageContract({
+    rawContent: JSON.stringify({
+      template: rpTemplate,
+      tables: [{
+        id: 'T1',
+        rows: [
+          { from: 1 },
+          { from: 2, values: { 序号: '1', 招标要求: '要求一', 投标应答: '满足一', 备注: '无' } },
+          { like: 5, values: { 招标要求: '新增要求', 投标应答: '满足新增', 备注: '见{{页码:2}}' } },
+        ],
+      }],
+      unresolved: [],
+    }),
+    workspaceStore: rpStore,
+    openXmlHelperService: service,
+    catalog: rpCatalog,
+    targetNodeIds: [rTechId],
+  });
+  assert.ok(
+    missingSeqReport.issues.some(i => i.severity === 'blocking' && /“序号”没有取值/.test(i.message)),
+    `like 行漏填序号列必须被拦阻：${JSON.stringify(missingSeqReport.issues)}`,
+  );
+
+  // 2.2 补齐全部列 -> 规则表单元格 positions(span) 合法通过，且生成带页码还原的 Markdown 表格预览文件
+  const sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), '规则表预览-'));
+  try {
+    const okReport = await validateUnifiedRulePageContract({
+      rawContent: JSON.stringify({
+        template: rpTemplate,
+        tables: [{
+          id: 'T1',
+          rows: [
+            { from: 1 },
+            { from: 2, values: { 序号: '1', 招标要求: '要求一', 投标应答: '满足一', 备注: '无' } },
+            { from: 5, values: { 招标要求: '改写后条款三', 投标应答: '满足三', 备注: '见{{页码:2}}' } },
+            { like: 5, values: { 序号: '4', 招标要求: '新增要求四', 投标应答: '满足四', 备注: '见{{页码:2}}' } },
+          ],
+        }],
+        unresolved: [],
+      }),
+      sessionWorkspaceDir: sessionDir,
+      workspaceStore: rpStore,
+      openXmlHelperService: service,
+      catalog: rpCatalog,
+      targetNodeIds: [rTechId],
+    });
+    assert.deepEqual(okReport.issues, [], `规则表补位与全列 like 行应零报错：${JSON.stringify(okReport.issues)}`);
+    assert.match(okReport.filledPreviewText, /### T1：技术要求点对点应答表（照模版填写，共 5 行）/, '预览行数应包含未删除的表底原印刷保留行');
+    assert.match(okReport.filledPreviewText, /\| 4 \| 4 \| 新增要求四 \| 满足四 \| 见\{\{页码:2\}\} \|/, '预览应完整展示新增行序号、内容与可读目录页码');
+    assert.match(okReport.filledPreviewText, /\| 5 \| 合计 \|  \|  \| 0 \|/, '未被引用且非空白的表底合计行应在预览中保留');
+    assert.ok(fs.existsSync(path.join(sessionDir, FILLED_PREVIEW_OUTPUT_FILE)), '应在工作区落盘 本章填值后效果预览.txt');
+  } finally {
+    fs.rmSync(sessionDir, { recursive: true, force: true });
+  }
+
+  // 2.3 端到端一致性回归：格内局部 span（结论 XX）在 from/like 行保留固定前缀，且预览各行与真实 RuleTableWriter 导出的 Word 逐行完全一致
+  const alignName = 'rule-preview-word-align-source';
+  const alignNodeId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const alignScan = await scanFile(alignName, [
+    para('应答核对表', '<w:pStyle w:val="1"/>'),
+    tableN([
+      ['序号', '条款', '应答'],
+      ['1', '预印条款甲', '结论 XX'],
+      ['2', '未处理预印条款乙', ''],
+      ['', '', ''],
+      ['表尾说明', '原样保留说明', '无'],
+    ]),
+    sectPr(),
+  ].join(''), [
+    { id: alignNodeId, title: '应答核对表', auto_fill: true, rule_page: true, start_block: 0, end_block: 2 },
+  ]);
+  const aCell = (r, c) => alignScan.candidates.find(item => item.row_number === r && item.column_number === c);
+  const alignTemplate = {
+    fields: [
+      { name: '序号', subject: '应答条款', fill_by: 'rule', candidate_ids: [aCell(4, 1).candidate_id] },
+      { name: '条款', subject: '应答条款', fill_by: 'rule', candidate_ids: [aCell(4, 2).candidate_id] },
+      { name: '应答', subject: '应答条款', fill_by: 'rule', candidate_ids: ['p_xx', aCell(3, 3).candidate_id, aCell(4, 3).candidate_id] },
+    ],
+    ignored_candidate_ids: [],
+    positions: [{ id: 'p_xx', at: 'b1.r2.c3.p1', op: 'span', before: '结论 ', text: 'XX' }],
+  };
+  const alignOutline = [{ id: alignNodeId, title: '应答核对表', content_mode: 'rule-page', rule_basis: 'technical' }];
+  const alignStore = {
+    hasBidTemplate: () => true,
+    readBidTemplateScan: () => ({ version: 1, chapters: alignScan.chapters, contexts: alignScan.contexts, candidates: alignScan.candidates }),
+    getBidTemplateSourceRelativePath: () => `technical-plan/${alignName}.docx`,
+    getBidTemplateRelativePath: () => 'technical-plan/rule-preview-word-align-filled.docx',
+    resolveWorkspaceFilePath: rel => path.join(workspace, rel),
+  };
+  const alignCatalog = {
+    read(key) {
+      if (key === 'outline.tree') return { outline: alignOutline };
+      if (key === 'tender.analysis') return { scoringReferences: {} };
+      if (key === 'credentials.library') return { imageIds: new Set() };
+      if (key === 'runtime.facts') return {};
+      throw new Error(`unexpected key: ${key}`);
+    },
+  };
+  const alignPayload = {
+    template: alignTemplate,
+    tables: [{
+      id: 'T1',
+      rows: [
+        { from: 2, values: { 应答: 'First' } },
+        { like: 2, values: { 序号: '1-补', 条款: '新增条款', 应答: 'Second' } },
+      ],
+    }],
+    unresolved: [],
+  };
+  const alignReport = await validateUnifiedRulePageContract({
+    rawContent: JSON.stringify(alignPayload),
+    workspaceStore: alignStore,
+    openXmlHelperService: service,
+    catalog: alignCatalog,
+    targetNodeIds: [alignNodeId],
+  });
+  assert.deepEqual(alignReport.issues, [], `局部 span 与保留行预览校验应无报错：${JSON.stringify(alignReport.issues)}`);
+
+  // 用完全相同的模板分类与编译结果走真实 C# apply-template-fields + fill-template-fields 写入 Word，逐行比对
+  await service.runJob({
+    action: 'apply-template-fields',
+    request: {
+      input: `technical-plan/${alignName}.docx`,
+      output: 'technical-plan/rule-preview-word-align-template.docx',
+      fields_output: 'technical-plan/rule-preview-word-align-fields.json',
+      fields: alignTemplate.fields.flatMap(f => f.candidate_ids.map(cid => ({
+        candidate_id: cid,
+        name: f.name,
+        subject: f.subject,
+        fill_by: f.fill_by,
+      }))),
+      ignored_candidate_ids: alignTemplate.ignored_candidate_ids,
+      positions: alignTemplate.positions,
+    },
+    timeoutMs: 60000,
+  });
+  await service.runJob({
+    action: 'fill-template-fields',
+    request: {
+      input: 'technical-plan/rule-preview-word-align-template.docx',
+      output: 'technical-plan/rule-preview-word-align-filled.docx',
+      values: [],
+      rule_tables: buildRuleTableFills({ tables: alignReport.value.tables }, alignOutline),
+    },
+    timeoutMs: 60000,
+  });
+  const actualWordRows = tableRowsText(documentXml('technical-plan/rule-preview-word-align-filled.docx'));
+  const previewRows = alignReport.filledPreviewText
+    .split('\n')
+    .filter(line => /^\| \d+ \| /.test(line))
+    .map(line => line.split(' | ').slice(1).map((cell, idx, arr) => (idx === arr.length - 1 ? cell.replace(/ \|$/, '') : cell)).join('|'));
+  assert.deepEqual(previewRows, actualWordRows, '规则表预览的每一行、每一格必须与 RuleTableWriter 导出的真实 Word 表格完全一致');
+  assert.deepEqual(actualWordRows, [
+    '序号|条款|应答',
+    '1|预印条款甲|结论 First',
+    '1-补|新增条款|结论 Second',
+    '2|未处理预印条款乙|【待填写：应答】',
+    '表尾说明|原样保留说明|无',
+  ]);
 });

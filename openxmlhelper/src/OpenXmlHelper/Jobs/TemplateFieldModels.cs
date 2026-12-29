@@ -9,8 +9,6 @@ namespace Yibiao.OpenXmlHelper.Jobs;
 sealed class TemplateFieldCandidateFile
 {
     public int Version { get; set; } = 1;
-    [JsonPropertyName("default_suggested_fill_by")]
-    public string DefaultSuggestedFillBy { get; set; } = "ai";
     public List<TemplateFieldStructureContext> Contexts { get; set; } = [];
     [JsonPropertyName("chapters")]
     public List<TemplateScannedChapterSummary> Chapters { get; set; } = [];
@@ -114,9 +112,6 @@ sealed class TemplateFieldCandidate
     [JsonPropertyName("suggested_name")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? SuggestedName { get; set; }
-    [JsonPropertyName("suggested_fill_by")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public string? SuggestedFillBy { get; set; }
     [JsonPropertyName("context_id")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? StructureContextId { get; set; }

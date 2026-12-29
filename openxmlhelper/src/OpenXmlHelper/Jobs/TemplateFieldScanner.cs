@@ -7,7 +7,7 @@ using Wp = DocumentFormat.OpenXml.Wordprocessing;
 
 namespace Yibiao.OpenXmlHelper.Jobs;
 
-/// <summary>扫描投标模板正文中的明确占位、空单元格、勾选项和附件位置，输出供 Agent 分类的稳定候选。</summary>
+/// <summary>扫描投标模板正文中的通用格式占位、空单元格与勾选项，输出供 Agent 按语义分类的稳定候选。</summary>
 static class TemplateFieldScanner
 {
     const RegexOptions PatternOptions = RegexOptions.CultureInvariant | RegexOptions.Compiled;
@@ -23,45 +23,20 @@ static class TemplateFieldScanner
     static readonly Regex ExplicitNamePattern = new(
         @"【\s*待填写\s*[：:]\s*(?<name>[^】]+)】",
         PatternOptions);
-    static readonly Regex SignaturePattern = new(@"签字|签名|签章|手印", PatternOptions);
-    static readonly Regex StampPattern = new(@"盖章|公章|印章", PatternOptions);
-    static readonly Regex StampLabelEndPattern = new(@"(?:盖章|公章|印章)$", PatternOptions);
     static readonly Regex BracketHintPattern = new(@"[（(](?<hint>[^（）()\r\n]{1,20})[）)]", PatternOptions);
     static readonly Regex TrailingHintPattern = new(@"[（(](?<hint>[^（）()\r\n]{1,20})[）)]\s*$", PatternOptions);
-    static readonly Regex LeadingHintPattern = new(@"^\s*[（(](?<hint>[^（）()\r\n]{1,20})[）)]", PatternOptions);
-    static readonly Regex NameHintPattern = new(
-        @"(?:名称|地址|住所|姓名|职务|职称|编号|号码|电话|手机|日期|时间|期限|金额|代码|账号|帐号|开户行|邮编|传真|邮箱|网址)$",
-        PatternOptions);
-    static readonly Regex MaterialPattern = new(@"扫描|复印|影印|照片|粘贴", PatternOptions);
     static readonly Regex InnerBlankPattern = new(@"[ 　]{2,}", PatternOptions);
     static readonly Regex BlankGapPattern = new(
         @"(?<label>[\p{L}\p{N}（）()《》/·\-]{2,30})[：:](?<gap>[ 　]*)(?<hint>[（(][^（）()\r\n]{1,12}[）)])[ 　。.]*$",
         PatternOptions);
     static readonly Regex DateGapPattern = new(@"(?<y>[ 　]+)年(?<m>[ 　]+)月(?<d>[ 　]+)日", PatternOptions);
     internal static readonly Regex CheckboxOptionPattern = new(@"[□☐](?<option>[^□☐]*)", PatternOptions);
-    static readonly Regex AttachmentNotePattern = new(
-        @"(?:后附|附后|另附|附[：:])(?<material>[^。；;]{0,60}(?:复印件|扫描件|证书|执照|证明|证件|资料))",
-        PatternOptions);
-    // 材料名在前的写法，如“（身份证复印件附后）”；材料名不跨冒号和括号，避免把前面的“身份证号码：…”带进来。
-    static readonly Regex AttachmentNoteAfterMaterialPattern = new(
-        @"(?<material>[^。；;：:（()）]{0,30}?(?:复印件|扫描件|证书|执照|证明|证件|资料))[^。；;：:（()）]{0,4}?(?:附后|后附)",
-        PatternOptions);
-    static readonly Regex AttachmentSlotPattern = new(
-        @"^[（(]?(?:此处)?(?:粘贴|附)?(?<name>[^：:。，,；;]{2,30}?)(?:扫描或复印件?|扫描件|复印件|影印件|照片|粘贴处)[）)]?$",
-        PatternOptions);
-    static readonly Regex AfterLabelExcludePattern = new(@"(?:如下|以下|下列|如次)$", PatternOptions);
-    static readonly Regex TableTitlePattern = new(
-        @"(?:表|表格|一览表|应答表|明细表|汇总表)(?:\s*[（(][^）)]*[）)])?\s*$",
-        PatternOptions);
     static readonly Regex NumberedGroupPattern = new(
         @"^(?:[（(][一二三四五六七八九十百0-9]+[）)]|[一二三四五六七八九十百]+[、.．]|[0-9]+[、.．])\s*\S+",
         PatternOptions);
-    static readonly Regex SentenceLikePattern = new(
-        @"我公司|本公司|见第|投标文件|[。；;！？!?：:]",
-        PatternOptions);
-    static readonly Regex StandaloneAttachmentLabelPattern = new(
-        @"^(?:附件|附表|格式)\s*[一二三四五六七八九十百千0-9]+(?:[-—.．][0-9]+)?[：:、.]?$",
-        PatternOptions);
+    static readonly Regex SentenceLikePattern = new(@"[。；;！？!?：:]", PatternOptions);
+    static readonly Regex EllipsisCellPattern = new(@"^(?:…|\.{3,}|·{3,}|。{3,})+$", PatternOptions);
+    static readonly Regex PureNumberPattern = new(@"^[0-9]{1,3}$", PatternOptions);
 
     public static TemplateFieldCandidateFile Scan(
         WordprocessingDocument document,
@@ -148,10 +123,17 @@ static class TemplateFieldScanner
                 }
             }
             var candidateCount = scan.Candidates.Count(item => ReferenceEquals(item.Chapter, chapter));
-            var bodyParagraphCount = scan.Paragraphs.Count(entry =>
-                ReferenceEquals(entry.Chapter, chapter)
-                && !ReferenceEquals(entry, defaultHeading)
-                && IsSubstantiveBodyParagraph(entry, defaultHeading));
+            var headingIndex = defaultHeading is null
+                ? -1
+                : scan.Paragraphs.FindIndex(entry => ReferenceEquals(entry, defaultHeading));
+            var bodyParagraphCount = 0;
+            for (var index = 0; index < scan.Paragraphs.Count; index += 1)
+            {
+                var entry = scan.Paragraphs[index];
+                if (!ReferenceEquals(entry.Chapter, chapter) || ReferenceEquals(entry, defaultHeading)) continue;
+                var beforeHeading = headingIndex >= 0 && index < headingIndex;
+                if (IsSubstantiveBodyParagraph(entry, beforeHeading)) bodyParagraphCount += 1;
+            }
             summaries.Add(new TemplateScannedChapterSummary
             {
                 Id = chapter.Id,
@@ -170,13 +152,14 @@ static class TemplateFieldScanner
         return summaries;
     }
 
-    /// <summary>判断除标题段外的段落是否为实质表单正文（排除章首独立附件号引子）。</summary>
-    static bool IsSubstantiveBodyParagraph(TemplateParagraphEntry entry, TemplateParagraphEntry? defaultHeading)
+    /// <summary>判断除标题段外的段落是否为实质表单正文（排除位于默认标题段之前的简短前置引子行）。</summary>
+    static bool IsSubstantiveBodyParagraph(TemplateParagraphEntry entry, bool beforeHeading)
     {
         var normalized = WordWorkspace.Normalize(entry.Text);
         if (normalized.Length == 0) return false;
-        if (StandaloneAttachmentLabelPattern.IsMatch(normalized)
-            && (defaultHeading is null || entry.OrderKey <= defaultHeading.OrderKey))
+        if (beforeHeading
+            && normalized.Length <= 20
+            && normalized.IndexOfAny(['。', '；', ';', '！', '？', '!', '?']) < 0)
         {
             return false;
         }
@@ -311,15 +294,6 @@ static class TemplateFieldScanner
         var columnCount = Math.Max(
             table.GetFirstChild<Wp.TableGrid>()?.Elements<Wp.GridColumn>().Count() ?? 0,
             rows.SelectMany(item => item.Cells).Select(item => item.ColumnStart + item.ColumnSpan).DefaultIfEmpty(0).Max());
-        var firstMeaningfulRow = rows.FirstOrDefault(item => item.Cells.Any(cell => cell.Text.Length > 0));
-        var internalTitleRow = firstMeaningfulRow is not null
-            && TryReadFullWidthText(firstMeaningfulRow, columnCount, out var firstRowText)
-            && IsTableTitle(firstRowText)
-                ? firstMeaningfulRow
-                : null;
-        var effectiveTableTitle = internalTitleRow is null
-            ? tableTitle
-            : TryReadFullWidthText(internalTitleRow, columnCount, out var internalTitle) ? internalTitle : tableTitle;
         var activeHeaders = new string?[columnCount];
         string? groupTitle = null;
         var mayInferHeader = true;
@@ -327,9 +301,8 @@ static class TemplateFieldScanner
 
         foreach (var row in rows)
         {
-            var isInternalTitle = ReferenceEquals(row, internalTitleRow);
             var isFullWidthText = TryReadFullWidthText(row, columnCount, out var fullWidthText);
-            var isGroup = isFullWidthText && !isInternalTitle && IsGroupTitle(fullWidthText);
+            var isGroup = isFullWidthText && IsGroupTitle(fullWidthText);
             var explicitHeader = HasExplicitTableHeader(row.Row);
             var isHeader = !isGroup && (explicitHeader || mayInferHeader && IsHeaderShaped(row, columnCount));
 
@@ -349,7 +322,7 @@ static class TemplateFieldScanner
                 mayInferHeader = false;
                 previousWasHeader = true;
             }
-            else if (!isInternalTitle)
+            else
             {
                 mayInferHeader = false;
                 previousWasHeader = false;
@@ -367,9 +340,10 @@ static class TemplateFieldScanner
                 var cellLabel = FindCellLabel(row, cellInfo, columnHeader);
                 var cellName = CleanName(SplitLabelHint(cellLabel).Core);
                 var paragraphs = cell.Elements<Wp.Paragraph>().ToList();
+                var cellText = rowTexts[cellInfo.CellIndex];
                 ScanChildren(paragraphs, $"{cellPath}/p", candidates, state, ref order);
 
-                if (IsSimpleEmptyCell(cell, rowTexts[cellInfo.CellIndex]))
+                if (IsSimpleEmptyCell(cell, cellText))
                 {
                     var targetParagraph = paragraphs.FirstOrDefault();
                     if (targetParagraph is not null)
@@ -383,10 +357,44 @@ static class TemplateFieldScanner
                             text: "",
                             context: rowContext,
                             suggestedName: cellName,
-                            suggestedFillBy: SuggestFillBy(cellLabel, ""),
                             target: targetParagraph,
                             start: 0,
                             length: 0);
+                    }
+                }
+                else if (!isHeader
+                    && !isGroup
+                    && candidates.Count == firstCandidate
+                    && IsSimpleSingleParagraphCell(cell, paragraphs))
+                {
+                    var isEllipsis = EllipsisCellPattern.IsMatch(cellText);
+                    var isEmptyRowSequenceNumber = !isEllipsis
+                        && columnCount >= 3
+                        && row.Cells.Count >= 3
+                        && PureNumberPattern.IsMatch(cellText)
+                        && row.Cells.All(other =>
+                            ReferenceEquals(other, cellInfo)
+                            || rowTexts[other.CellIndex].Length == 0
+                            || EllipsisCellPattern.IsMatch(rowTexts[other.CellIndex]));
+                    if (isEllipsis || isEmptyRowSequenceNumber)
+                    {
+                        var targetParagraph = paragraphs[0];
+                        var rawText = ReadParagraphText(targetParagraph);
+                        if (rawText.Length > 0)
+                        {
+                            AddCandidate(
+                                candidates,
+                                state,
+                                ref order,
+                                kind: TemplateFieldKinds.TextPlaceholder,
+                                location: $"{cellPath}/p/0:p",
+                                text: rawText,
+                                context: BuildMarkedContext(rawText, 0, rawText.Length),
+                                suggestedName: cellName,
+                                target: targetParagraph,
+                                start: 0,
+                                length: rawText.Length);
+                        }
                     }
                 }
 
@@ -396,7 +404,7 @@ static class TemplateFieldScanner
                     // 同行信息只补充到输出，不参与稳定 candidate_id。
                     candidate.Context = Optional(MergeCellContext(rowContext, candidate.Context));
                     candidate.SuggestedName ??= Optional(Limit(cellName, 80));
-                    candidate.TableTitle = Optional(Limit(effectiveTableTitle ?? "", 120));
+                    candidate.TableTitle = Optional(Limit(tableTitle ?? "", 120));
                     candidate.ColumnHeader = Optional(Limit(columnHeader, 120));
                     candidate.GroupTitle = groupTitle;
                     candidate.TableId = tableId;
@@ -409,7 +417,7 @@ static class TemplateFieldScanner
                 {
                     var entry = state.Paragraphs[index];
                     entry.CellContext = Optional(rowContext);
-                    entry.TableTitle = Optional(Limit(effectiveTableTitle ?? "", 120));
+                    entry.TableTitle = Optional(Limit(tableTitle ?? "", 120));
                     entry.ColumnHeader = Optional(Limit(columnHeader, 120));
                     entry.GroupTitle = groupTitle;
                     entry.TableId = tableId;
@@ -442,7 +450,9 @@ static class TemplateFieldScanner
     {
         return text.Length is > 0 and <= 40
             && !PlaceholderPattern.IsMatch(text)
-            && !CheckboxOptionPattern.IsMatch(text);
+            && !CheckboxOptionPattern.IsMatch(text)
+            && !PureNumberPattern.IsMatch(text)
+            && !EllipsisCellPattern.IsMatch(text);
     }
 
     /// <summary>校验抽章阶段记录的目标正文范围，保持原顺序供扫描定位。</summary>
@@ -483,7 +493,7 @@ static class TemplateFieldScanner
         return chapters.FirstOrDefault(item => blockIndex >= item.StartBlock && blockIndex < item.EndBlock);
     }
 
-    /// <summary>只采用同章内明确的标题段或表名，避免把普通标签误作表题。</summary>
+    /// <summary>只采用紧邻表前的 Word 标题样式段落作为表题（排除与章标题同名），不做关键词猜测。</summary>
     static string? FindTableTitle(
         Wp.Body body,
         int tableBlockIndex,
@@ -497,8 +507,12 @@ static class TemplateFieldScanner
             if (block is not Wp.Paragraph paragraph) continue;
             var text = WordWorkspace.Normalize(paragraph.InnerText ?? "");
             if (text.Length == 0) continue;
-            if (IsTableTitle(text)) return Limit(text, 120);
-            if (IsHeadingParagraph(paragraph)) break;
+            if (IsHeadingParagraph(paragraph)
+                && !string.Equals(text, WordWorkspace.Normalize(chapter?.Title ?? ""), StringComparison.Ordinal))
+            {
+                return Limit(text, 120);
+            }
+            break;
         }
         return null;
     }
@@ -510,12 +524,6 @@ static class TemplateFieldScanner
         var styleId = paragraph.ParagraphProperties?.ParagraphStyleId?.Val?.Value ?? "";
         return styleId.StartsWith("Heading", StringComparison.OrdinalIgnoreCase)
             || styleId.StartsWith("标题", StringComparison.Ordinal);
-    }
-
-    static bool IsTableTitle(string value)
-    {
-        var text = WordWorkspace.Normalize(value);
-        return text.Length is > 0 and <= 100 && TableTitlePattern.IsMatch(text);
     }
 
     static bool IsGroupTitle(string value)
@@ -701,7 +709,6 @@ static class TemplateFieldScanner
             text: controlText,
             context: Limit(controlText, 200),
             suggestedName: name.Length > 0 ? name : SuggestName(controlText),
-            suggestedFillBy: SuggestFillBy(name.Length > 0 ? name : controlText, ""),
             target: control,
             start: 0,
             length: 0);
@@ -749,7 +756,6 @@ static class TemplateFieldScanner
                 text: text.Substring(hit.Start, hit.Length),
                 context: BuildMarkedContext(text, hit.Start, hit.Length),
                 suggestedName: hit.Name,
-                suggestedFillBy: hit.FillBy,
                 target: paragraph,
                 start: hit.Start,
                 length: hit.Length,
@@ -805,7 +811,7 @@ static class TemplateFieldScanner
             .ToList();
     }
 
-    /// <summary>按优先级识别段落内候选，后识别的类型不与已识别范围重叠。</summary>
+    /// <summary>按优先级识别段落内的通用格式候选，后识别的类型不与已识别范围重叠。</summary>
     static List<ParagraphHit> FindParagraphCandidates(string text, bool[] underlined)
     {
         var hits = new List<ParagraphHit>();
@@ -813,11 +819,10 @@ static class TemplateFieldScanner
         void AddBlank(string kind, int start, int length, string? name = null, bool keepBrackets = false)
         {
             if (Overlaps(start, length)) return;
-            var (label, hint) = ReadBlankContext(text, start, length);
             var suggestedName = name ?? SuggestBlankName(text, start, length);
-            // 空括号保留左右括号，字段只占括号内部；名称和填写方式仍按整个括号前后的文字判断。
+            // 空括号保留左右括号，字段只占括号内部；名称仍按整个括号前后的文字判断。
             if (keepBrackets) (start, length) = (start + 1, length - 2);
-            hits.Add(new ParagraphHit(kind, start, length, suggestedName, SuggestFillBy(label, hint)));
+            hits.Add(new ParagraphHit(kind, start, length, suggestedName));
         }
 
         foreach (Match match in PlaceholderPattern.Matches(text))
@@ -834,7 +839,7 @@ static class TemplateFieldScanner
         foreach (Match match in BracketHintPattern.Matches(text))
         {
             var hint = match.Groups["hint"].Value;
-            if (!IsUnderlined(underlined, match.Index, match.Length) || !IsPlaceholderHint(hint, requireNameHint: false)) continue;
+            if (!IsUnderlined(underlined, match.Index, match.Length) || !IsUnderlinedBracketHint(hint)) continue;
             var start = match.Index;
             var end = match.Index + match.Length;
             while (start > 0 && underlined[start - 1] && IsBlankChar(text[start - 1])) start -= 1;
@@ -847,15 +852,8 @@ static class TemplateFieldScanner
             AddBlank(TemplateFieldKinds.UnderlinedSpace, blank.Start, blank.Length);
         }
 
-        foreach (Match match in BracketHintPattern.Matches(text))
-        {
-            var hint = match.Groups["hint"].Value;
-            if (!IsPlaceholderHint(hint, requireNameHint: true)) continue;
-            AddBlank(TemplateFieldKinds.HintPlaceholder, match.Index, match.Length, CleanName(hint));
-        }
-
         var gap = BlankGapPattern.Match(text);
-        if (gap.Success && IsSignatureOrStamp(gap.Groups["hint"].Value))
+        if (gap.Success)
         {
             var start = gap.Groups["gap"].Index;
             if (!hits.Any(hit => hit.Start >= start))
@@ -882,35 +880,15 @@ static class TemplateFieldScanner
             var end = lastOption.Index + lastOption.Value.TrimEnd().Length;
             if (!Overlaps(start, end - start))
             {
-                hits.Add(new ParagraphHit(TemplateFieldKinds.CheckboxGroup, start, end - start, SuggestName(text[..start]), "ai", options));
+                hits.Add(new ParagraphHit(TemplateFieldKinds.CheckboxGroup, start, end - start, SuggestName(text[..start]), options));
             }
-        }
-
-        var note = AttachmentNotePattern.Match(text);
-        if (!note.Success) note = AttachmentNoteAfterMaterialPattern.Match(text);
-        if (note.Success && !Overlaps(text.Length, 0))
-        {
-            // 附件由 Agent 按材料是否来自资信库判断填写方式，扫描不给 manual 建议。
-            hits.Add(new ParagraphHit(TemplateFieldKinds.AttachmentNote, text.Length, 0, CleanMaterialName(note.Groups["material"].Value), "ai"));
-        }
-
-        var trimmed = text.Trim();
-        var slot = AttachmentSlotPattern.Match(trimmed);
-        if (hits.Count == 0 && slot.Success)
-        {
-            hits.Add(new ParagraphHit(
-                TemplateFieldKinds.AttachmentSlot,
-                text.IndexOf(trimmed, StringComparison.Ordinal),
-                trimmed.Length,
-                CleanName(slot.Groups["name"].Value),
-                "ai"));
         }
 
         var trailing = TrailingLabelPattern.Match(text);
         if (trailing.Success && IsAfterLabel(text, trailing) && !Overlaps(text.Length, 0))
         {
             var label = trailing.Groups["label"].Value.Trim();
-            hits.Add(new ParagraphHit(TemplateFieldKinds.AfterLabel, text.Length, 0, CleanName(label), SuggestFillBy(label, "")));
+            hits.Add(new ParagraphHit(TemplateFieldKinds.AfterLabel, text.Length, 0, CleanName(label)));
         }
 
         return hits.OrderBy(hit => hit.Start).ThenBy(hit => hit.Length).ToList();
@@ -924,25 +902,17 @@ static class TemplateFieldScanner
         return firstStart < secondStart + secondLength && secondStart < firstStart + firstLength;
     }
 
-    /// <summary>括号提示作为占位时不能是签字盖章、材料说明或内含空白的标签。</summary>
-    static bool IsPlaceholderHint(string hint, bool requireNameHint)
+    /// <summary>带下划线的短括号内容作为纯格式占位时，排除空内容和内含连续空白。</summary>
+    static bool IsUnderlinedBracketHint(string hint)
     {
-        var value = hint.Trim();
-        if (value.Length == 0 || InnerBlankPattern.IsMatch(hint)) return false;
-        if (IsSignatureOrStamp(value) || MaterialPattern.IsMatch(value)) return false;
-        return !requireNameHint || NameHintPattern.IsMatch(value);
+        return hint.Trim().Length > 0 && !InnerBlankPattern.IsMatch(hint);
     }
 
-    static bool IsSignatureOrStamp(string value)
-    {
-        return SignaturePattern.IsMatch(value) || StampPattern.IsMatch(value);
-    }
-
-    /// <summary>句末“如下：”或长句结尾的冒号不是待填标签。</summary>
+    /// <summary>长标签或完整句子结尾后的冒号不视为待填标签。</summary>
     static bool IsAfterLabel(string text, Match trailing)
     {
         var label = trailing.Groups["label"].Value.Trim();
-        if (AfterLabelExcludePattern.IsMatch(label) || label.Length > 12) return false;
+        if (label.Length > 12) return false;
         var before = text[..trailing.Index].TrimEnd();
         var endsWithSentence = before.Length > 0 && before[^1] is '。' or '！' or '？' or '!' or '?';
         return !(endsWithSentence && label.Length > 6);
@@ -1110,7 +1080,6 @@ static class TemplateFieldScanner
             text: "",
             context: $"【▢{string.Join(" / ", texts)}】",
             suggestedName: name,
-            suggestedFillBy: "ai",
             target: group[0],
             start: 0,
             length: 0,
@@ -1123,18 +1092,16 @@ static class TemplateFieldScanner
         return value.Trim().TrimEnd('，', ',', '；', ';', '。', '、').Trim();
     }
 
-    /// <summary>取“后附”后的材料说明作为建议名称，去掉末尾未闭合的括号说明。</summary>
-    static string CleanMaterialName(string value)
-    {
-        var name = value.Trim().TrimStart('、', '，', ',', '：', ':');
-        var bracket = name.LastIndexOfAny(['（', '(']);
-        if (bracket > 0 && name.IndexOfAny(['）', ')'], bracket) < 0) name = name[..bracket];
-        return CleanName(name);
-    }
-
     static bool IsSimpleEmptyCell(Wp.TableCell cell, string text)
     {
         if (text.Length > 0) return false;
+        return IsSimpleSingleParagraphCell(cell, cell.Elements<Wp.Paragraph>().ToList());
+    }
+
+    /// <summary>判断单元格是否为单段简单可写单元格（排除嵌套表、图片、域、已有控件与纵向合并续接格）。</summary>
+    static bool IsSimpleSingleParagraphCell(Wp.TableCell cell, List<Wp.Paragraph> paragraphs)
+    {
+        if (paragraphs.Count != 1) return false;
         if (cell.Elements<Wp.Table>().Any()
             || cell.Descendants<Wp.Drawing>().Any()
             || cell.Descendants<Wp.FieldChar>().Any()
@@ -1145,7 +1112,7 @@ static class TemplateFieldScanner
 
         var merge = cell.TableCellProperties?.VerticalMerge;
         if (merge is not null && merge.Val?.Value != Wp.MergedCellValues.Restart) return false;
-        return cell.Elements<Wp.Paragraph>().Count() == 1;
+        return IsSimpleParagraph(paragraphs[0]);
     }
 
     static string ReadCellText(Wp.TableCell cell)
@@ -1210,24 +1177,6 @@ static class TemplateFieldScanner
             || value is '年' or '月';
     }
 
-    /// <summary>读取空位自身的标签和紧邻括号提示，供建议填写方式使用。</summary>
-    static (string Label, string Hint) ReadBlankContext(string text, int start, int length)
-    {
-        var before = text[..start].TrimEnd();
-        var hints = new List<string>();
-        var trailingHint = TrailingHintPattern.Match(before);
-        if (trailingHint.Success)
-        {
-            hints.Add(trailingHint.Groups["hint"].Value);
-            before = before[..trailingHint.Index].TrimEnd();
-        }
-        var labelMatch = TrailingLabelPattern.Match(before);
-        var label = labelMatch.Success ? labelMatch.Groups["label"].Value.Trim() : "";
-        var leadingHint = LeadingHintPattern.Match(text[Math.Min(text.Length, start + length)..]);
-        if (leadingHint.Success) hints.Add(leadingHint.Groups["hint"].Value);
-        return (label, string.Join(" ", hints));
-    }
-
     static (string Core, string Hint) SplitLabelHint(string label)
     {
         var value = (label ?? "").Trim();
@@ -1270,17 +1219,6 @@ static class TemplateFieldScanner
         return Regex.Replace(value ?? "", @"^[\s（(]*|[\s）)＿_]+$", "").Trim();
     }
 
-    /// <summary>签字类或纯盖章区建议人工；名称等文字旁的盖章提示仍由程序填写文字。</summary>
-    internal static string SuggestFillBy(string label, string hint)
-    {
-        var (core, labelHint) = SplitLabelHint(label);
-        var hints = $"{hint} {labelHint}";
-        if (SignaturePattern.IsMatch(core) || SignaturePattern.IsMatch(hints)) return "manual";
-        if (StampLabelEndPattern.IsMatch(core)) return "manual";
-        if (CleanName(core).Length == 0 && StampPattern.IsMatch(hints)) return "manual";
-        return "ai";
-    }
-
     static string TableIdFromPath(string path)
     {
         return $"t{string.Join("_", Regex.Matches(path, @"\d+").Select(item => item.Value))}";
@@ -1295,7 +1233,6 @@ static class TemplateFieldScanner
         string text,
         string context,
         string suggestedName,
-        string suggestedFillBy,
         OpenXmlElement target,
         int start,
         int length,
@@ -1315,7 +1252,6 @@ static class TemplateFieldScanner
             Text = Optional(Limit(text, 120)),
             Context = Optional(Limit(context, 240)),
             SuggestedName = Optional(Limit(suggestedName, 80)),
-            SuggestedFillBy = suggestedFillBy == "manual" ? "manual" : null,
             Options = options is { Count: > 0 } ? options : null,
             Target = target,
             TargetGroup = targetGroup,
@@ -1337,7 +1273,7 @@ static class TemplateFieldScanner
         return string.IsNullOrWhiteSpace(value) ? null : value;
     }
 
-    sealed record ParagraphHit(string Kind, int Start, int Length, string Name, string FillBy, List<string>? Options = null);
+    sealed record ParagraphHit(string Kind, int Start, int Length, string Name, List<string>? Options = null);
 
     internal sealed record TableRowInfo(Wp.TableRow Row, int RowIndex, List<TableCellInfo> Cells);
 

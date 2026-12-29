@@ -538,7 +538,6 @@ function createPiOpenXmlTool({
             file_path: AGENT_FIELD_CANDIDATES_FILE,
             template_text_path: AGENT_TEMPLATE_TEXT_FILE,
             version: candidateData.version,
-            default_suggested_fill_by: candidateData.default_suggested_fill_by,
             contexts: candidateData.contexts,
             candidates: candidateData.candidates,
             candidate_count: candidateData.candidates.length,

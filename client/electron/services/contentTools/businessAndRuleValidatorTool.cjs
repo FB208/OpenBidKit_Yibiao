@@ -21,6 +21,7 @@ const {
   inferTableExpansions,
   readGeneratedTemplates,
   renderFilledPreviewText,
+  renderRulePagePreviewText,
   validateBusinessTemplateFillResult,
   validateRulePageResult,
 } = require('./openxmlBusinessTemplateTool.cjs');
@@ -272,14 +273,14 @@ function buildUnifiedSlotClassificationGuide({ allowRuleFillBy = false } = {}) {
 
   return `### 模版正文读法与 \`template\` 槽位定义规范
 1. **通读 \`${CHAPTER_TEXT_INPUT_FILE}\` 与 \`${CHAPTER_CANDIDATES_INPUT_FILE}\`**：
-   - 正文每行格式为 \`定位号  文字\`：\`〔c_…〕\` 为预扫描识别的初始候选（下划线、空单元格、标签后空位、勾选项、附件提示等），\`␣\` 表示连续空格中的一个空格，\`⇥\` 表示制表符，\`⏎\` 表示段内换行（锚点可省略），标有 \`〔不可标记〕\` 的段落不能补充位置或删除文字；每章首行给出 \`chapter_id\` 与默认标题段。
+   - 正文每行格式为 \`定位号  文字\`：\`〔c_…〕\` 为预扫描识别的通用格式初始候选（下划线、空单元格、表格纯省略号与空数据样板行纯数字序号、标签后空位、勾选项等），\`␣\` 表示连续空格中的一个空格，\`⇥\` 表示制表符，\`⏎\` 表示段内换行（锚点可省略），标有 \`〔不可标记〕\` 的段落不能补充位置或删除文字；每章首行给出 \`chapter_id\` 与默认标题段。
    - **候选全覆盖硬要求**：\`${CHAPTER_CANDIDATES_INPUT_FILE}\` 中 \`candidates\` 列出的每一个 \`candidate_id\`，必须且只能归入 \`template.fields[*].candidate_ids\` 或 \`template.ignored_candidate_ids\` 之一（纯标题空壳章无候选时填 \`"fields": [], "ignored_candidate_ids": []\`）。
 2. **补充槽位 \`template.positions\`（查漏补缺，解决普通空格、括号提示、缺失附件位）**：
-   - 预扫描未标出、但投标人必须填入信息的位置（例如 \`￥␣␣␣元\` 这类无下划线普通空格、\`（填写…）\` 示例文字、标签后无空位、无附件槽的材料格），必须在 \`positions\` 中补充并归入 \`fields\`：
+   - 预扫描只识别通用视觉格式，不按业务关键词猜测；凡未自动标出但投标人必须填入信息或挂载证明的位置（例如 \`￥␣␣␣元\` 这类无下划线普通空格、\`（填写…）\` / \`（姓名）\` 等非下划线括号提示、标签后无空位、写有“复印件附后/粘贴扫描件”等材料说明的附件位置），必须由你通读正文语义后在 \`positions\` 中补充并归入 \`fields\`：
      - \`op="span"\`：替换一段原文或普通空格（如 \`{"id":"p1","at":"b12","op":"span","before":"￥","text":"␣","after":"元"}\`；连续空格 \`␣\` 或下划线 \`_\` 不论多少个只写一个，程序自动整段匹配）；拆散的“____年__月__日”将原候选放入 \`ignored_candidate_ids\` 后用 \`span\` 合并为一个日期字段（如 \`"text":"_年_月_日"\` 或 \`"␣年␣月␣日"\`）；空位后紧接重复词尾（如 \`_项目\`）用 \`span\` 一并包入字段避免填出“项目项目”；
      - \`op="insert"\`：无空位处插入（给 \`before\` / \`after\` 唯一定位，不写 \`text\`）；
      - \`op="choose"\`：从原文并列备选中择一（如封面 \`正本（副本）\`，\`text\` 覆盖备选原文，\`options\` 照抄各备选项）；
-     - \`op="attachment"\`：在写有材料名称的单元格或段落（\`at\`）之后插入图片附件槽（纯标题空壳章 \`title_only=true\` 不要补 \`attachment\`，改在 \`fill.generated\` 中用 \`mode="body"\` 挂载）；${allowRuleFillBy ? '\n     - `op="table"`：规则和页码章节无现成表格时，指向编制说明顶层段落（或标题段）新建规则表，对应字段设 `fill_by="rule"`。' : ''}
+     - \`op="attachment"\`：在写有材料名称或“附后/粘贴”说明的单元格或段落（\`at\`）之后插入图片附件槽（纯标题空壳章 \`title_only=true\` 不要补 \`attachment\`，改在 \`fill.generated\` 中用 \`mode="body"\` 挂载）；${allowRuleFillBy ? '\n     - 规则表单元格内的文字占位同样支持 `op="span"` / `op="insert"` 并设为 `fill_by="rule"`；\n     - `op="table"`：规则和页码章节无现成表格时，指向编制说明顶层段落（或标题段）新建规则表，对应字段设 `fill_by="rule"`。' : ''}
 3. **清理格式说明 \`template.removals\` 与章节标题 \`template.headings\`**：
    - \`removals\`：导出时需删除的非投标格式说明文字（如空位旁 \`（姓名）\` 提示、\`以下为格式要求\` 等不写 \`kind\`；章节标题前原有的 \`附件1：\`、\`格式二\`、\`一、\` 等原有编号写 \`"kind": "heading-number"\`）。**保守删改原则**：法定声明正文、承诺条款、致函抬头、表注一律保留，严禁把声明句中的谓语或关键否定/肯定词删掉！
    - \`headings\`：默认标题段正确时不必填写；默认标题段误认了长说明句或无合适短标题段时写 \`{"chapter_id":"章节ID","at":"正确顶层段落定位号或null"}\`。
@@ -287,7 +288,7 @@ function buildUnifiedSlotClassificationGuide({ allowRuleFillBy = false } = {}) {
    - 每个字段写 \`{"name":"主体+属性","subject":"所属对象完整称谓","fill_by":...,"candidate_ids":["c_...或p_..."]}\`（单个合并附件位需连放多张图时才用 \`parts\` 拆分；同一字段多处位置合并写在同一个字段的 \`candidate_ids\` 中，字段名在 \`template.fields\` 中唯一）。
    - ${COMMON_ENTITY_NAMING_RULE}
    - ${fillByNote}
-   - **多行清单表与自动动态扩行**：表格同一列各数据行使用**同一个字段名**（表名或行主体 + 列名，不加行号）。若原 Word 表格预印的数据空行数少于实际要填的数据条数（例如原表只印了 1 行空行 \`row=2\`，实际需填 23 行 \`row=2..24\`）：你只需将原表已有的样板数据行（如 \`row=2\`，若首列印有固定序号 \`"1"\` 请一并用 \`op="span", text="1"\` 建为“序号”列字段并把原候选忽略）归类为列字段，然后在 \`fill.rows\` 中直接从 \`row=2\` 连续填到 \`row=24\`（也可显式声明 \`template.table_expansions: [{"table_id":"t...","template_row":2,"row_count":23}]\`，程序会自动将样板行无损克隆扩展至所需行数并保留表底合计/签章行）！
+   - **多行清单表与自动动态扩行**：表格同一列各数据行使用**同一个字段名**（表名或行主体 + 列名，不加行号）。若原 Word 表格预印的数据空行数少于实际要填的数据条数（例如原表只印了 1 行空行 \`row=2\`，实际需填 23 行 \`row=2..24\`）：你只需将原表已有的样板数据行（空数据样板行首列的纯数字序号如 \`1\` 已由预扫描标出候选，直接归入“序号”列字段；若因同行预印其他文字未自动标出则用 \`op="span"\` 补建）归类为列字段，然后在 \`fill.rows\` 中直接从 \`row=2\` 连续填到 \`row=24\`（也可显式声明 \`template.table_expansions: [{"table_id":"t...","template_row":2,"row_count":23}]\`，程序会自动将样板行无损克隆扩展至所需行数并保留表底合计/签章行）！
    - 段落式重复条目（如“1. 标的…”“2. 标的…”）在 \`template.repeats\` 中标出各条起止定位号，未使用的多余示例条目导出时自动删除。`;
 }
 
@@ -585,6 +586,7 @@ async function validateUnifiedRulePageContract({
 
   const issues = [];
   const extraUnits = buildFillUnits(tempScope.fields);
+  let extraEntries = {};
   if (extraUnits.length > 0 || (effectiveFill.values?.length || effectiveFill.rows?.length || effectiveFill.unresolved?.length)) {
     const fillReport = validateBusinessTemplateFillResult(
       effectiveFill,
@@ -602,6 +604,7 @@ async function validateUnifiedRulePageContract({
       },
     );
     issues.push(...fillReport.issues);
+    if (fillReport.value?.entries) extraEntries = fillReport.value.entries;
   }
 
   const specs = collectRuleTableSpecs(tempScope, outline);
@@ -654,6 +657,21 @@ async function validateUnifiedRulePageContract({
     });
   }
 
+  let filledPreviewText = '';
+  if (!blocked && ruleReport.value) {
+    filledPreviewText = renderRulePagePreviewText({
+      specs,
+      tables: ruleReport.value.tables,
+      outline,
+      previewText: sandbox.previewText,
+      fields: tempScope.fields,
+      entries: extraEntries,
+    });
+    if (sessionWorkspaceDir && fs.existsSync(sessionWorkspaceDir)) {
+      fs.writeFileSync(path.join(sessionWorkspaceDir, FILLED_PREVIEW_OUTPUT_FILE), filledPreviewText, 'utf8');
+    }
+  }
+
   return {
     value: blocked || !ruleReport.value
       ? null
@@ -664,8 +682,10 @@ async function validateUnifiedRulePageContract({
           rawTables: rawTablesWithNode,
           rawUnresolved: payload.unresolved || [],
           stats: ruleReport.value.stats,
+          filledPreviewText,
         },
     issues,
+    filledPreviewText,
     minimumGoal: ruleReport.minimumGoal,
   };
 }

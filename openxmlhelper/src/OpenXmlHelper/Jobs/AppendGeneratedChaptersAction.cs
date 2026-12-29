@@ -148,8 +148,8 @@ static class AppendGeneratedChaptersAction
                 foreach (var field in request.Fields)
                 {
                     if (!contexts.TryGetValue(field.Id, out var context)) throw new InvalidOperationException($"生成模板字段 {field.Id} 没有写入任何段落");
-                    // 签章位置口径同 apply-template-fields：人工字段的名称符合扫描器的签字、签章、手印、盖章规则。
-                    field.Signature = field.FillBy == "manual" && TemplateFieldScanner.SuggestFillBy(field.Name, "") == "manual" ? true : null;
+                    // 商务生成模板中的人工字段按规则限定为线下签字或盖章位置。
+                    field.Signature = field.FillBy == "manual" ? true : null;
                     field.Context = context;
                     result.Fields.Add(field);
                 }
