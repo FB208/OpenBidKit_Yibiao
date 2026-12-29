@@ -911,16 +911,16 @@ test('整本导出分页：商务生成模板附在商务章节和技术小节�
   assert.ok(off.breakBefore('投标书附件'), '附在商务章节后的生成模板另起一页');
   assert.match(off.find('投标书附件'), /<w:outlineLvl w:val="1" \/>/, '生成模板标题比所挂章节低一级');
   assert.ok(off.breakBefore('授权书'), '生成模板之后的商务章节另起一页');
-  assert.ok(!off.breakBefore('资格证明书'), '开关关闭时不加段前分页');
-  assert.match(off.paragraphs[off.index('资格证明书') - 1], /<w:br w:type="page" \/>/, '保留模版自带的分页段');
-  assert.ok(!off.tableBreak);
+  assert.ok(off.breakBefore('资格证明书'), '独立商务表单即使关闭一级标题另起页也统一按段前分页独立起页');
+  assert.equal(off.paragraphs[off.index('资格证明书') - 1].includes('<w:br w:type="page" />'), false, '章首自带分页段转为段前分页，不叠加空白页');
+  assert.ok(off.tableBreak, '章首是表格的独立商务表单同样前插分页空段');
   assert.equal(off.index('其他资料正文') - 1, off.index('其他资料'), '只有标题的章节去掉章末空段，生成正文紧接标题');
   assert.ok(!off.breakBefore('其他资料正文'));
   assert.doesNotMatch(off.find('其他资料'), /<w:br w:type="page" \/>/);
   assert.match(off.find('其他资料正文'), /<w:outlineLvl w:val="9" \/>/, '作为正文的生成模板不写标题级别');
   assert.ok(off.breakBefore('项目经理证书'), '附在技术小节后的生成模板另起一页');
   assert.match(off.find('项目经理证书'), /<w:outlineLvl w:val="1" \/>/);
-  assert.ok(!off.breakBefore('附录二'));
+  assert.ok(!off.breakBefore('附录二'), '普通 HTML 章节仍受一级标题另起页开关控制');
 
   const on = await render(true);
   assert.ok(!on.breakBefore('投标书'), '页面组首章不加段前分页');
@@ -4668,4 +4668,194 @@ test('混合方向商务模版抽章与整本导出（统一纸张大小保留�
   const legacyPgSz = legacyDocXml.match(/<w:pgSz\b([^>]*)\/>/)?.[1] || '';
   assert.ok(legacyPgSz.includes('w:w="16840"') && legacyPgSz.includes('w:h="11907"') && legacyPgSz.includes('w:orient="landscape"'),
     `未带单章 orientation 的横向商务底稿应保持 A4 横向，实际：${legacyPgSz}`);
+});
+
+test('封面拉宽空格标题识别与防多插标题、二级商务表单独立起页、签字栏清过宽缩进及落款与短注释防拆页', async () => {
+  // 1. 验证拉宽空格封面标题“投  标  文  件”可被 TemplateHeadings 正常识别为 heading: true
+  const coverScan = await scanFile('cover-spaced-title', [
+    para('正本（副本）'),
+    para(''),
+    para([run('投  标  文  件', '<w:sz w:val="84"/>')], '<w:jc w:val="center"/>'),
+    para('项目名称：____'),
+    sectPr(),
+  ].join(''), [
+    { id: 'cv1', title: '投标文件', auto_fill: true, start_block: 0, end_block: 4 },
+  ]);
+  const coverBlank = coverScan.candidates.find((item) => item.kind === 'text-placeholder');
+  assert.ok(coverBlank, '扫描到封面项目名称填空位');
+  await service.runJob({
+    action: 'apply-template-fields',
+    request: {
+      input: 'technical-plan/cover-spaced-title.docx',
+      output: 'technical-plan/cover-spaced-title-template.docx',
+      fields_output: 'technical-plan/cover-spaced-title-fields.json',
+      fields: [{ candidate_id: coverBlank.candidate_id, name: '项目名称', subject: '项目', fill_by: 'ai' }],
+      ignored_candidate_ids: [],
+    },
+    timeoutMs: 60000,
+  });
+  const coverFieldsJson = readJson('technical-plan/cover-spaced-title-fields.json');
+  assert.equal(coverFieldsJson.chapters[0].heading, true, '拉宽空格的“投  标  文  件”应被识别为标题段');
+
+  // 2. 整本导出回归：
+  //    - 封面即便 heading: false 也不得在顶部额外插入目录标题，且不污染大纲级别；
+  //    - 同商务组内父标题下首个二级商务表单紧接父标题，后续二级商务表单在关闭一级标题另起页时也独立起页；
+  //    - 右对齐签字栏清理过宽 firstLine/left 缩进，左对齐大缩进落款保留原缩进；
+  //    - 右对齐签字栏（含段间盖章空行）、大缩进落款和短注释块自动绑定 keepNext + keepLines，超长说明块不强行绑定。
+  const longNoteLine = '这是一段很长的填报说明文字用于测试超过四百字阈值时不会整块绑定导致前页出现大段留白，确保长说明可以自然跨页流式排布。';
+  samples.buildDocx(planDir, 'flow-and-cover-source.docx', [
+    // 封面 (0..3)，故意不含“投标文件”且在 chapters 中标为 heading: false
+    para('正本（副本）'),
+    para('某某市政工程项目'),
+    para('投标日期：2026年12月29日'),
+    // 二级商务表单 1：中小企业声明函 + 大缩进落款 + 短注释 (3..11)
+    para('第一节 中小企业声明函', '<w:jc w:val="center"/>'),
+    para('本公司郑重声明符合条件。'),
+    para('企业名称：易标测试科技有限公司', '<w:ind w:firstLine="5040" w:firstLineChars="2100"/>'),
+    para('日期：2026年12月29日', '<w:ind w:firstLine="5040" w:firstLineChars="2100"/>'),
+    para('注：', '<w:ind w:firstLine="480"/>'),
+    para('1. 标的名称按采购文件填写。', '<w:ind w:firstLine="480"/>'),
+    para('2. 从业人员填报上一年度数据。', '<w:ind w:firstLine="480"/>'),
+    para('3. 虚假声明承担法律责任。', '<w:ind w:firstLine="480"/>'),
+    // 二级商务表单 2：商务应答表 + 顶层 chars 优先右对齐段 + 表格内右对齐数字格 + 过宽缩进右对齐三行签字栏 + 含空行盖章右对齐落款 + 超长说明块 (11..33)
+    para('第二节 商务要求点对点应答表', '<w:jc w:val="center"/>'),
+    para('单位：万元', '<w:jc w:val="right"/><w:ind w:left="1440" w:leftChars="100"/>'),
+    table([
+      [cell(para('序号')), cell(para('金额')), cell(para('数量'))],
+      [
+        cell(para('1')),
+        cell(para('68.94', '<w:jc w:val="right"/><w:ind w:left="1440" w:leftChars="100"/>')),
+        cell(para('100', '<w:jc w:val="right"/><w:ind w:left="1800"/>')),
+      ],
+    ], 'TableGrid'),
+    para('投标人代表签字：张三', '<w:jc w:val="right"/><w:ind w:left="192" w:firstLine="3948"/>'),
+    para('职务：经理 日期：2026年12月29日', '<w:jc w:val="right"/><w:ind w:left="3000" w:firstLine="3948" w:firstLineChars="1600"/>'),
+    para('投标人名称（公章）：易标测试科技有限公司', '<w:jc w:val="right"/><w:ind w:left="192" w:firstLine="3948"/>'),
+    para('以下为另一项承诺正文，用于分隔两组独立落款。'),
+    para('投标单位（盖章）：易标测试科技有限公司', '<w:jc w:val="right"/>'),
+    para('', '<w:jc w:val="right"/>'),
+    para('', '<w:jc w:val="right"/>'),
+    para('法定代表人（签字或盖章）：李四', '<w:jc w:val="right"/>'),
+    para('', '<w:jc w:val="right"/>'),
+    para('2026年12月29日', '<w:jc w:val="right"/>'),
+    para(''),
+    para('说明：'),
+    para(`1. ${longNoteLine}`),
+    para(`2. ${longNoteLine}`),
+    para(`3. ${longNoteLine}`),
+    para(`4. ${longNoteLine}`),
+    para(`5. ${longNoteLine}`),
+    para(`6. ${longNoteLine}`),
+    para(`7. ${longNoteLine}`),
+    sectPr(),
+  ].join(''));
+
+  const flowChapters = [
+    { id: 'c_cover', title: '投标文件', auto_fill: true, start_block: 0, end_block: 3, heading: false },
+    { id: 'c_sme', title: '第一节 中小企业声明函', auto_fill: true, start_block: 3, end_block: 11, heading: true },
+    { id: 'c_resp', title: '第二节 商务要求点对点应答表', auto_fill: true, start_block: 11, end_block: 33, heading: true },
+  ];
+  const flowHtml = [
+    '<section data-yb-business-chapter="c_cover" data-yb-business-level="1" data-yb-business-title="投标文件" data-yb-anchor-start="" data-yb-anchor-end="" data-yb-front-page="true" data-yb-cover-page="true" data-yb-export-template="false" data-yb-export-page-template="business"></section>',
+    '<section data-yb-export-template="false" data-yb-export-page-template="business"><h1 data-yb-outline-number="1">资格声明与商务应答</h1></section>',
+    '<section data-yb-business-chapter="c_sme" data-yb-business-level="2" data-yb-business-title="第一节 中小企业声明函" data-yb-anchor-start="" data-yb-anchor-end="" data-yb-export-template="false" data-yb-export-page-template="business"></section>',
+    '<section data-yb-business-chapter="c_resp" data-yb-business-level="2" data-yb-business-title="第二节 商务要求点对点应答表" data-yb-anchor-start="" data-yb-anchor-end="" data-yb-export-template="false" data-yb-export-page-template="business"></section>',
+  ].join('\n');
+
+  const rendered = await service.createRestrictedHtmlDocx(
+    flowHtml,
+    { ...defaultExportFormat, heading_level1_page_break_before: false },
+    {
+      copyAssets: true,
+      wholeDocument: true,
+      businessTemplate: { input: 'technical-plan/flow-and-cover-source.docx', chapters: flowChapters },
+    },
+  );
+  const docXml = new AdmZip(Buffer.from(rendered.bytes)).readAsText('word/document.xml');
+  assertWordStructure(docXml, '封面防插与签字注释流式排版');
+  const paragraphs = [...docXml.matchAll(/<w:p[ >][\s\S]*?<\/w:p>/g)].map((m) => m[0]);
+  const pText = (p) => [...p.matchAll(/<w:t(?: [^>]*)?>([^<]*)<\/w:t>/g)].map((m) => m[1]).join('');
+  const findP = (text) => paragraphs.find((p) => pText(p) === text);
+
+  // 封面不额外插“投标文件”标题，且封面首段保持正本（副本）、大纲级别为正文 9
+  assert.equal(pText(paragraphs[0]), '正本（副本）', '封面首段不得被额外插入“投标文件”顶下去');
+  assert.equal(findP('投标文件'), undefined, '封面 heading=false 时不得额外插入目录标题段');
+  assert.match(paragraphs[0], /<w:outlineLvl w:val="9" ?\/>/, '封面段落不写入大纲标题级别');
+
+  // 二级商务表单分页：父标题下首个二级表单不强行另起页，第二个独立二级表单自动段前分页
+  const smeTitle = findP('第一节 中小企业声明函');
+  const respTitle = findP('第二节 商务要求点对点应答表');
+  assert.ok(smeTitle && !smeTitle.includes('<w:pageBreakBefore />'), '父目录标题下的首个商务表单紧接父标题，不制造孤立父标题页');
+  assert.ok(respTitle && respTitle.includes('<w:pageBreakBefore />'), '同组后续二级商务表单独立起页，不挤在上页尾部');
+
+  // 右对齐签字栏清理过宽缩进，保留无害小 left；左对齐大缩进落款保持原缩进
+  const sig1 = findP('投标人代表签字：张三');
+  const sig2 = findP('职务：经理 日期：2026年12月29日');
+  const sig3 = findP('投标人名称（公章）：易标测试科技有限公司');
+  assert.ok(sig1 && !sig1.includes('firstLine="3948"') && sig1.includes('w:left="192"'), '右对齐签字栏应清掉 3948 过宽首行缩进并保留小边距 left=192');
+  assert.ok(sig2 && !sig2.includes('firstLine="3948"') && !sig2.includes('w:left="3000"') && !sig2.includes('firstLineChars="1600"'), '右对齐签字栏应一并清掉过宽 left 与 firstLineChars');
+  assert.ok(sig3 && !sig3.includes('firstLine="3948"'), '公章行清理过宽缩进后不再单字折行');
+
+  // 三行右对齐签字栏绑定同页
+  assert.ok(sig1.includes('<w:keepNext />') && sig1.includes('<w:keepLines />'));
+  assert.ok(sig2.includes('<w:keepNext />') && sig2.includes('<w:keepLines />'));
+  assert.ok(!sig3.includes('<w:keepNext />') && sig3.includes('<w:keepLines />'), '签字块末行不加 keepNext');
+
+  // 含 2 个盖章空行的右对齐落款整块绑定
+  const stampIdx = paragraphs.findIndex((p) => pText(p) === '投标单位（盖章）：易标测试科技有限公司');
+  assert.ok(stampIdx >= 0);
+  for (let offset = 0; offset < 5; offset += 1) {
+    assert.ok(paragraphs[stampIdx + offset].includes('<w:keepNext />') && paragraphs[stampIdx + offset].includes('<w:keepLines />'), `含空行落款第 ${offset} 段应与下段同页`);
+  }
+  assert.ok(!paragraphs[stampIdx + 5].includes('<w:keepNext />') && paragraphs[stampIdx + 5].includes('<w:keepLines />'), '含空行落款末行（日期）不加 keepNext');
+
+  // 左对齐大缩进落款保留原缩进且绑定同页
+  const smeCompany = findP('企业名称：易标测试科技有限公司');
+  const smeDate = findP('日期：2026年12月29日');
+  assert.ok(smeCompany && smeCompany.includes('w:firstLine="5040"'), '左对齐大缩进落款必须保留其视觉右移缩进');
+  assert.ok(smeCompany.includes('<w:keepNext />') && smeCompany.includes('<w:keepLines />'));
+  assert.ok(smeDate && !smeDate.includes('<w:keepNext />') && smeDate.includes('<w:keepLines />'));
+
+  // 短注释块（4 段）绑定同页
+  const noteHead = findP('注：');
+  const note1 = findP('1. 标的名称按采购文件填写。');
+  const note2 = findP('2. 从业人员填报上一年度数据。');
+  const note3 = findP('3. 虚假声明承担法律责任。');
+  assert.ok(noteHead && noteHead.includes('<w:keepNext />') && noteHead.includes('<w:keepLines />'));
+  assert.ok(note1 && note1.includes('<w:keepNext />') && note1.includes('<w:keepLines />'));
+  assert.ok(note2 && note2.includes('<w:keepNext />') && note2.includes('<w:keepLines />'));
+  assert.ok(note3 && !note3.includes('<w:keepNext />') && note3.includes('<w:keepLines />'), '短注释末条不加 keepNext');
+
+  // 超长说明块（8 段 > 6 且 > 400 字）不绑定 keepNext
+  const longHead = findP('说明：');
+  assert.ok(longHead && !longHead.includes('<w:keepNext />'), '超长说明块不得强行绑定同页');
+
+  // 顶层右对齐段落存在 leftChars=100（1 字符）时优先按 chars 判断不误删，表格内右对齐数字格缩进完全保留
+  const unitLine = findP('单位：万元');
+  assert.ok(unitLine && unitLine.includes('w:left="1440"') && unitLine.includes('w:leftChars="100"'), '顶层段落有 leftChars=100 生效时不得按旧 twips 误删缩进');
+  const amtCell = findP('68.94');
+  const qtyCell = findP('100');
+  assert.ok(amtCell && amtCell.includes('w:left="1440"') && amtCell.includes('w:leftChars="100"'), '表格单元格右对齐数字的 left/leftChars 必须原样保留');
+  assert.ok(qtyCell && qtyCell.includes('w:left="1800"'), '表格单元格右对齐数字的纯 twips 缩进也不得被顶层清理逻辑误改');
+
+  // 3. 抽章标题精确匹配严格高于去空格匹配：前文有同级标题“AB 12”、后文有“AB12”时，按“AB12”必须抽出后一章正文
+  samples.buildDocx(planDir, 'exact-vs-compact-title.docx', [
+    para('AB 12', '<w:pStyle w:val="1"/>'),
+    para('错章正文内容'),
+    para('AB12', '<w:pStyle w:val="1"/>'),
+    para('目标正文内容'),
+    sectPr(),
+  ].join(''));
+  await service.runJob({
+    action: 'extract-chapters',
+    request: {
+      sources: ['technical-plan/exact-vs-compact-title.docx'],
+      output: 'technical-plan/exact-vs-compact-out.docx',
+      chapters: [{ id: 't_ab12', title: 'AB12', sourceTitle: 'AB12', auto_fill: true }],
+    },
+    timeoutMs: 60000,
+  });
+  const exactOutXml = documentXml('technical-plan/exact-vs-compact-out.docx');
+  assert.match(exactOutXml, /目标正文内容/, '精确标题 AB12 必须优先于前文带空格的 AB 12 被抽出');
+  assert.doesNotMatch(exactOutXml, /错章正文内容/, '不得因去空格同分误抽前文 AB 12 章节');
 });

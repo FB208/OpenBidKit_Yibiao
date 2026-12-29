@@ -312,7 +312,7 @@ static class RestrictedHtmlDocumentRenderer
                             NextAnchorId),
                         OutlineNumberText(outlineNumber, format, level),
                         !useTemplate || front ? null : title => ApplyHeadingLook(title, format, level, firstLineTwips: -1),
-                        withTitle: true,
+                        withTitle: !coverPage,
                         trimTrailingBlank: true,
                         removeHeadingNumbers: unifyNumber,
                         autoInsertTitleIfUnmatched: true,
@@ -328,10 +328,9 @@ static class RestrictedHtmlDocumentRenderer
                     // 商务生成模板（attach 附在叶子后、body 作为只有标题章节的正文）随所挂叶子的页面组，可以位于技术方案中间。
                     var generated = range.GetAttribute("data-yb-generated");
                     if (!businessPage && generated is null) throw new InvalidOperationException("商务模版章节必须位于 business 页面范围");
-                    // 组首或父目录标题之后的章节去掉开头分页；相邻章节之间保留模版自带的分页。
-                    // attach 另起一页，body 紧接所挂章节；商务生成模板之后的章节、前章末尾原带分页符的章节，以及开启一级标题另起页时的一级章节，章首另起一页。
-                    // 所有导出章节统一去掉章末预留空段，避免填完内容后空行溢到下一页撑出空白页。
-                    // 标题段外观跟随模板样式范围（data-yb-export-template）；封面等前置页和无标题正文始终保持模版原样。
+                    // 组首或父目录标题之后的章节去掉开头分页；同组内每份独立提取的商务表单（无论目录层级）均统一按段前分页独立起页。
+                    // attach 另起一页，body 紧接所挂章节；所有导出章节统一去掉章末预留空段，避免填完内容后空行溢到下一页撑出空白页。
+                    // 标题段外观跟随模板样式范围（data-yb-export-template）；封面等前置页和无标题正文始终保持模版原样且不额外插标题。
                     // 商务章节编号由 data-yb-outline-number 控制：非空时去掉原模板标题编号并按导出模板前插统一编号，为空时保留原模板标题编号。
                     var level = int.TryParse(range.GetAttribute("data-yb-business-level"), out var parsedLevel) ? parsedLevel : 1;
                     var front = range.GetAttribute("data-yb-front-page") == "true";
@@ -342,7 +341,7 @@ static class RestrictedHtmlDocumentRenderer
                     {
                         "attach" => pageElements.Count > 0,
                         "body" => false,
-                        _ => afterChapter && (pendingPageBreak || afterGenerated || (level == 1 && level1PageBreak)),
+                        _ => afterChapter,
                     };
                     pageElements.AddRange(merger!.ImportChapter(
                         chapterId,
@@ -357,7 +356,7 @@ static class RestrictedHtmlDocumentRenderer
                             NextAnchorId),
                         OutlineNumberText(outlineNumber, format, level),
                         !useTemplate || front || generated == "body" ? null : title => ApplyHeadingLook(title, format, level, firstLineTwips: -1),
-                        withTitle: generated != "body",
+                        withTitle: generated != "body" && !coverPage,
                         trimTrailingBlank: true,
                         removeHeadingNumbers: unifyNumber));
                     afterChapter = true;

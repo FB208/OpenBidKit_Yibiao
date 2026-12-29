@@ -455,6 +455,7 @@ static class ExtractChaptersAction
         paragraph.AppendChild(new Wp.Run(new Wp.Break { Type = Wp.BreakValues.Page }));
     }
 
+    /// <summary>计算段落与目标标题的匹配分（精确匹配严格高于去空格匹配，兼顾中文拉宽字距插空格写法如“投 标 文 件”）。</summary>
     internal static int ScoreTitle(string title, BlockInfo block)
     {
         var expected = WordWorkspace.Normalize(title);
@@ -466,16 +467,35 @@ static class ExtractChaptersAction
             return 0;
         }
 
+        var expectedCompact = Regex.Replace(expected, @"\s+", "");
+        var expectedCoreCompact = Regex.Replace(expectedCore, @"\s+", "");
+        var actualCompact = Regex.Replace(actual, @"\s+", "");
+        var actualCoreCompact = Regex.Replace(actualCore, @"\s+", "");
+
         var score = 0;
         if (actual == expected || actualCore == expected || actual == expectedCore || actualCore == expectedCore)
         {
             score = 100;
         }
+        else if (actualCompact == expectedCompact
+            || (expectedCoreCompact.Length > 0 && (actualCompact == expectedCoreCompact || actualCoreCompact == expectedCoreCompact))
+            || (actualCoreCompact.Length > 0 && actualCoreCompact == expectedCompact))
+        {
+            score = 95;
+        }
         else if (expectedCore.Length >= 4 && actualCore.Contains(expectedCore, StringComparison.Ordinal))
         {
             score = 70;
         }
+        else if (expectedCoreCompact.Length >= 4 && actualCoreCompact.Contains(expectedCoreCompact, StringComparison.Ordinal))
+        {
+            score = 68;
+        }
         else if (actualCore.Length >= 4 && expectedCore.Contains(actualCore, StringComparison.Ordinal))
+        {
+            score = 62;
+        }
+        else if (actualCoreCompact.Length >= 4 && expectedCoreCompact.Contains(actualCoreCompact, StringComparison.Ordinal))
         {
             score = 60;
         }

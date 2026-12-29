@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.RegularExpressions;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
@@ -180,7 +181,7 @@ sealed class BusinessTemplateMerger : IDisposable
         RemoveFormatText(container, removeHeadingNumbers);
         TemplateRepeats.RemoveIdle(container);
         bool? effectiveHeading = chapter.Heading;
-        if (autoInsertTitleIfUnmatched)
+        if (withTitle && autoInsertTitleIfUnmatched)
         {
             var hasMatchedTitle = container.Elements<Wp.Paragraph>()
                 .Where(paragraph => WordWorkspace.Normalize(paragraph.InnerText ?? "").Length > 0)
@@ -189,7 +190,7 @@ sealed class BusinessTemplateMerger : IDisposable
                 .Any(score => score >= TitleMatchScore);
             effectiveHeading = hasMatchedTitle ? null : false;
         }
-        var heading = TakeHeading(container, effectiveHeading, title);
+        var heading = TakeHeading(container, effectiveHeading, title, allowInsert: withTitle);
         UnwrapFieldControls(container);
         RemoveUnsupported(container, title, keepTopParagraphSections: _preserveInternalSections && buildInternalSection is not null);
         ResolveThemeFonts(container);
@@ -211,6 +212,7 @@ sealed class BusinessTemplateMerger : IDisposable
         if (stripLeadingPageBreak || startOnNewPage) StripLeadingPageBreak(container);
         if (startOnNewPage) StartOnNewPage(container);
         hadTrailingPageBreak = trimTrailingBlank && TrimTrailingBlank(container);
+        if (!_preserveInternalSections) NormalizeBusinessParagraphFlow(container);
         var titleParagraph = MarkOutlineLevel(container, title, level, withTitle ? heading : null, withTitle);
         PrependNumber(titleParagraph, numberText);
         if (titleParagraph is not null) styleTitle?.Invoke(titleParagraph);
@@ -630,16 +632,17 @@ sealed class BusinessTemplateMerger : IDisposable
     }
 
     /// <summary>
-    /// 模版提取时确定的标题段（见 TemplateHeadings）：有标题书签时取书签所在段并删去书签；记为没有标题段时在章首插入一段目录标题
-    /// （居中加粗，段落样式随后按模版默认样式补齐；章首只承载分页的空段之后插入，段前分页移到新标题段）。老模版返回 null，按目录标题查找。
+    /// 模版提取时确定的标题段（见 TemplateHeadings）：有标题书签时取书签所在段并删去书签；allowInsert 为 false（如封面或无标题正文）时只清书签不插入标题；
+    /// 记为没有标题段且允许插入时，在章首插入一段目录标题（居中加粗，段落样式随后按模版默认样式补齐；章首只承载分页的空段之后插入，段前分页移到新标题段）。老模版返回 null，按目录标题查找。
     /// </summary>
-    static Wp.Paragraph? TakeHeading(Wp.Body container, bool? heading, string title)
+    static Wp.Paragraph? TakeHeading(Wp.Body container, bool? heading, string title, bool allowInsert = true)
     {
         var starts = container.Descendants<Wp.BookmarkStart>()
             .Where(item => item.Name?.Value?.StartsWith(TemplateHeadings.BookmarkPrefix, StringComparison.Ordinal) == true)
             .ToList();
         var found = starts.Select(start => start.Ancestors<Wp.Paragraph>().FirstOrDefault()).FirstOrDefault(item => item is not null);
         WordStructure.RemoveBookmarks(starts);
+        if (!allowInsert) return null;
         if (heading != false) return found is not null && ReferenceEquals(found.Parent, container) ? found : null;
 
         var paragraph = new Wp.Paragraph(
@@ -656,6 +659,151 @@ sealed class BusinessTemplateMerger : IDisposable
             paragraph.ParagraphProperties!.PageBreakBefore = new Wp.PageBreakBefore();
         }
         return paragraph;
+    }
+
+    // 常见表单尾部通用注释/说明引导前缀（纯结构标识）。
+    static readonly Regex NoteLeadPattern = new(
+        @"^\s*(注|备注|说明|填报要求|注意事项)\s*[：:]",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    /// <summary>
+    /// 修正商务模版段落流式排版（纯格式规则，仅作用于章内顶层段落，不改表格单元格）：
+    /// 1. 清理顶层右对齐段落上过大的首行/左缩进（按 OOXML 字符缩进优先），避免可用行宽被腰斩导致单字折行；
+    /// 2. 将连续 2～6 段短右置落款（含段间 1～2 行盖章留白）绑定为不可拆分块（keepNext + keepLines）；
+    /// 3. 将连续 2～6 段且总长不超过 400 字的短注释/说明块绑定为不可拆分块，防止最后几条掉成孤页。
+    /// </summary>
+    static void NormalizeBusinessParagraphFlow(Wp.Body container)
+    {
+        foreach (var paragraph in container.Elements<Wp.Paragraph>())
+        {
+            if (paragraph.ParagraphProperties?.Justification?.Val?.Value != Wp.JustificationValues.Right) continue;
+            var indent = paragraph.ParagraphProperties.Indentation;
+            if (indent is null) continue;
+            if (ExceedsIndent(indent.FirstLine?.Value, indent.FirstLineChars, 1000, 400))
+            {
+                indent.FirstLine = null;
+                indent.FirstLineChars = null;
+            }
+            if (ExceedsIndent(indent.Left?.Value, indent.LeftChars, 1000, 400))
+            {
+                indent.Left = null;
+                indent.LeftChars = null;
+            }
+            if (ExceedsIndent(indent.Start?.Value, indent.StartCharacters, 1000, 400))
+            {
+                indent.Start = null;
+                indent.StartCharacters = null;
+            }
+            if (!indent.HasAttributes) WordStructure.Remove(indent);
+        }
+
+        var children = container.ChildElements.ToList();
+        for (var i = 0; i < children.Count; i += 1)
+        {
+            if (children[i] is not Wp.Paragraph first || !IsShortRightParagraph(first, checkPageBreakBefore: false)) continue;
+            var run = new List<Wp.Paragraph> { first };
+            var nonEmptyCount = 1;
+            var lastMatched = i;
+            var blanks = new List<Wp.Paragraph>();
+            var j = i + 1;
+            while (j < children.Count && children[j] is Wp.Paragraph next && !HasExplicitBreak(next, checkPageBreakBefore: true))
+            {
+                var nextText = WordWorkspace.Normalize(next.InnerText ?? "");
+                if (nextText.Length == 0 && !HasVisualMedia(next))
+                {
+                    if (blanks.Count >= 2) break;
+                    blanks.Add(next);
+                    j += 1;
+                    continue;
+                }
+                if (!IsShortRightParagraph(next, checkPageBreakBefore: true)) break;
+                run.AddRange(blanks);
+                blanks.Clear();
+                run.Add(next);
+                nonEmptyCount += 1;
+                lastMatched = j;
+                j += 1;
+            }
+            if (nonEmptyCount is >= 2 and <= 6) ApplyKeepTogether(run);
+            i = lastMatched;
+        }
+
+        for (var i = 0; i < children.Count; i += 1)
+        {
+            if (children[i] is not Wp.Paragraph first || HasExplicitBreak(first, checkPageBreakBefore: false)) continue;
+            if (first.ParagraphProperties?.Justification?.Val?.Value == Wp.JustificationValues.Center) continue;
+            var firstText = WordWorkspace.Normalize(first.InnerText ?? "");
+            if (firstText.Length == 0 || !NoteLeadPattern.IsMatch(firstText)) continue;
+            var run = new List<Wp.Paragraph> { first };
+            var totalChars = firstText.Length;
+            var j = i + 1;
+            while (j < children.Count && children[j] is Wp.Paragraph next && !HasExplicitBreak(next, checkPageBreakBefore: true))
+            {
+                if (HasVisualMedia(next)) break;
+                var nextText = WordWorkspace.Normalize(next.InnerText ?? "");
+                if (nextText.Length == 0) break;
+                if (IsRightPositioned(next) || next.ParagraphProperties?.Justification?.Val?.Value == Wp.JustificationValues.Center) break;
+                run.Add(next);
+                totalChars += nextText.Length;
+                j += 1;
+            }
+            if (run.Count is >= 2 and <= 6 && totalChars <= 400) ApplyKeepTogether(run);
+            i = j - 1;
+        }
+    }
+
+    static int ParseTwips(string? value) =>
+        int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) ? parsed : 0;
+
+    /// <summary>按 OOXML 优先级判断缩进是否超过阈值：存在字符缩进时以字符缩进为准，否则按 twips 判定。</summary>
+    static bool ExceedsIndent(string? twips, Int32Value? chars, int twipsLimit, int charsLimit) =>
+        chars?.Value is int charValue ? charValue > charsLimit : ParseTwips(twips) > twipsLimit;
+
+    static bool HasVisualMedia(Wp.Paragraph paragraph) =>
+        paragraph.Descendants().Any(item => item is Wp.Drawing or Wp.Picture or Wp.EmbeddedObject);
+
+    static bool HasExplicitBreak(Wp.Paragraph paragraph, bool checkPageBreakBefore)
+    {
+        if (paragraph.ParagraphProperties?.SectionProperties is not null) return true;
+        if (checkPageBreakBefore
+            && paragraph.ParagraphProperties?.PageBreakBefore is { } pageBreakBefore
+            && (pageBreakBefore.Val is null || pageBreakBefore.Val.Value))
+        {
+            return true;
+        }
+        return paragraph.Descendants<Wp.Break>().Any(item => item.Type?.Value == Wp.BreakValues.Page);
+    }
+
+    /// <summary>纯排版判断段落是否居右（显式右对齐或靠较大左缩进/首行缩进推至页面右侧）。</summary>
+    static bool IsRightPositioned(Wp.Paragraph paragraph)
+    {
+        var properties = paragraph.ParagraphProperties;
+        if (properties is null) return false;
+        if (properties.Justification?.Val?.Value == Wp.JustificationValues.Right) return true;
+        var indent = properties.Indentation;
+        if (indent is null) return false;
+        return ExceedsIndent(indent.Left?.Value, indent.LeftChars, 2499, 1199)
+            || ExceedsIndent(indent.Start?.Value, indent.StartCharacters, 2499, 1199)
+            || ExceedsIndent(indent.FirstLine?.Value, indent.FirstLineChars, 2499, 1199);
+    }
+
+    static bool IsShortRightParagraph(Wp.Paragraph paragraph, bool checkPageBreakBefore)
+    {
+        if (HasExplicitBreak(paragraph, checkPageBreakBefore)) return false;
+        if (!IsRightPositioned(paragraph)) return false;
+        var text = WordWorkspace.Normalize(paragraph.InnerText ?? "");
+        return text.Length is > 0 and <= 80;
+    }
+
+    /// <summary>将连续段落绑定在同一页：全部启用段中不分页，除末段外全部启用与下段同页。</summary>
+    static void ApplyKeepTogether(IReadOnlyList<Wp.Paragraph> paragraphs)
+    {
+        for (var i = 0; i < paragraphs.Count; i += 1)
+        {
+            var properties = paragraphs[i].ParagraphProperties ??= new Wp.ParagraphProperties();
+            properties.KeepLines = new Wp.KeepLines();
+            if (i < paragraphs.Count - 1) properties.KeepNext = new Wp.KeepNext();
+        }
     }
 
     // 标题开头已有的通用编号：第×章/节/部分/篇、一、、1. / 1、/ 1.1、（一）/（1）。
