@@ -1,36 +1,36 @@
 {
-  "version": "v2.36.4",
-  "name": "v2.36.4",
-  "body": "## 更新内容\n\n- macos打包增加重试机制 (150e7976)\n- 修复新正文框架缓存比例低的问题 (e2d1e01a)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.36.3...v2.36.4\n",
-  "released_at": "2026-12-24T08:56:59+08:00",
+  "version": "v2.37.1",
+  "name": "v2.37.1",
+  "body": "## 更新内容\n\n- 修改默认配图类型，提高svg生成速度 (da68838e)\n- 优化正文阶段生成速度与token消耗，补齐JSON输出校验并修复商务清单扩行回填 (13f981c6)\n- 解除agent并发限制，优化专项指南执行顺序 (5571888a)\n- 修复多处签字栏溢出成孤页 (4ddb5895)\n- 纸张类配置应用于全局 (297d68e6)\n- 修复强行引入插槽导致丟字问题 (7ab53e03)\n- 带空格的插槽前缀被吞掉的问题 (4717b644)\n- 移除历史遗留的正则扫描器，改用agent语义理解 (3a04e3a2)\n- 修复封面、目录在软件内带编号，但导出后无变化，导致整体序号错位的问题 (d2ec9de1)\n- 全流程框架梳理，商务模板提取和挖槽拆分，让专项指南指导挖槽 (bc68b06b)\n- 又要到饭了 (c6ea377b)\n- 又要到饭了 (32db7e4d)\n- chore: update star history [skip ci] (296e80b0)\n- 开标一览表和开标分项一览表优化 (23d5540a)\n- 修复新架构和旧提示词不兼容问题，优化商务模板质量 (f65fef33)\n- 修复目录预览移除纸张的问题 (31ff0aa9)\n- 支持商务模板专项指南与选填留空，新增节能环保清单并修复表格文字裁切 (a61eaafc)\n- 修复插件下载失败导致程序崩溃问题 (939c388a)\n- 修复pdf转word中0xFFFF非法字符问题 (b8fcefe8)\n- 修复公告只有图片时，加载慢就不现实的问题 (d8bcb0ed)\n- 恢复github打包流程 (3140e4f1)\n- 导出标书前去除无意义空行和分页 (7e39e85a)\n- 仅填充文件的章节类型，填充优化 (51b976d5)\n- 新增开标一览表与开标分项一览表专项分类支持，打通标段包号透传与十进制精确计价联动 (7b607287)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.36.4...v2.37.1\n",
+  "released_at": "2026-12-30T14:30:26+08:00",
   "files": [
     {
-      "name": "Yibiao-2.36.4-mac-arm64.dmg",
-      "size": 315077721
+      "name": "Yibiao-2.37.1-mac-arm64.dmg",
+      "size": null
     },
     {
-      "name": "Yibiao-2.36.4-mac-arm64.zip",
-      "size": 303858643
+      "name": "Yibiao-2.37.1-mac-arm64.zip",
+      "size": null
     },
     {
-      "name": "Yibiao-2.36.4-mac-x64.dmg",
-      "size": 327679331
+      "name": "Yibiao-2.37.1-mac-x64.dmg",
+      "size": null
     },
     {
-      "name": "Yibiao-2.36.4-mac-x64.zip",
-      "size": 316269173
+      "name": "Yibiao-2.37.1-mac-x64.zip",
+      "size": null
     },
     {
-      "name": "Yibiao-2.36.4-win-x64.exe",
-      "size": 253360354
+      "name": "Yibiao-2.37.1-win-x64.exe",
+      "size": null
     },
     {
-      "name": "Yibiao-2.36.4-win-x64.msi",
-      "size": 271732666
+      "name": "Yibiao-2.37.1-win-x64.msi",
+      "size": null
     },
     {
-      "name": "Yibiao-2.36.4-win-x64.zip",
-      "size": 340757699
+      "name": "Yibiao-2.37.1-win-x64.zip",
+      "size": null
     }
   ]
 }
