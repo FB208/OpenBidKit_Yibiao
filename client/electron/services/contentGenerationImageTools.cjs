@@ -79,6 +79,7 @@ function readSectionImages(workspaceDir, section, generations) {
       fit: node.attr('data-yb-fit') || '',
       layout, table: table[0], image_text_left: layout === 'imageText' && node.closest('td').prevAll('td').length === 0,
       location: image[0].sourceCodeLocation,
+      figure_location: figure.sourceCodeLocation,
     };
   });
   if ($('img').length !== images.length) throw new Error(`小节 ${section.id} 存在 figure 之外的图片，请先修复正文结构`);
@@ -97,6 +98,20 @@ function imageReferenceEdit(html, image, assetRef) {
   const closing = tag.search(/\s*\/?>$/);
   if (closing < 0) throw new Error(`无法定位图片标签结尾：${image.image_id}`);
   const offset = location.startTag.startOffset + closing;
+  return { start: offset, end: offset, newText: ` ${text}` };
+}
+
+// 为 SVG/HTML 图框补齐或修正 data-yb-fit 属性，确保导出 Word 时按真实比例等比容纳而不触发居中裁切。
+function figureFitEdit(html, image, fitValue) {
+  const startTag = image.figure_location?.startTag;
+  if (!startTag) throw new Error(`无法定位 figure 原始标签：${image.image_id}`);
+  const attribute = image.figure_location.attrs?.['data-yb-fit'] || startTag.attrs?.['data-yb-fit'];
+  const text = `data-yb-fit="${fitValue}"`;
+  if (attribute) return { start: attribute.startOffset, end: attribute.endOffset, newText: text };
+  const tag = html.slice(startTag.startOffset, startTag.endOffset);
+  const closing = tag.search(/\s*>$/);
+  if (closing < 0) throw new Error(`无法定位 figure 标签结尾：${image.image_id}`);
+  const offset = startTag.startOffset + closing;
   return { start: offset, end: offset, newText: ` ${text}` };
 }
 
@@ -390,9 +405,15 @@ function createContentGenerationImageTools({
           const asset = resolveImageWorkspaceFile(workspaceDir, item.asset_ref);
           if (!fs.existsSync(asset) || !fs.statSync(asset).isFile()) throw new Error(`图片文件不存在：${item.asset_ref}`);
           if (!/\.(?:png|jpe?g|webp|gif|bmp)$/i.test(item.asset_ref)) throw new Error('回填必须使用图片资源，不能使用绘图源码');
-          if (image.asset_ref === item.asset_ref) continue;
-          if (image.asset_ref !== item.previous_asset_ref) throw new Error(`图片引用已变化，请刷新清单：${item.image_id}`);
-          edits.push(imageReferenceEdit(html, image, item.asset_ref));
+          if (image.asset_ref !== item.asset_ref && image.asset_ref !== item.previous_asset_ref) {
+            throw new Error(`图片引用已变化，请刷新清单：${item.image_id}`);
+          }
+          if ((image.generation === 'svgImage' || image.generation === 'htmlImage') && image.fit !== 'contain') {
+            edits.push(figureFitEdit(html, image, 'contain'));
+          }
+          if (image.asset_ref !== item.asset_ref) {
+            edits.push(imageReferenceEdit(html, image, item.asset_ref));
+          }
         }
         if (edits.length) {
           const edited = applyRangeEdits(html, edits);
@@ -809,7 +830,7 @@ function createContentGenerationImageTools({
           const { images } = readSectionImages(workspaceDir, targets.get(id), generations);
           parsed.push(...images);
           // 小节 ID 和文件已由分组给出，布局等统计信息汇总到 summary。
-          return { section_id: id, status: 'success', images: images.map(({ location, section_id, file, layout, table, image_text_left, ...image }) => image) };
+          return { section_id: id, status: 'success', images: images.map(({ location, figure_location, section_id, file, layout, table, image_text_left, ...image }) => image) };
         } catch (error) { return { section_id: id, status: 'error', error: error.message }; }
       });
       report('image-list', '图片清单检查完成', results.map(result => ({ id: result.section_id, status: result.status })), { unit: '节', done: true });

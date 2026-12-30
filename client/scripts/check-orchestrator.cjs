@@ -2610,6 +2610,58 @@ async function testJsonSkeletonsAndStrictValidators() {
     assert.equal(appendixDefaultExec.stages[0].prompt.includes('svg_mode="diagram"'), false, '默认开启 AI 与 HTML 时工程附表不应再出现 svg_mode="diagram"');
     assert.equal(appendixDefaultExec.stages[0].prompt.includes('relation-dagre-flow-lr-compact-card'), false, '主 Agent 提示词不应包含内部 AntV 模板代码名');
     assert.equal(appendixDefaultExec.stages[0].prompt.includes('紧前紧后连线关系'), true, '工程附表配图要求应写明紧前紧后连线关系传给下游子模型');
+
+    // 9k. SVG/HTML 配图回填时自动补齐或修正 data-yb-fit="contain"，防止紧致比例图片在 Word 导出时被默认 cover 裁边。
+    const { createContentGenerationImageTools } = require('../electron/services/contentGenerationImageTools.cjs');
+    const fitTestRoot = path.join(tplCheckRoot, 'fit-lock');
+    fs.mkdirSync(path.join(fitTestRoot, '正文'), { recursive: true });
+    fs.mkdirSync(path.join(fitTestRoot, '图片'), { recursive: true });
+    fs.mkdirSync(path.join(fitTestRoot, '任务'), { recursive: true });
+    fs.writeFileSync(path.join(fitTestRoot, '图片/top.png'), Buffer.from('png'));
+    fs.writeFileSync(path.join(fitTestRoot, '图片/gantt.png'), Buffer.from('png'));
+    fs.writeFileSync(path.join(fitTestRoot, '图片/photo.png'), Buffer.from('png'));
+    const fitSectionFile = '正文/sec1.html';
+    fs.writeFileSync(path.join(fitTestRoot, fitSectionFile), [
+      '<figure id="f_svg" data-yb-generation="svgImage" data-yb-size="wide">',
+      '  <template data-yb-role="prompt">网络拓扑图</template>',
+      '  <img alt="网络拓扑图">',
+      '  <figcaption>网络拓扑图</figcaption>',
+      '</figure>',
+      '<figure id="f_html" data-yb-generation="htmlImage" data-yb-size="wide" data-yb-fit="cover">',
+      '  <template data-yb-role="prompt">进度甘特图</template>',
+      '  <img alt="进度甘特图">',
+      '  <figcaption>进度甘特图</figcaption>',
+      '</figure>',
+      '<figure id="f_ai" data-yb-generation="aiImage" data-yb-size="wide" data-yb-fit="cover">',
+      '  <template data-yb-role="prompt">机房实景</template>',
+      '  <img alt="机房实景">',
+      '  <figcaption>机房实景</figcaption>',
+      '</figure>',
+    ].join('\n'), 'utf8');
+    fs.writeFileSync(path.join(fitTestRoot, '任务/图片回填.json'), JSON.stringify({
+      images: [
+        { image_id: 'sec1/f_svg', asset_ref: '图片/top.png', previous_asset_ref: '' },
+        { image_id: 'sec1/f_html', asset_ref: '图片/gantt.png', previous_asset_ref: '' },
+        { image_id: 'sec1/f_ai', asset_ref: '图片/photo.png', previous_asset_ref: '' },
+      ],
+    }), 'utf8');
+    const mockType = {
+      Object: (props) => ({ type: 'object', properties: props }),
+      Optional: (inner) => inner,
+      Array: (inner) => ({ type: 'array', items: inner }),
+      String: () => ({ type: 'string' }),
+      Boolean: () => ({ type: 'boolean' }),
+    };
+    const imgTools = createContentGenerationImageTools({
+      imageKinds: ['ai', 'html', 'svg'],
+      sections: [{ id: 'sec1', file: fitSectionFile }],
+    }, { Type: mockType, workspaceDir: fitTestRoot });
+    const applyTool = imgTools.find(t => t.name === 'apply-section-images');
+    await applyTool.execute('call_fit', {});
+    const updatedHtml = fs.readFileSync(path.join(fitTestRoot, fitSectionFile), 'utf8');
+    assert.equal(updatedHtml.includes('id="f_svg" data-yb-generation="svgImage" data-yb-size="wide" data-yb-fit="contain"'), true, '缺省 data-yb-fit 的 svgImage 回填后应自动补入 contain');
+    assert.equal(updatedHtml.includes('id="f_html" data-yb-generation="htmlImage" data-yb-size="wide" data-yb-fit="contain"'), true, '误写 cover 的 htmlImage 回填后应修正为 contain');
+    assert.equal(updatedHtml.includes('id="f_ai" data-yb-generation="aiImage" data-yb-size="wide" data-yb-fit="cover"'), true, 'aiImage 的 cover 保持原样不变');
   } finally {
     fs.rmSync(tplCheckRoot, { recursive: true, force: true });
   }
