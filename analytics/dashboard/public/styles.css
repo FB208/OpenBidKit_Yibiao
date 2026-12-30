@@ -1250,6 +1250,16 @@ button:disabled {
   border-radius: 12px;
 }
 
+.resource-form.ad-form {
+  grid-template-columns: 170px minmax(0, 1fr) minmax(0, 1fr);
+  align-items: start;
+}
+
+.resource-form.ad-form .resource-image-editor {
+  grid-row: span 2;
+  min-width: 0;
+}
+
 .resource-image-editor {
   display: grid;
   grid-row: span 4;
@@ -1908,6 +1918,7 @@ code {
   .filter-row,
   .notice-form,
   .resource-form,
+  .resource-form.ad-form,
   .plugin-form {
     grid-template-columns: 1fr;
   }
@@ -1939,11 +1950,13 @@ code {
   }
 
   .resource-image-editor,
+  .resource-form.ad-form .resource-image-editor,
   .resource-field-wide,
   .resource-actions,
   .plugin-field-wide,
   .plugin-actions {
     grid-column: auto;
+    grid-row: auto;
   }
 
   /* P1：只对表单操作区按钮应用全宽，排除表格/分页/顶栏/导航等控件按钮 */
