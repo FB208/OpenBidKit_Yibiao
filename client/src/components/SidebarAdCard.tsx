@@ -66,7 +66,12 @@ function SidebarAdCard({ collapsed }: SidebarAdCardProps) {
 
   if (collapsed || dismissed || !ads.length) return null;
 
-  const ad = ads[index % ads.length];
+  const activeIndex = index % ads.length;
+  const ad = ads[activeIndex];
+
+  // 手动切换广告条目。
+  const showPrevAd = () => setIndex((value) => (value - 1 + ads.length) % ads.length);
+  const showNextAd = () => setIndex((value) => (value + 1) % ads.length);
 
   const openAd = () => {
     trackAdClick(ad.id);
@@ -87,11 +92,40 @@ function SidebarAdCard({ collapsed }: SidebarAdCardProps) {
         <img key={ad.id} src={ad.imageUrl} alt="" />
       </button>
       {ads.length > 1 ? (
-        <div className="sidebar-ad-dots" aria-hidden="true">
-          {ads.map((item, dotIndex) => (
-            <span key={item.id} className={dotIndex === index % ads.length ? 'is-active' : ''} />
-          ))}
-        </div>
+        <>
+          <button
+            type="button"
+            className="sidebar-ad-nav sidebar-ad-nav--prev"
+            onClick={showPrevAd}
+            aria-label="上一条广告"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
+              <path d="M15 6l-6 6 6 6" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className="sidebar-ad-nav sidebar-ad-nav--next"
+            onClick={showNextAd}
+            aria-label="下一条广告"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
+              <path d="M9 6l6 6-6 6" />
+            </svg>
+          </button>
+          <div className="sidebar-ad-dots">
+            {ads.map((item, dotIndex) => (
+              <button
+                key={item.id}
+                type="button"
+                className={`sidebar-ad-dot${dotIndex === activeIndex ? ' is-active' : ''}`}
+                onClick={() => setIndex(dotIndex)}
+                aria-label={`切换到第 ${dotIndex + 1} 条广告`}
+                aria-pressed={dotIndex === activeIndex}
+              />
+            ))}
+          </div>
+        </>
       ) : null}
       <button
         type="button"

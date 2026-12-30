@@ -493,25 +493,82 @@
 .sidebar-ad-dots {
   position: absolute;
   right: 0;
-  bottom: 8px;
+  bottom: 4px;
   left: 0;
   display: flex;
   justify-content: center;
-  gap: 5px;
+  gap: 2px;
   pointer-events: none;
 }
 
-.sidebar-ad-dots span {
-  width: 6px;
-  height: 6px;
+.sidebar-ad-dot {
+  width: 10px;
+  height: 14px;
+  padding: 4px 2px;
   background: rgba(36, 48, 72, 0.22);
+  background-clip: content-box;
+  border: 0;
   border-radius: var(--yb-radius-pill);
+  cursor: pointer;
+  pointer-events: auto;
   transition: width var(--yb-duration-fast) ease, background var(--yb-duration-fast) ease;
 }
 
-.sidebar-ad-dots span.is-active {
-  width: 14px;
+.sidebar-ad-dot:hover {
+  background: rgba(36, 48, 72, 0.45);
+  background-clip: content-box;
+}
+
+.sidebar-ad-dot.is-active {
+  width: 18px;
   background: var(--yb-primary);
+  background-clip: content-box;
+}
+
+.sidebar-ad-nav {
+  display: grid;
+  position: absolute;
+  top: 50%;
+  width: 22px;
+  height: 22px;
+  place-items: center;
+  padding: 0;
+  color: var(--yb-text-soft);
+  background: rgba(255, 255, 255, 0.88);
+  border: 1px solid var(--yb-border-soft);
+  border-radius: var(--yb-radius-pill);
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-50%);
+  transition:
+    opacity var(--yb-duration-fast) ease,
+    color var(--yb-duration-fast) ease,
+    border-color var(--yb-duration-fast) ease;
+}
+
+.sidebar-ad-nav--prev {
+  left: 6px;
+}
+
+.sidebar-ad-nav--next {
+  right: 6px;
+}
+
+.sidebar-ad:hover .sidebar-ad-nav,
+.sidebar-ad:focus-within .sidebar-ad-nav {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.sidebar-ad-nav:hover {
+  color: var(--yb-text);
+  border-color: rgba(33, 116, 253, 0.3);
+}
+
+.sidebar-ad-nav svg {
+  width: 12px;
+  height: 12px;
 }
 
 .sidebar-ad-close {
