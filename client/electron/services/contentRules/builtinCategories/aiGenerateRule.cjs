@@ -16,7 +16,6 @@ const { SUBMISSION_FIX_TOOL, SUBMISSION_FIX_PARALLEL_THRESHOLD } = require('../.
 
 const CONTENT_MODE = 'ai-generate';
 const PLANNING_OUTPUT_FILE = '任务/基础编排.json';
-const RESULT_OUTPUT_FILE = '正文生成结果.json';
 const ADDED_SECTION_TARGET_WORDS = 3000;
 const TABLE_REQUIREMENT_LABELS = {
   none: '不要',
@@ -68,27 +67,6 @@ const CONTENT_PLANNING_JSON_SCHEMA = {
         properties: {
           id: { type: 'string', minLength: 1 },
           content_plan: CONTENT_PLAN_ITEM_SCHEMA,
-        },
-      },
-    },
-  },
-};
-
-const RESULT_MANIFEST_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['sections'],
-  properties: {
-    sections: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['section_id', 'file', 'words'],
-        properties: {
-          section_id: { type: 'string', minLength: 1 },
-          file: { type: 'string', minLength: 1 },
-          words: { type: 'integer', minimum: 1 },
         },
       },
     },
@@ -154,12 +132,19 @@ function buildPlanningStagePrompt(projectContext) {
       ? '表格需求为“大量”，适合用表格表达职责、参数、步骤或风险的小节将 table.needed 设为 true 并写明 purpose。'
       : `表格需求为“${tableLabel}”，上限约 ${maxTables} 节，仅最适合的小节将 table.needed 设为 true。`;
 
+  const hasKnowledge = Boolean(projectContext.hasSelectedKnowledge);
+  const knowledgeMaterialLine = hasKnowledge
+    ? '\n- 知识库/索引.json：已选参考知识库轻量条目列表（含 id、标题、简介）。'
+    : '';
+  const knowledgeRuleLine = hasKnowledge
+    ? '6. knowledge.item_ids 只能从 知识库/索引.json 条目 id 中选择（无匹配填 []）。'
+    : '6. 本次未选择参考知识库（工作区无 知识库/ 目录），所有小节 knowledge.item_ids 统一填 []，不要尝试读取 知识库/索引.json。';
+
   return `你负责本次投标技术方案通用 AI 正文生成，现在先执行【阶段 1：基础编排】（不要提前生成正文 HTML 或配图）。
 工作区已挂载材料（直接按下方路径用 \`read\` 读取，无需运行目录扫描命令）：
 - 材料/投标文件目录.json：完整目录结构。
 - 材料/招标关键信息与评分要求.md（及 材料/招标文件原文.md）：项目背景与评分重点。
-- 材料/全局事实设定.md：本次投标已确定的全局事实口径。
-- 知识库/索引.json（若存在）：已选参考知识库轻量条目列表（含 id、标题、简介）。
+- 材料/全局事实设定.md：本次投标已确定的全局事实口径。${knowledgeMaterialLine}
 - 本次待编排目标节点共 ${targetCount} 个：
 ${projectContext.targetNodes.map(n => `  - id: "${n.id}" | ${n.number} ${n.title}`).join('\n')}
 
@@ -169,7 +154,7 @@ ${projectContext.targetNodes.map(n => `  - id: "${n.id}" | ${n.number} ${n.title
 3. 字数要求：${wordInstruction}
 4. 表格要求：${tableInstruction}
 5. image_suitability_score 填 0~10 的整数（0=不适合配图，10=非常适合可视化示意）。
-6. knowledge.item_ids 只能从 知识库/索引.json 条目 id 中选择（无知识库或无匹配填 []）。
+${knowledgeRuleLine}
 7. 写入后直接设置 \`task_complete=true\` 调用 \`json-schema-validator\`（\`{"file_path":"${PLANNING_OUTPUT_FILE}"}\`）一次完成校验与提交进入阶段 2（若校验未通过程序会自动退回供你修复，无需先传 \`task_complete=false\` 试探或自写脚本重复核对）。`;
 }
 
@@ -184,15 +169,17 @@ function buildGenerateStagePrompt(projectContext) {
   const sourceKinds = ['html', 'svg'].filter(k => kinds.includes(k));
   const sourceLabel = sourceKinds.map(k => k.toUpperCase()).join('/');
   const hasRestored = Boolean(projectContext.hasRestoredDrafts);
+  const hasKnowledge = Boolean(projectContext.hasSelectedKnowledge);
   const darkWritingClause = projectContext.isDarkBid
     ? '\n- **暗标匿名红线**：本项目已识别为暗标，正文与图注中严禁出现投标人企业名称、简称、过往合同编号、真实人名或任何身份暗示标记！'
     : '';
   const restorationClause = hasRestored
     ? '\n- **原方案底稿任务已由程序逐节定死**：程序已在 `正文编排决策.json` 的 `targets[*].writing_mode` 中按各节底稿与字数阈值确定任务类型（`organize_restored` 只整理不扩写、`expand_restored` 保留底稿并扩写、`generate` 全新撰写），调用 `generate-sections` 时会自动向每节注入底稿、原图路径映射与对应唯一执行指令；你无需判断各节扩写或整理策略，仅按 `image_layout_quota` 为新增配图分配 `instructions`（按需查阅 `已还原底稿/` 了解章节内容），原表格与 `reused_original=true` 的原图不占新增名额。'
     : '';
-  const wordAdjustClause = projectContext.wordCountRepair
-    ? '调用 `check-word-count` 后，若返回总字数未落在目标区间（程序已自动启用字数微调规划），继续调用 `adjust-word-count` 完成字数微调；'
-    : '调用 `check-word-count` 统计实际字数并激活图片块保护（保持正文不变，不手写脚本增删字数）；';
+  const knowledgeReadHint = hasKnowledge ? '，按需查阅 `知识库/索引.json` 及对应知识库文档摘录参考资料' : '';
+  const wordRepairFollowUpHint = projectContext.wordCountRepair
+    ? '；若实际总字数未落在目标区间，提交验收通过后程序会自动进入字数校正子阶段通知你调用 `adjust-word-count`'
+    : '';
 
   const imageStep = hasImages
     ? `3. **提取清单与批量配图**：
@@ -207,15 +194,14 @@ function buildGenerateStagePrompt(projectContext) {
   return `基础编排已生效并写入工作区 \`正文编排决策.json\`，现在进入【阶段 2：通用技术正文并发生成与配图】。${darkWritingClause}${restorationClause}
 
 请严格按以下顺序在同一持久会话中完成：
-1. **阅读编排决策与规范**：直接用 \`read\` 完整阅读 \`规范/受限HTML生成规范.md\` 与根目录下的 \`正文编排决策.json\`（查看 \`targets\`、\`image_layout_quota\` 与各项要求，无需运行目录扫描命令；阶段 1 已读取过的全局事实与招标材料在同一会话上下文中直接复用，按需查阅 \`知识库/索引.json\` 摘录参考资料）。
+1. **阅读编排决策与规范**：直接用 \`read\` 完整阅读 \`规范/受限HTML生成规范.md\` 与根目录下的 \`正文编排决策.json\`（查看 \`targets\`、\`image_layout_quota\` 与各项要求，无需运行目录扫描命令；阶段 1 已读取过的全局事实与招标材料在同一会话上下文中直接复用${knowledgeReadHint}）。
 2. **并发生成全部目标小节受限 HTML**：
    - 程序已将本轮全部目标小节 \`section_id\` 按顺序预填入可编辑的 \`${taskFilePath('sections')}\`（格式：\`{"sections":[{"section_id":"小节UUID","instructions":"","references":""}]}\`）；
    - 统筹分配好本轮新增配图布局名额（\`${imageGenerationList(kinds) || '无图'}\`）后，仅对需要安排新增配图布局或附带参考资料摘录的小节编辑更新 \`${taskFilePath('sections')}\`（无新增配图的小节保持 \`instructions: ""\` 即可，程序会自动向并发写作请求注入每节编排重点与完整全局事实；无需手抄全部 UUID，切勿遗漏任一目标小节），${TASK_FILE_WRITING}
    - 调用 \`generate-sections\` 并发生成受限 HTML 落盘至共享正式目录 \`正文/<ID>.html\`；若返回失败小节，修正要求后重新调用直至全部成功。
 ${imageStep}
-4. **字数统计${projectContext.wordCountRepair ? '与校正' : ''}及结果清单提交**：
-   - ${wordAdjustClause}
-   - 将全部目标小节如实写入 \`${RESULT_OUTPUT_FILE}\`（格式：\`{"sections":[{"section_id":"小节UUID","file":"正文/<编码ID>.html","words":实际字数}]}\`），在最后一次写入上设置 \`task_complete=true\` 提交验收（若验收退回问题涉及超过 ${SUBMISSION_FIX_PARALLEL_THRESHOLD} 节，可调用 \`${SUBMISSION_FIX_TOOL}\` 并发修复）。
+4. **字数统计与提交验收**：
+   - 全部正文与配图汇合完成后，直接调用 \`check-word-count\` 并**在该调用上设置 \`task_complete=true\`** 完成实际字数统计、启用图片块保护并提交本阶段验收（保持正文不变，不手写脚本增删字数，也不再手抄写入结果清单 JSON；若验收退回问题涉及超过 ${SUBMISSION_FIX_PARALLEL_THRESHOLD} 节，可调用 \`${SUBMISSION_FIX_TOOL}\` 并发修复${wordRepairFollowUpHint}）。
 
 写作规范摘要：
 ${writingInstructions(true)}`;
@@ -317,7 +303,7 @@ function getExecutionRules(projectContext) {
     executorType: 'agent',
     requiredMaterials,
     requiredTools,
-    prepareOutputFiles: [PLANNING_OUTPUT_FILE, RESULT_OUTPUT_FILE],
+    prepareOutputFiles: [PLANNING_OUTPUT_FILE],
     stages: [
       {
         stage: 'plan',
@@ -350,7 +336,7 @@ function getExecutionRules(projectContext) {
         followUpSubstageTool: 'html-word-adjuster',
         validationConfig: {
           enabled: true,
-          hardRuleKeys: ['ai_result_schema', 'ai_generate_artifact_contract'],
+          hardRuleKeys: ['ai_generate_artifact_contract'],
           agentReviewKeys: [],
           maxRepairRounds: 2,
         },
@@ -366,12 +352,6 @@ function getValidationRules(req) {
     jsonSchemas.ai_planning_schema = {
       targetFile: PLANNING_OUTPUT_FILE,
       schema: CONTENT_PLANNING_JSON_SCHEMA,
-    };
-  }
-  if (req.hardRuleKeys.includes('ai_result_schema')) {
-    jsonSchemas.ai_result_schema = {
-      targetFile: RESULT_OUTPUT_FILE,
-      schema: RESULT_MANIFEST_SCHEMA,
     };
   }
 
@@ -400,10 +380,8 @@ function getValidationRules(req) {
 module.exports = {
   CONTENT_MODE,
   PLANNING_OUTPUT_FILE,
-  RESULT_OUTPUT_FILE,
   ADDED_SECTION_TARGET_WORDS,
   CONTENT_PLANNING_JSON_SCHEMA,
-  RESULT_MANIFEST_SCHEMA,
   getContentWordTarget,
   maxTablesForRequirement,
   globalFactsInstructions,

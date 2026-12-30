@@ -303,6 +303,7 @@ async function createPiSession({ workspaceDir, sessionsDir, sessionFile, environ
   if (summaryEnabled === false) installTaskCompletionHook(session.agent, isFinalToolCall);
   return {
     session,
+    jsonValidator,
     sessionFile: session.sessionFile || sessionManager.getSessionFile() || '',
     snapshot: {
       sdk_version: codingAgent.VERSION || '',

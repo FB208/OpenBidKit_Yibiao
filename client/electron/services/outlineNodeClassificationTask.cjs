@@ -98,6 +98,16 @@ function createClassificationPrompt({ structure, outlineMode, sectionHint, exist
 
   const uniquenessHint = `\n${outlineMode === 'standalone-technical' ? '5' : '4'}. 全目录唯一性约束：合并既有已分类节点后，全目录 content_mode="directory-generate" 叶子总数最多 1 个（当前已有 ${existingSpecialCounts.directoryGenerate} 个），全目录 content_mode="priced-boq" 叶子总数最多 1 个（当前已有 ${existingSpecialCounts.pricedBoq} 个）。`;
 
+  const sampleSource = !structure?.units?.size
+    ? 'null'
+    : (structure.multipleSources ? '{"start":120,"end":145,"source":"来源路径或文件名"}' : '{"start":120,"end":145}');
+  const secondSampleItem = outlineMode === 'standalone-technical'
+    ? `{"node_id":"另一待分类节点ID","content_mode":"engineering-appendix","source":${sampleSource}}`
+    : `{"node_id":"另一待分类节点ID","content_mode":"rule-page","rule_basis":"technical","source":${sampleSource}}`;
+  const ruleBasisNote = outlineMode === 'standalone-technical'
+    ? '（注意：当前为技术文件独立成册模式，不得使用 rule-page，所有条目均不要写 rule_basis 字段。）'
+    : '（注意：仅当 content_mode="rule-page" 时必填 rule_basis，且只能取 "technical"、"business"、"both" 之一；其余分类不要写 rule_basis 字段。）';
+
   return `请只在当前工作目录内工作。已有材料足以判断，请自主完成分类，不要调用 ask-user。
 
 任务：
@@ -112,7 +122,9 @@ ${structureDescriptions.join('\n')}
 1. ${LEAF_CATEGORY_RULE}
 2. 覆盖要求：${CLASSIFICATION_OUTPUT_FILE} 的 items 数组必须且只能包含 ${UNCLASSIFIED_NODES_FILE} 中的全部 node_id，一一对应，不漏、不多、不重复，严禁修改 node_id。
 3. source 位置规则：${sourceRule}${modeConstraint}${uniquenessHint}
-${outlineMode === 'standalone-technical' ? '6' : '5'}. 将结果写入纯 JSON 文件 ${CLASSIFICATION_OUTPUT_FILE}（不要包裹 Markdown 代码块）。程序已为该文件预置 Schema，写入后请调用 json-validation 工具（只传 {"file_path":"${CLASSIFICATION_OUTPUT_FILE}"}）自检；如校验报错请先修正文件再结束。`;
+${outlineMode === 'standalone-technical' ? '6' : '5'}. 将结果写入纯 JSON 文件 ${CLASSIFICATION_OUTPUT_FILE}（不要包裹 Markdown 代码块）。完整 JSON 结构示例：
+{"items":[{"node_id":"从待分类清单复制的节点ID","content_mode":"ai-generate","source":null},${secondSampleItem}]}
+${ruleBasisNote}程序已为该文件预置 Schema，写入后请调用 json-validation 工具（只传 {"file_path":"${CLASSIFICATION_OUTPUT_FILE}"}）自检；如校验报错请先修正文件再结束。`;
 }
 
 // 执行硬结构与业务唯一性规则校验，返回标准报告供 Agent 自动修复或提交。
@@ -403,6 +415,7 @@ async function runOutlineNodeClassificationTask({
 module.exports = {
   CLASSIFICATION_OUTPUT_FILE,
   NODE_CLASSIFICATION_JSON_SCHEMA,
+  createClassificationPrompt,
   validateClassificationOutput,
   runOutlineNodeClassificationTask,
 };

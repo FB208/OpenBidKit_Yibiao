@@ -9,7 +9,7 @@ function formatSegmentResults(segmentResults) {
     .join('\n\n');
 }
 
-function buildMergeMessages({ segmentResults, taskPrompt, output, systemPrompt, sectionHint, taskLabel }) {
+function buildMergeMessages({ segmentResults, taskPrompt, output, systemPrompt, sectionHint, taskLabel, schemaHint }) {
   const messages = [];
   if (systemPrompt) {
     messages.push({ role: 'system', content: systemPrompt });
@@ -19,8 +19,11 @@ function buildMergeMessages({ segmentResults, taskPrompt, output, systemPrompt, 
   }
 
   const outputRequirement = output === 'json'
-    ? '最终只返回一个 JSON 对象，不要输出 Markdown、代码块、解释或额外文字。'
+    ? '最终只返回一个 JSON 对象，严格保持目标 JSON 格式中的全部键名与结构不变（禁止修改、遗漏或新增 key），不要输出 Markdown、代码块、解释或额外文字。'
     : '最终只返回整理后的 Markdown 内容，不要输出解释、过程或额外提示语。';
+  const schemaSection = output === 'json' && schemaHint
+    ? `\n目标 JSON 格式：\n${schemaHint}\n`
+    : '';
 
   messages.push({
     role: 'user',
@@ -36,7 +39,7 @@ function buildMergeMessages({ segmentResults, taskPrompt, output, systemPrompt, 
 5. 如果所有分段都没有有效信息，遵守原始任务中的整体无结果规则。
 6. 最终输出必须符合原始任务要求。
 7. ${outputRequirement}
-
+${schemaSection}
 原始任务要求：
 ${taskPrompt}
 
@@ -47,6 +50,7 @@ ${formatSegmentResults(segmentResults)}`,
   return messages;
 }
 
+// 合并分段 AI 结果：JSON 输出强制走 collectJsonResponse 执行解析、结构校验与自动修复。
 async function mergeSegmentedAiResults({
   aiService,
   segmentResults,
@@ -56,11 +60,26 @@ async function mergeSegmentedAiResults({
   sectionHint,
   taskLabel,
   logTitle,
+  schemaHint,
+  jsonValidator,
 }) {
+  const messages = buildMergeMessages({ segmentResults, taskPrompt, output, systemPrompt, sectionHint, taskLabel, schemaHint });
+  const resolvedLogTitle = logTitle || `分段结果合并-${taskLabel || 'AI任务'}`;
+  if (output === 'json') {
+    const validated = await aiService.collectJsonResponse({
+      messages,
+      response_format: { type: 'json_object' },
+      logTitle: resolvedLogTitle,
+      progressLabel: `${taskLabel || '分段结果'}合并`,
+      failureMessage: `“${taskLabel || '分段结果'}”合并返回的 JSON 格式无效`,
+      schemaHint,
+      validator: jsonValidator,
+    });
+    return JSON.stringify(validated, null, 2);
+  }
   return aiService.chat({
-    messages: buildMergeMessages({ segmentResults, taskPrompt, output, systemPrompt, sectionHint, taskLabel }),
-    response_format: output === 'json' ? { type: 'json_object' } : undefined,
-    logTitle: logTitle || `分段结果合并-${taskLabel || 'AI任务'}`,
+    messages,
+    logTitle: resolvedLogTitle,
   });
 }
 

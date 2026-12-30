@@ -1161,13 +1161,30 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
           retry_attempts: [...retryAttempts],
           model_retry_count: modelRetryStats.count,
         };
-        const report = typeof payload.validateOutput === 'function'
-          ? await payload.validateOutput(nextCandidate, {
+        let report;
+        if (typeof payload.validateOutput === 'function') {
+          report = await payload.validateOutput(nextCandidate, {
             attempt,
             ...createWorkflowMeta(),
             retry_attempts: [...retryAttempts],
-          })
-          : { value: null, issues: [] };
+          });
+        } else if (outputFile && created.jsonValidator?.hasPreset(outputFile)) {
+          // 未自定义 validateOutput 但为目标输出文件预置了 Schema 时，由 Runtime 自动强制执行结构校验并驱动会话内修复。
+          const presetCheck = created.jsonValidator.validateContent(outputFile, output.content);
+          const details = presetCheck.details;
+          report = details.valid
+            ? { value: JSON.parse(output.content), issues: [] }
+            : {
+              value: null,
+              issues: (details.errors || []).map(err => ({
+                severity: 'blocking',
+                file: outputFile,
+                message: `${outputFile} 校验未通过${err.path ? `（${err.path}）` : ''}：${err.message}`,
+              })),
+            };
+        } else {
+          report = { value: null, issues: [] };
+        }
         return { candidate: nextCandidate, report, restored };
       };
 

@@ -1799,11 +1799,15 @@ function splitAndSaveUnifiedChapterArtifacts({
   const scan = workspaceStore.readBidTemplateScan();
   const textParts = splitTemplateText(workspaceStore.readBidTemplateText());
   const scanChapters = scan.chapters || [];
-  const scanChapterIds = new Set(scanChapters.map(ch => ch.id).filter(Boolean));
-  const targetChapterIds = (Array.isArray(scopedChapterIds)
-    ? scopedChapterIds
-    : scanChapters.filter(ch => (isRulePage ? ch.rule_page : !ch.rule_page)).map(ch => ch.id)
-  ).filter(id => scanChapterIds.has(id));
+  const allowedChapterIds = new Set(
+    scanChapters
+      .filter(ch => (isRulePage ? ch.rule_page : !ch.rule_page))
+      .map(ch => ch.id)
+      .filter(Boolean),
+  );
+  const targetChapterIds = Array.isArray(scopedChapterIds)
+    ? scopedChapterIds.filter(id => allowedChapterIds.has(id))
+    : [...allowedChapterIds];
 
   if (!isSingleSection && ruleId) {
     workspaceStore.removeBusinessChapterArtifacts(data => data?.owner_rule_id === ruleId);

@@ -97,6 +97,7 @@ function verifyTableGrid(headerRows, bodyRows, tableLabel) {
       throw new Error(`${tableLabel} 第 ${r + 1} 行逻辑列数为 ${rowWidth}，与首行逻辑列数 ${expectedCols} 不一致`);
     }
   }
+  return expectedCols || 0;
 }
 
 // 将单个结构化 block 对象构建为带 <!-- yibiao:block --> 标记的受限 HTML 顶层块。
@@ -140,7 +141,7 @@ function renderStructuredBlock(block, index, sectionPrefix, usedIds) {
     }
     if (!bodyRows.length) throw new Error(`第 ${index + 1} 个块（table）必须提供非空的 body_rows`);
     const tableLabel = `表格“${block.caption || id}”`;
-    verifyTableGrid(headerRows, bodyRows, tableLabel);
+    const columns = verifyTableGrid(headerRows, bodyRows, tableLabel);
 
     const captionHtml = block.caption && String(block.caption).trim()
       ? `\n  <caption>${escapeHtml(String(block.caption).trim())}</caption>`
@@ -157,6 +158,12 @@ function renderStructuredBlock(block, index, sectionPrefix, usedIds) {
     }).join('\n');
     return {
       id,
+      tableSummary: {
+        id,
+        header_rows: headerRows.length,
+        body_rows: bodyRows.length,
+        columns,
+      },
       html: `<!-- yibiao:block -->\n<table id="${escapeHtml(id)}" data-yb-preset="${escapeHtml(preset)}">${captionHtml}${theadHtml}\n  <tbody>\n${tbodyHtml}\n  </tbody>\n</table>`,
     };
   }
@@ -219,12 +226,14 @@ function executeRestrictedHtmlBuild(params = {}, { contentBodyDir, sessionWorksp
 
   let finalHtml = '';
   const writtenBlockIds = [];
+  const tablesSummary = [];
 
   if (mode === 'write_full') {
     const usedIds = new Set();
     const rendered = blocks.map((block, idx) => {
       const built = renderStructuredBlock(block, idx, sectionPrefix, usedIds);
       writtenBlockIds.push(built.id);
+      if (built.tableSummary) tablesSummary.push(built.tableSummary);
       return built.html;
     });
     finalHtml = rendered.join('\n\n');
@@ -255,6 +264,7 @@ function executeRestrictedHtmlBuild(params = {}, { contentBodyDir, sessionWorksp
       const end = elem.end;
       const built = renderStructuredBlock({ ...block, id: block.id || targetId }, idx, sectionPrefix, usedIds);
       writtenBlockIds.push(built.id);
+      if (built.tableSummary) tablesSummary.push(built.tableSummary);
       edits.push({ start, end, text: built.html });
     });
     finalHtml = spliceHtml(currentHtml, edits);
@@ -274,8 +284,11 @@ function executeRestrictedHtmlBuild(params = {}, { contentBodyDir, sessionWorksp
     section_id: sectionId,
     file: relFile,
     mode,
+    structure_valid: true,
+    char_count: finalHtml.length,
     block_count: writtenBlockIds.length,
     block_ids: writtenBlockIds,
+    ...(tablesSummary.length ? { tables_summary: tablesSummary } : {}),
   };
 }
 

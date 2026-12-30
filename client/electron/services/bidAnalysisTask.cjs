@@ -30,6 +30,42 @@ ${outputJson}
 仅输出 JSON，不要输出其他内容。`;
 }
 
+// 构造带固定扁平键值骨架与严格键集合声明的 JSON 解析任务项。
+function createJsonAnalysisTask({ id, label, required, description, title, goals, outputJson }) {
+  const expectedKeys = Object.keys(JSON.parse(outputJson));
+  return {
+    id,
+    label,
+    required,
+    output: 'json',
+    description,
+    outputJson,
+    expectedKeys,
+    prompt: () => jsonTask(title, goals, outputJson),
+  };
+}
+
+// 校验招标解析 JSON 提取项：必须为普通对象、完整包含期望键集合、无未声明额外键且每个值均为非空字符串。
+function validateBidAnalysisJsonOutput(task, parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`“${task.label}”返回结果必须是 JSON 对象`);
+  }
+  const expectedKeys = task.expectedKeys || [];
+  const expectedSet = new Set(expectedKeys);
+  const missingKeys = expectedKeys.filter(key => !(key in parsed));
+  if (missingKeys.length) {
+    throw new Error(`“${task.label}”缺少必填字段：${missingKeys.join('、')}`);
+  }
+  const extraKeys = Object.keys(parsed).filter(key => !expectedSet.has(key));
+  if (extraKeys.length) {
+    throw new Error(`“${task.label}”包含未声明的多余字段：${extraKeys.join('、')}`);
+  }
+  const invalidValueKeys = expectedKeys.filter(key => typeof parsed[key] !== 'string' || !parsed[key].trim());
+  if (invalidValueKeys.length) {
+    throw new Error(`“${task.label}”以下字段值必须为非空字符串（原文无信息时填“没有提及”）：${invalidValueKeys.join('、')}`);
+  }
+}
+
 function buildInvalidBidAndRejectionItemsPrompt() {
   return `任务：提取并分析招标文件中的“无效投标”和“废标项”。
 
@@ -104,9 +140,9 @@ const tasks = [
 
 若某一类没有内容，请保留对应标题并写“没有提及”。直接返回提取结果。`,
   },
-  { id: 'projectInfo', label: '项目信息', required: true, output: 'json', description: '项目名称、编号、类型、预算和地址。', prompt: () => jsonTask('提取项目信息', '提取项目名称、项目编号、项目类型、项目预算、项目地址。', `{"project_name":"项目名称","project_number":"项目编号","project_type":"项目类型","project_budget":"项目预算","project_address":"项目地址"}`) },
-  { id: 'partAInfo', label: '甲方信息', required: true, output: 'json', description: '招标人公司、地址、联系人和电话。', prompt: () => jsonTask('提取甲方信息', '提取公司名称、地址、联系人、联系电话。', `{"company_name":"公司名称","address":"地址","contact_person":"联系人","contact_phone":"联系电话"}`) },
-  { id: 'deliveryAndServiceRequirements', label: '交货和服务要求', required: true, output: 'json', description: '实施周期、交付范围、地点、验收、质保、售后、响应、培训和文档要求。', prompt: () => jsonTask('提取交货和服务要求', '提取实施周期/工期/交付期限、交付范围、交付/实施地点、验收要求、质保期、售后服务要求、响应时限、培训要求、资料/文档交付要求。', `{"implementation_period":"实施周期/工期/交付期限","delivery_scope":"交付范围","delivery_location":"交付/实施地点","acceptance_requirements":"验收要求","warranty_period":"质保期","after_sales_service":"售后服务要求","response_time":"响应时限","training_requirements":"培训要求","documentation_requirements":"资料/文档交付要求"}`) },
+  createJsonAnalysisTask({ id: 'projectInfo', label: '项目信息', required: true, description: '项目名称、编号、类型、预算和地址。', title: '提取项目信息', goals: '提取项目名称、项目编号、项目类型、项目预算、项目地址。', outputJson: `{"project_name":"项目名称","project_number":"项目编号","project_type":"项目类型","project_budget":"项目预算","project_address":"项目地址"}` }),
+  createJsonAnalysisTask({ id: 'partAInfo', label: '甲方信息', required: true, description: '招标人公司、地址、联系人和电话。', title: '提取甲方信息', goals: '提取公司名称、地址、联系人、联系电话。', outputJson: `{"company_name":"公司名称","address":"地址","contact_person":"联系人","contact_phone":"联系电话"}` }),
+  createJsonAnalysisTask({ id: 'deliveryAndServiceRequirements', label: '交货和服务要求', required: true, description: '实施周期、交付范围、地点、验收、质保、售后、响应、培训和文档要求。', title: '提取交货和服务要求', goals: '提取实施周期/工期/交付期限、交付范围、交付/实施地点、验收要求、质保期、售后服务要求、响应时限、培训要求、资料/文档交付要求。', outputJson: `{"implementation_period":"实施周期/工期/交付期限","delivery_scope":"交付范围","delivery_location":"交付/实施地点","acceptance_requirements":"验收要求","warranty_period":"质保期","after_sales_service":"售后服务要求","response_time":"响应时限","training_requirements":"培训要求","documentation_requirements":"资料/文档交付要求"}` }),
   {
     id: 'procurementList', label: '采购清单', required: false, output: 'markdown', description: '采购内容、数量、规格参数、交付和验收要求。',
     prompt: () => `任务：提取招标文件、询比文件或采购文件中的采购清单/采购需求信息。
@@ -138,13 +174,13 @@ const tasks = [
 8. 如果没有找到明确响应文件要求，请说明“未找到明确响应文件要求”，并列出可能相关的投标/响应文件格式段落摘要。
 9. 只输出整理结果，不要输出分析过程。`,
   },
-  { id: 'agentInfo', label: '代理机构信息', required: false, output: 'json', description: '代理机构联系方式和账户信息。', prompt: () => jsonTask('提取代理机构信息', '提取代理机构名称、地址、联系人、电话、邮箱和银行账户信息。', `{"company_name":"公司名称","address":"地址","contact_person":"联系人","contact_phone":"联系电话","email":"联系邮箱","bank_account_name":"银行账户名称","bank_account_number":"银行账户账号","bank_account_address":"银行账户开户行","bank_account_address_detail":"银行账户开户行地址"}`) },
-  { id: 'keyInfo', label: '投标关键节点', required: false, output: 'json', description: '公告、获取文件、递交、截止和开标信息。', prompt: () => jsonTask('提取投标关键节点', '提取招标公告发布日期、招标文件获取方式、售价、获取时间、提交地点、截止时间、开标时间、开标地点和其他注意事项。', `{"bid_announcement_time":"招标公告发布日期","bid_file_get_way":"招标文件获取方式","bid_file_price":"招标文件售价","get_bid_file_time":"获取招标文件时间","bid_document_submission_location":"投标文件提交地点","bid_submission_deadline":"投标截止时间","bid_opening_time":"开标时间","bid_opening_address":"开标地点","other_notes":"其他注意事项"}`) },
-  { id: 'marginInfo', label: '投标保证金', required: false, output: 'json', description: '保证金金额、方式、截止和退还条件。', prompt: () => jsonTask('提取投标保证金信息', '提取投标保证金、缴纳方式、截止日期、退还条件、不予退还情形和其他注意事项。', `{"bidding_deposit":"投标保证金","payment_method":"缴纳方式","due_date":"截止日期","refund_conditions":"退还条件","non_refundable_conditions":"不予退还的情形","other_notes":"其他注意事项"}`) },
+  createJsonAnalysisTask({ id: 'agentInfo', label: '代理机构信息', required: false, description: '代理机构联系方式和账户信息。', title: '提取代理机构信息', goals: '提取代理机构名称、地址、联系人、电话、邮箱和银行账户信息。', outputJson: `{"company_name":"公司名称","address":"地址","contact_person":"联系人","contact_phone":"联系电话","email":"联系邮箱","bank_account_name":"银行账户名称","bank_account_number":"银行账户账号","bank_account_address":"银行账户开户行","bank_account_address_detail":"银行账户开户行地址"}` }),
+  createJsonAnalysisTask({ id: 'keyInfo', label: '投标关键节点', required: false, description: '公告、获取文件、递交、截止和开标信息。', title: '提取投标关键节点', goals: '提取招标公告发布日期、招标文件获取方式、售价、获取时间、提交地点、截止时间、开标时间、开标地点和其他注意事项。', outputJson: `{"bid_announcement_time":"招标公告发布日期","bid_file_get_way":"招标文件获取方式","bid_file_price":"招标文件售价","get_bid_file_time":"获取招标文件时间","bid_document_submission_location":"投标文件提交地点","bid_submission_deadline":"投标截止时间","bid_opening_time":"开标时间","bid_opening_address":"开标地点","other_notes":"其他注意事项"}` }),
+  createJsonAnalysisTask({ id: 'marginInfo', label: '投标保证金', required: false, description: '保证金金额、方式、截止和退还条件。', title: '提取投标保证金信息', goals: '提取投标保证金、缴纳方式、截止日期、退还条件、不予退还情形和其他注意事项。', outputJson: `{"bidding_deposit":"投标保证金","payment_method":"缴纳方式","due_date":"截止日期","refund_conditions":"退还条件","non_refundable_conditions":"不予退还的情形","other_notes":"其他注意事项"}` }),
   { id: 'qualificationReview', label: '资格性审查', required: false, output: 'markdown', description: '投标人资格条件和资格审查要求。', prompt: () => '任务：提取招标文件中关于投标人资格性审查的信息。整理成方便阅读的 Markdown，不要使用表格；如果招标文件是表格，请转换为列表。仅输出整理结果。' },
   { id: 'complianceCheck', label: '符合性检查', required: false, output: 'markdown', description: '文件完整性、有效性、规范和偏差处理要求。', prompt: () => '任务：总结招标文件中关于符合性检查的信息，包括文件完整性、文件有效性、文件规范、偏差处理等。整理成 Markdown，不要使用表格。仅输出整理结果。' },
-  { id: 'openBid', label: '开标要求', required: false, output: 'json', description: '开标时间地点、参与要求、无效标和流程。', prompt: () => jsonTask('提取开标信息', '提取时间地点、参与要求、无效标认定、异议处理、开标流程。', `{"time_place":"时间地点","part_req":"参与要求","invalid_bid":"无效标认定","objection":"异议处理","bid_process":"开标流程"}`) },
-  { id: 'evaluationBid', label: '评标要求', required: false, output: 'json', description: '评标委员会、评分构成、方法和原则。', prompt: () => jsonTask('提取评标信息', '提取评标委员会组成、职责、评分构成、评标方法类型、评标原则和方法细节、其他评标相关说明。', `{"committee":"评标委员会组成","duties":"评标委员会职责","scoring":"评分构成","method":"评标方法类型","principles":"评标原则和方法细节","others":"其他和评标相关的说明"}`) },
+  createJsonAnalysisTask({ id: 'openBid', label: '开标要求', required: false, description: '开标时间地点、参与要求、无效标和流程。', title: '提取开标信息', goals: '提取时间地点、参与要求、无效标认定、异议处理、开标流程。', outputJson: `{"time_place":"时间地点","part_req":"参与要求","invalid_bid":"无效标认定","objection":"异议处理","bid_process":"开标流程"}` }),
+  createJsonAnalysisTask({ id: 'evaluationBid', label: '评标要求', required: false, description: '评标委员会、评分构成、方法和原则。', title: '提取评标信息', goals: '提取评标委员会组成、职责、评分构成、评标方法类型、评标原则和方法细节、其他评标相关说明。', outputJson: `{"committee":"评标委员会组成","duties":"评标委员会职责","scoring":"评分构成","method":"评标方法类型","principles":"评标原则和方法细节","others":"其他和评标相关的说明"}` }),
   {
     id: 'businessScoring', label: '商务评分要求', required: false, requiredIn: ['response-file', 'standalone-business'], output: 'markdown', description: '提取技术评分以外的评分项、分值、评分标准和招标文件中的位置。',
     prompt: () => `任务：提取技术评分以外的评分信息（商务、资信、业绩、服务承诺、价格等），并按语义区分“商务评分项”和“商务评分要求”。
@@ -174,8 +210,8 @@ const tasks = [
 若某一类没有内容，请保留对应标题并写“没有提及”。直接返回提取结果。`,
   },
   { id: 'discardedBids', label: '无效标与废标项', required: false, output: 'markdown', description: '投标无效、废标相关风险项。', prompt: buildInvalidBidAndRejectionItemsPrompt },
-  { id: 'signingProcess', label: '合同授予与签订', required: false, output: 'json', description: '中标公示、合同签订、履约保证金和合同文本。', prompt: () => jsonTask('提取合同授予和签订流程', '提取中标公示、合同签订、履约保证金、合同文本等信息。', `{"bid_notice":"中标公示","contract_sign":"合同签订","performance_bond":"履约保证金","contract_text":"合同文本"}`) },
-  { id: 'terminationCondition', label: '合同解除和终止', required: false, output: 'json', description: '违约解除、不可抗力、合同终止和争议解决。', prompt: () => jsonTask('提取合同解除和终止条件', '提取违约解除、不可抗力、合同终止、争议解决等信息。', `{"breach_termination":"违约解除","force_majeure":"不可抗力","contract_termination":"合同终止","dispute_resolution":"争议解决"}`) },
+  createJsonAnalysisTask({ id: 'signingProcess', label: '合同授予与签订', required: false, description: '中标公示、合同签订、履约保证金和合同文本。', title: '提取合同授予和签订流程', goals: '提取中标公示、合同签订、履约保证金、合同文本等信息。', outputJson: `{"bid_notice":"中标公示","contract_sign":"合同签订","performance_bond":"履约保证金","contract_text":"合同文本"}` }),
+  createJsonAnalysisTask({ id: 'terminationCondition', label: '合同解除和终止', required: false, description: '违约解除、不可抗力、合同终止和争议解决。', title: '提取合同解除和终止条件', goals: '提取违约解除、不可抗力、合同终止、争议解决等信息。', outputJson: `{"breach_termination":"违约解除","force_majeure":"不可抗力","contract_termination":"合同终止","dispute_resolution":"争议解决"}` }),
 ];
 
 // 必选解析项：带 requiredIn 的按生成类型决定（技术评分要求、商务评分要求），其余看 required。
@@ -248,10 +284,22 @@ function buildMessages(fileContent, task, sectionHint) {
 }
 
 async function runSingleBidAnalysisPromptTask({ aiService, fileContent, task, sectionHint, logTitle }) {
+  const resolvedLogTitle = logTitle || `招标解析-${task.label}`;
+  if (task.output === 'json') {
+    const validated = await aiService.collectJsonResponse({
+      messages: buildMessages(fileContent, task, sectionHint),
+      response_format: { type: 'json_object' },
+      logTitle: resolvedLogTitle,
+      progressLabel: `招标解析-${task.label}`,
+      failureMessage: `招标解析“${task.label}”返回的 JSON 格式无效`,
+      schemaHint: task.outputJson,
+      validator: (parsed) => validateBidAnalysisJsonOutput(task, parsed),
+    });
+    return JSON.stringify(validated, null, 2);
+  }
   return aiService.chat({
     messages: buildMessages(fileContent, task, sectionHint),
-    response_format: task.output === 'json' ? { type: 'json_object' } : undefined,
-    logTitle: logTitle || `招标解析-${task.label}`,
+    logTitle: resolvedLogTitle,
   });
 }
 
@@ -284,6 +332,8 @@ async function runBidAnalysisPromptTaskOnce({ aiService, fileContent, fileSegmen
     sectionHint,
     taskLabel: task.label,
     logTitle: `招标解析合并-${task.label}`,
+    schemaHint: task.outputJson,
+    jsonValidator: task.output === 'json' ? (parsed) => validateBidAnalysisJsonOutput(task, parsed) : undefined,
   });
 }
 

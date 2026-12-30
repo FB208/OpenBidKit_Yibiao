@@ -37,12 +37,14 @@ const BUNDLED_COMMANDS = ['rg', 'fd', 'jq'];
 
 const INSTRUCTIONS_PATH = path.join(__dirname, '..', '..', 'resources', 'agent-workspace.md');
 
+// 按运行操作系统生成对应的 Shell 环境与语法说明。
 function getPlatformAgentInstructions(platform = process.platform) {
   if (platform === 'win32') {
     return `## 当前运行环境
 
 - 当前操作系统为 Windows，bash 工具实际使用 Windows PowerShell 5.1。
 - 不要使用 PowerShell 5.1 不支持的 && 或 || 连接命令；优先一次执行一条命令，确需顺序执行时使用分号。
+- 不要使用 2>/dev/null 等 POSIX 重定向写法；读写、编辑和检索文件优先使用原生 read、write、edit、grep 工具。
 - 路径可能包含中文和空格，命令参数中的路径必须使用双引号；文本文件统一按 UTF-8 处理。`;
   }
   if (platform === 'darwin') {

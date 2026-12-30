@@ -16,9 +16,19 @@ function buildRulePageCompilePrompt() {
   const slotGuide = buildUnifiedSlotClassificationGuide({ allowRuleFillBy: true });
   return `请只在当前工作目录内工作。已有材料足以判断时自主执行，不要调用 ask-user。
 
-任务：通读本投标文件中所有“规则和页码”章节的模版正文与初始候选，一次性完成“**本章规则表与表外字段槽位标记（\`template\`） + 逐项条款应答与真实页码引用编制（\`tables\` / \`unresolved\`，及表外普通字段 \`fill\`）**”，结果写入当前工作区根目录下的 \`${RULE_PAGE_OUTPUT_FILE}\`（注意：位于工作区根目录，不在 \`材料/\` 子目录下）。程序会校验结果并统一组装回填 Word，你不直接编辑任何 Word 文件。
+任务：完成本投标文件中所有“规则和页码”章节的“**本章规则表与表外字段槽位标记（\`template\`） + 逐项条款应答与真实页码引用编制（\`tables\` / \`unresolved\`，及表外普通字段 \`fill\`）**”，结果写入当前工作区根目录下的 \`${RULE_PAGE_OUTPUT_FILE}\`（位于工作区根目录，不在 \`材料/\` 子目录下）。程序会校验结果并统一组装回填 Word，你不直接编辑任何 Word 文件。
 
-## 输入材料（直接按相对路径用 \`read\` 读取，无需先运行 \`ls\` 扫描）
+## 标准两步执行协议（严禁跳步盲猜列名，严禁先通读大材料膨胀上下文）
+- **第 1 步：低上下文定槽位、拿精确列规格（先只读 2 份模版小文件！）**
+  1. 首轮**仅并行 \`read\`** \`${CHAPTER_TEXT_INPUT_FILE}\` 与 \`${CHAPTER_CANDIDATES_INPUT_FILE}\`（此时**不要**提前读取 \`招标文件原文.md\`、评分要求、资信库等大文件，也不要运行 \`ls\` 或 \`bash\`）。
+  2. 按下方槽位规范完成 \`template\` 分类，连同空 \`"tables": []\`、\`"unresolved": []\` 写入 \`${RULE_PAGE_OUTPUT_FILE}\`，立即调用一次 \`${VALIDATOR_TOOL_ID}\`（传 \`{"file_path":"${RULE_PAGE_OUTPUT_FILE}"}\`，**不要设** \`task_complete\`）：
+     - 程序会通过 C# 沙盒校验 \`template\` 槽位可执行性，并在工具返回 \`rule_spec\` 中直接给出识别出的全部规则表 \`T1…Tn\` 编号、\`kind\`（\`list\` 现有表 / \`new\` 新建表）、应答依据 \`basis\`、每行精确格子名 \`cells\` / 待填格名 \`fill\` 及表外 \`extra_ai_fields\`（超长预印表若 \`inline_complete=false\`，可按行区间 \`read\` 磁盘上的 \`识别出的规则表规格.json\`）；
+     - 特例：若核对模版正文后本章实际无任何 \`fill_by="rule"\` 规则表，可在第 1 步一并读取 \`材料/全局事实设定.md\` 填好表外 \`fill\` 并直接设 \`task_complete=true\` 一次完成。
+- **第 2 步：按精确列规格定向读材料、一次性填满提交**
+  1. 对照第 1 步返回的 \`rule_spec\`（各表 \`basis\`、\`template_rows\` 精确列名及 \`extra_ai_fields\`），在同一轮并行 \`read\` 所需参考材料（检索条款原文优先用原生 \`grep\` + \`read\` 分段按行读取，不要在 \`bash\` 中运行 \`grep\`/\`sed\` 全量打印）。
+  2. 严格按 \`rule_spec\` 的表格 ID、行号与精确格子名一次性填满 \`tables\`、\`unresolved\`（若 \`extra_ai_fields\` 非空则同步填好顶层 \`fill\`），更新写入 \`${RULE_PAGE_OUTPUT_FILE}\`，直接设置 \`task_complete=true\` 调用 \`${VALIDATOR_TOOL_ID}\`（\`{"file_path":"${RULE_PAGE_OUTPUT_FILE}"}\`）提交进入效果自检。
+
+## 工作区已挂载材料（均直接按相对路径通过 \`read\` / \`grep\` 访问）
 - \`${CHAPTER_TEXT_INPUT_FILE}\`：本任务负责的规则和页码章节完整模版正文（带定位号与初始候选 \`〔c_…〕\`）。
 - \`${CHAPTER_CANDIDATES_INPUT_FILE}\`：各规则章节的 \`chapter_id\`、\`rule_basis\`、明确的应答依据说明 \`basis_note\` 及初始候选 \`candidates\`。
 - \`${OUTLINE_INPUT_FILE}\`：本投标文件完整目录（带目录编号、处理方式与说明）。
@@ -34,7 +44,7 @@ ${slotGuide}
    - 凡属按招标文件逐条列出的规则表（评分因素页码检索表、技术/商务要求点对点应答表、偏离表等），将其数据行中需由我方填写的单元格（含预扫描已标出的空单元格、纯省略号格、空样板行序号格；若某待填格含其他预印示例文字未被自动标出，可在 \`template.positions\` 中用 \`op: "span"\` / \`op: "insert"\` 补充）按列命名并全部设为 \`fill_by: "rule"\`（同一数据行中的其他非待填候选放入 \`ignored_candidate_ids\` 或一并设为 \`rule\`）；
    - 若某规则章节原模版没有现成表格、只有编制说明段落或仅标题，在 \`template.positions\` 中对该说明顶层段落（或标题段）补充一个 \`op: "table"\` 位置并在 \`template.fields\` 中设为 \`fill_by: "rule"\`；
    - 若章节表前或表底另有 \`项目名称\`、\`投标人名称\`、\`投标日期\` 等普通字段，在 \`template.fields\` 中设为 \`fill_by: "ai"\` 并在可选的顶层 \`fill\` 对象中给出取值（签章位置设为 \`fill_by: "manual"\`）。
-2. 程序按 \`${CHAPTER_CANDIDATES_INPUT_FILE}\` 中的章节顺序自动为识别出的规则表依次编号 \`T1, T2, …\`（同一章内先按现有 \`fill_by="rule"\` 表格出现顺序编号，再按 \`op="table"\` 新建表槽位顺序编号；调用 \`${VALIDATOR_TOOL_ID}\` 时会在工作区写出精确的 \`识别出的规则表规格.json\` 供核对各行格子名称）。
+2. 程序按 \`${CHAPTER_CANDIDATES_INPUT_FILE}\` 中的章节顺序自动为识别出的规则表依次编号 \`T1, T2, …\`（同一章内先按现有 \`fill_by="rule"\` 表格出现顺序编号，再按 \`op="table"\` 新建表槽位顺序编号；严格按上方【标准两步执行协议】先以空 \`"tables": []\`、\`"unresolved": []\` 调一次 \`${VALIDATOR_TOOL_ID}\` 从返回 \`rule_spec\` 拿到精确的 \`T1…Tn\` 编号、行号与格子名后，再进入第 2 步填表提交）。
 
 ### 条款应答、真实资信页码核验与具体产品型号绑定红线（极其重要）
 1. **逐条完整应答**：按每张表的标题、分段行、表注及 \`basis_note\` 确定其应答招标文件哪一部分条款，按原文顺序逐条列出，不遗漏、不合并（原文写“详见××”时展开所引用的具体条款逐条应答）。
@@ -59,9 +69,25 @@ ${slotGuide}
 {
   "template": {
     "fields": [
-      { "name": "评分检索表页码", "subject": "评分因素检索表", "fill_by": "rule", "candidate_ids": ["c_01", "c_02"] }
+      { "name": "项目名称", "subject": "本项目", "fill_by": "ai", "candidate_ids": ["c_00"] },
+      { "name": "投标人代表签字", "subject": "投标人代表", "fill_by": "manual", "candidate_ids": ["c_09"] },
+      { "name": "评分检索表页码", "subject": "评分因素检索表", "fill_by": "rule", "candidate_ids": ["c_01", "c_02"] },
+      { "name": "商务要求应答表", "subject": "商务要求点对点应答表", "fill_by": "rule", "candidate_ids": ["p_new_tbl"] }
     ],
-    "ignored_candidate_ids": []
+    "ignored_candidate_ids": [],
+    "positions": [
+      { "id": "p_new_tbl", "at": "b18", "op": "table" }
+    ],
+    "removals": [
+      { "at": "b1", "text": "附件7-1", "kind": "heading-number" }
+    ]
+  },
+  "fill": {
+    "values": [
+      { "name": "项目名称", "value": "××项目" }
+    ],
+    "rows": [],
+    "unresolved": []
   },
   "tables": [
     {
@@ -69,7 +95,15 @@ ${slotGuide}
       "rows": [
         { "from": 1 },
         { "from": 2, "values": { "页码": "{{页码文字:5}}" } },
-        { "like": 2, "values": { "序号": "2", "评分因素": "产品认证", "评分标准": "...", "页码": "" } }
+        { "like": 2, "values": { "序号": "2", "评分因素": "产品认证", "评分标准": "提供3C认证证书复印件", "页码": "" } }
+      ]
+    },
+    {
+      "id": "T2",
+      "columns": ["序号", "招标要求", "投标应答", "偏离说明", "备注"],
+      "rows": [
+        { "group": "一、报价要求" },
+        { "values": { "序号": "1", "招标要求": "投标报价以人民币填列。", "投标应答": "完全满足。我方报价以人民币填列……", "偏离说明": "无偏离", "备注": "详见{{页码文字:4}}" } }
       ]
     }
   ],
@@ -78,8 +112,8 @@ ${slotGuide}
   ]
 }
 \`\`\`
-（若本章表外有 \`fill_by="ai"\` 普通字段，一并在顶层附带 \`"fill": {"values":[...],"rows":[],"unresolved":[]}\`。）
-写入根目录下的 \`${RULE_PAGE_OUTPUT_FILE}\` 后，直接设置 \`task_complete=true\` 调用 \`${VALIDATOR_TOOL_ID}\`（\`{"file_path":"${RULE_PAGE_OUTPUT_FILE}"}\`）完成校验与提交。`;
+（注：表外无 \`fill_by="ai"\` 普通字段时省略顶层 \`fill\`；现有模版表格沿用原结构时不写 \`rebuild\` 与 \`columns\`，推翻现有模版表格重建时同时写 \`"rebuild": true\` 与 \`columns\`，\`op="table"\` 新建表如上例 \`T2\` 只写 \`columns\` 禁止写 \`rebuild\`；某格因缺件留空 \`""\` 时必须同步在顶层 \`unresolved\` 中登记对应的 \`{id, row, column, reason}\`；\`removals[*]\` 必填 \`at\` 与 \`text\`，严禁与 \`positions\` 在同一段落文本范围重叠。）
+完成第 2 步完整结果写入根目录下的 \`${RULE_PAGE_OUTPUT_FILE}\` 后，直接设置 \`task_complete=true\` 调用一次 \`${VALIDATOR_TOOL_ID}\`（\`{"file_path":"${RULE_PAGE_OUTPUT_FILE}"}\`）完成校验与提交（禁止写完完整结果后先传 \`task_complete=false\` 试探通过再重复调第二次，也禁止另写临时脚本自查 JSON；若存在阻塞错误程序会自动退回供你修复）。`;
 }
 
 // 基础分类声明：规则和页码（通过各商务分类声明的 beforeModes 自动排在全部商务章节落盘之后、flow:business-render 之前）。
@@ -190,7 +224,7 @@ function getValidationRules(req) {
 1. **表格完整无空列**：逐表核对预览中的每一行——确认序号列连续无空缺、各列内容完整无意外空白格、招标条款逐条覆盖无遗漏。
 2. **证明材料页码零虚指**：逐行复核检索表中所有要求提供证书/检测报告/业绩合同/社保证明的条目——凡资信库缺失或 \`${BUSINESS_SUMMARY_INPUT_FILE}\` 中列为 \`unresolved_fields\` 的缺证项，确认已列入 \`unresolved\`（呈现待填写提示），绝未盲指某节无关技术方案凑页码；资信库已附入某商务章节或跨轨挂在某技术小节后的证明材料，确认已准确指向对应目录编号。
 3. **点对点技术应答型号绑定**：若包含技术要求点对点应答表/偏离表，确认所有设备参数应答均已写明我方所投具体品牌与规格型号（与 \`材料/已核定分项报价台账.json\` 一致），绝未照抄招标原文中的“包括但不限于”“推荐品牌”等提问词。
-如需调整，修改 \`${RULE_PAGE_OUTPUT_FILE}\` 后再次调用 \`${VALIDATOR_TOOL_ID}\`（\`task_complete=true\`）校验通过；确认无误后简要说明通过并结束。`,
+若预览核对无误、无需修改 \`${RULE_PAGE_OUTPUT_FILE}\`，直接简短说明通过即可结束（严禁在未修改 JSON 文件的情况下重复调用 \`${VALIDATOR_TOOL_ID}\` 或另写脚本重复检查）；仅当确需调整时，修改 \`${RULE_PAGE_OUTPUT_FILE}\` 后再次调用 \`${VALIDATOR_TOOL_ID}\`（\`task_complete=true\`）提交。`,
     });
   }
   return { hardRules, agentReviews };

@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {
   CONTENT_MODES,
+  UNCLASSIFIED_CONTENT_MODE,
   NODE_ID_PATTERN,
   RULE_BASES,
   numberOutline,
@@ -70,8 +71,9 @@ const SOURCE_RANGE_SCHEMA = {
   },
 };
 
-// formatFields 只用于一级目录阶段，允许节点携带原文位置和“中标后使用”标记。
-function createDirectoryNodeSchema(level, formatFields = false) {
+// formatFields 只用于一级目录阶段，允许节点携带原文位置和“中标后使用”标记；allowUnclassified 仅用于目录 AI 调整放行既有待分类叶子。
+function createDirectoryNodeSchema(level, formatFields = false, { allowUnclassified = false } = {}) {
+  const allowedModes = allowUnclassified ? [...CONTENT_MODES, UNCLASSIFIED_CONTENT_MODE] : CONTENT_MODES;
   const baseProperties = {
     id: { anyOf: [{ type: 'string', pattern: NODE_ID_PATTERN }, { type: 'null' }] },
     number: { type: 'string' },
@@ -89,7 +91,7 @@ function createDirectoryNodeSchema(level, formatFields = false) {
     additionalProperties: false,
     properties: {
       ...baseProperties,
-      content_mode: { type: 'string', enum: CONTENT_MODES },
+      content_mode: { type: 'string', enum: allowedModes },
       rule_basis: { type: 'string', enum: RULE_BASES },
     },
     allOf: [
@@ -107,7 +109,7 @@ function createDirectoryNodeSchema(level, formatFields = false) {
         children: {
           type: 'array',
           minItems: 1,
-          items: createDirectoryNodeSchema(level + 1, formatFields),
+          items: createDirectoryNodeSchema(level + 1, formatFields, { allowUnclassified }),
         },
       },
     };
@@ -117,6 +119,7 @@ function createDirectoryNodeSchema(level, formatFields = false) {
 }
 
 const ROOT_NODE_SCHEMA = createDirectoryNodeSchema(1, false);
+const ADJUSTMENT_ROOT_NODE_SCHEMA = createDirectoryNodeSchema(1, false, { allowUnclassified: true });
 
 const OUTLINE_JSON_SCHEMA = {
   type: 'object',
@@ -127,6 +130,19 @@ const OUTLINE_JSON_SCHEMA = {
       type: 'array',
       minItems: 1,
       items: ROOT_NODE_SCHEMA,
+    },
+  },
+};
+
+const OUTLINE_ADJUSTMENT_JSON_SCHEMA = {
+  type: 'object',
+  required: ['outline'],
+  additionalProperties: false,
+  properties: {
+    outline: {
+      type: 'array',
+      minItems: 1,
+      items: ADJUSTMENT_ROOT_NODE_SCHEMA,
     },
   },
 };
@@ -344,13 +360,14 @@ function normalizeWordControlOptions(value) {
   };
 }
 
+// 按篇幅字数与单节字数推算 AI 生成正文目标小节数；仅设字数上限时保底至少 1 节。
 function deriveTargetLeafCount(options) {
   const sectionWords = options.sectionWords > 0 ? options.sectionWords : DEFAULT_ESTIMATED_SECTION_WORDS;
   if (options.minimumWords > 0 && options.maximumWords > 0) {
     return Math.ceil(((options.minimumWords + options.maximumWords) / 2) / sectionWords);
   }
   if (options.maximumWords > 0) {
-    return Math.floor(options.maximumWords / sectionWords) - 2;
+    return Math.max(1, Math.floor(options.maximumWords / sectionWords) - 2);
   }
   if (options.minimumWords > 0) {
     return Math.ceil(options.minimumWords / sectionWords) + 2;
@@ -358,7 +375,7 @@ function deriveTargetLeafCount(options) {
   return null;
 }
 
-// 独立成册时每个技术分支至少保留根节点作为正文叶子；字数允许时再推荐向下展开。
+// 每个已锁定固定 AI 叶子与每个技术挂载分支至少占 1 个正文小节；字数预算低于结构下限时自动上调。
 function enforceMinimumLeafTarget(targetLeafCount, fixedAiLeafCount, technicalBranchCount) {
   if (targetLeafCount === null) return null;
   const minimumLeafCount = fixedAiLeafCount + technicalBranchCount;
@@ -373,6 +390,7 @@ function buildFinalOutline(candidate, knownIds = new Set()) {
 
 const outputAjv = new Ajv({ allErrors: true, strict: true });
 const validateOutlineSchema = outputAjv.compile(OUTLINE_JSON_SCHEMA);
+const validateOutlineAdjustmentSchema = outputAjv.compile(OUTLINE_ADJUSTMENT_JSON_SCHEMA);
 const validateStandaloneTechInitialSchema = outputAjv.compile(STANDALONE_TECH_INITIAL_SCHEMA);
 const validateFormatOutlineSchema = outputAjv.compile(FORMAT_OUTLINE_JSON_SCHEMA);
 
@@ -441,11 +459,30 @@ function collectOutlineIdIssues(outline, knownIds) {
   return issues;
 }
 
-// 目录生成与调整共用解析及身份校验；按调用方原有规则检查 Schema，通过后才分配新节点 ID。
-function validateOutlineOutput(content, knownIds = new Set(), { checkSchema = true } = {}) {
-  const report = validateJsonOutput(content, OUTLINE_OUTPUT_FILE, checkSchema ? validateOutlineSchema : null);
+// 目录生成与调整共用解析、严格 Schema 及身份校验；目录调整仅允许原有未分类节点保留 unclassified，禁止新增或退化为待分类。
+function validateOutlineOutput(content, knownIds = new Set(), { allowUnclassifiedIds = null } = {}) {
+  const schemaValidator = allowUnclassifiedIds ? validateOutlineAdjustmentSchema : validateOutlineSchema;
+  const report = validateJsonOutput(content, OUTLINE_OUTPUT_FILE, schemaValidator);
   if (report.issues.length) return report;
   report.issues.push(...collectOutlineIdIssues(report.value?.outline, knownIds));
+  if (allowUnclassifiedIds && !report.issues.length) {
+    const checkUnclassified = (items, parentPath) => {
+      (items || []).forEach((item, index) => {
+        const nodePath = `${parentPath}/${index}`;
+        if (item.children?.length) {
+          checkUnclassified(item.children, `${nodePath}/children`);
+        } else if (item.content_mode === UNCLASSIFIED_CONTENT_MODE && (!item.id || !allowUnclassifiedIds.has(item.id))) {
+          report.issues.push({
+            severity: 'blocking',
+            file: OUTLINE_OUTPUT_FILE,
+            path: `${nodePath}/content_mode`,
+            message: `新增或修改分类的叶子节点“${item.title}”必须指定正式 content_mode，不得设为 unclassified`,
+          });
+        }
+      });
+    };
+    checkUnclassified(report.value?.outline, '/outline');
+  }
   if (!report.issues.length) report.value = buildFinalOutline(report.value, knownIds);
   return report;
 }
@@ -870,13 +907,16 @@ function createInitialPrompt(taskInstruction, { noTechnicalScoreMode = false, te
     : '我们的目标是为单独装订的技术文件准备一级目录。技术正文的一级目录必须直接对应技术评分大项。';
   const hasBlocks = tenderStructure ? [...tenderStructure.units.values()].some((unit) => unit.kind === 'blocks') : false;
   const hasLines = tenderStructure ? tenderStructure.units.has(MARKDOWN_STRUCTURE_FILE) : false;
+  const sourceShapeHint = tenderStructure?.multipleSources
+    ? '{"start":10,"end":25,"source":"来源路径或文件名"}（start 含、end 不含）'
+    : '{"start":10,"end":25}（start 含、end 不含）';
   const appendixInstruction = tenderStructure
-    ? `8. 招标原文结构已一并提供（${[hasBlocks ? AGENT_BLOCKS_FILE : '', hasLines ? MARKDOWN_STRUCTURE_FILE : ''].filter(Boolean).join('、')}）。请在全部技术评分大项之后，核对招标文件的投标文件格式章节是否附有归属于施工组织设计/技术实施部分的工程附表（${ENGINEERING_APPENDIX_RULE}）：若招标文件明确给出了此类工程附表，按原文顺序追加在技术评分大项之后（每个独立附表条目作为一个 content_mode="engineering-appendix" 的叶子节点，并填写对应的 source 原文区间${tenderStructure.multipleSources ? '，含 source 来源路径' : ''}；也可按原文归在一个“工程附表”父节点下）；若招标文件没有工程附表，不要自行添加任何 engineering-appendix 节点。不得加入投标函、授权委托书、资格审查、业绩表、报价清单等商务章节。`
+    ? `8. 招标原文结构已一并提供（${[hasBlocks ? AGENT_BLOCKS_FILE : '', hasLines ? MARKDOWN_STRUCTURE_FILE : ''].filter(Boolean).join('、')}）。请在全部技术正文大项之后，核对招标文件的投标文件格式章节是否附有归属于施工组织设计/技术实施部分的工程附表（${ENGINEERING_APPENDIX_RULE}）：若招标文件明确给出了此类工程附表，按原文顺序追加在技术正文大项之后（每个独立附表条目作为一个 content_mode="engineering-appendix" 的叶子节点，并填写对应的 source 原文区间 ${sourceShapeHint}；也可按原文归在一个“工程附表”父节点下）；若招标文件没有工程附表，不要自行添加任何 engineering-appendix 节点。不得加入投标函、授权委托书、资格审查、业绩表、报价清单等商务章节。`
     : '8. 不得加入投标函、授权委托书、资格审查、业绩表、报价清单等商务章节。';
   const modeRequirements = noTechnicalScoreMode
     ? `5. 本模式只生成技术文件独立分册：技术正文的一级目录必须是适合展开技术正文的专业主题，content_mode 必须为 ai-generate。
 6. 招标文件已确认没有可用的技术评分项。优先采用已有资料中的明确要求；资料没有给出目录结构时，根据项目类型和专业经验补充通用、合理的技术方案主题，但不得编造具体项目事实、参数、业绩或承诺。
-7. 技术正文不得创建“技术方案”“项目管理方案”“监理大纲”“施工组织设计”“技术标”等外层总目录。
+7. 技术正文不得创建“技术方案”“项目管理方案”“监理大纲”“施工组织设计”“技术标”等外层总目录。结构示例：{"outline":[{"id":null,"title":"项目总体实施方案","description":"项目实施总体规划与技术路线","content_mode":"ai-generate"},{"id":null,"title":"质量与安全保障措施","description":"质量控制与安全文明保障措施","content_mode":"ai-generate"}]}。
 ${appendixInstruction}`
     : `5. 本模式只生成技术文件独立分册：技术正文部分只能保留适合展开技术正文的评分大项，content_mode 必须为 ai-generate。
 6. 每个技术正文一级目录直接对应一个技术评分大项，并保持评分大项的原顺序和正式表述；不得创建“技术方案”“项目管理方案”“监理大纲”“施工组织设计”“技术标”等外层总目录。
@@ -921,7 +961,7 @@ ${createOutputFileRequirements('children_generation')}
 4. ${leafInstruction}目录质量优先于机械凑数。
 5. ${LEAF_CATEGORY_RULE}
 6. 目录最多六级，已有节点保留 id，新节点 id 填 null；number 是程序计算的显示编号。AI 扩展的目录尽量避免只有一个子节点的冗余层级。
-7. title 只写正式、专业的纯标题，不包含章节编号或 Markdown 标记；避免重复、近义和空泛目录。
+7. title 只写正式、专业的纯标题，不包含章节编号或 Markdown 标记；避免重复、近义和空泛目录。完整结构示例：{"outline":[{"id":"已有锁定或根节点ID","title":"章节标题","description":"章节说明","children":[{"id":null,"title":"具体方案一","description":"具体方案说明","content_mode":"ai-generate"},{"id":null,"title":"具体方案二","description":"具体方案说明","content_mode":"ai-generate"}]}]}（未展开的锁定叶子保留 {"id":"已有节点ID","title":"...","description":"...","content_mode":"template-fill"}，父节点不含 content_mode、叶子不含 children）。
 8. 程序已为 ${OUTLINE_OUTPUT_FILE} 预置 Schema，可用 json-validation 自查，只传 file_path；本阶段结束后程序统一校验，不通过会退回问题清单继续修复。`;
 }
 
@@ -984,7 +1024,7 @@ function createChildrenPrompt({ hasOriginalPlan, originalOnly, targetLeafCount, 
     : '每个 branch 的 mappings 必须在该分支的 score_item_level 层级生成对应节点（挂载节点本身为第 1 层）。';
   const standaloneLeafInstruction = standaloneTechnical
     ? 'leaf_count=1 表示保留对应一级目录本身作为叶子，不得为其生成 children；leaf_count>=2 时才向下展开。'
-    : '';
+    : 'leaf_count=1 表示该挂载分支只保留 1 个 ai-generate 叶子（score_item_level=1 时保留挂载节点本身作为叶子不生成 children；score_item_level>=2 时只展开到规划层级不再继续向下拆分）。';
   const outlineExample = standaloneTechnical
     ? `{"outline":[{"id":"已有根节点ID","title":"评分大项一","description":"评分大项说明","children":[{"id":null,"title":"响应内容一","description":"具体响应内容","content_mode":"ai-generate"},{"id":null,"title":"响应内容二","description":"具体响应内容","content_mode":"ai-generate"}]}]}`
     : `{"outline":[{"id":"已锁定节点ID","title":"已锁定的模板填写目录","description":"目录说明","content_mode":"template-fill"},{"id":"已锁定挂载节点ID","title":"施工组织设计","description":"挂载节点说明","children":[{"id":null,"title":"评分大项","description":"评分大项说明","children":[{"id":null,"title":"具体方案一","description":"具体方案说明","content_mode":"ai-generate"},{"id":null,"title":"具体方案二","description":"具体方案说明","content_mode":"ai-generate"}]},{"id":null,"title":"另一评分大项","description":"评分大项说明","content_mode":"ai-generate"}]}]}`;
@@ -1030,7 +1070,7 @@ ${createOutputFileRequirements('leaf_adjustment')}
 1. 用户选择“接受当前结果”时，不要修改 ${OUTLINE_OUTPUT_FILE}。
 ${adjustmentBoundary}
 ${noTechnicalScoreMode && originalOnly ? ORIGINAL_ONLY_DIRECTORY_RULE : ''}
-5. 不要机械增加重复、空泛或近义目录。程序已为 ${OUTLINE_OUTPUT_FILE} 预置 Schema，可用 json-validation 自查，只传 file_path；本阶段结束后程序统一校验，不通过会退回问题清单继续修复。`;
+5. 不要机械增加重复、空泛或近义目录。完整节点结构示例：{"outline":[{"id":"已有节点ID","title":"章节标题","description":"章节说明","children":[{"id":null,"title":"小节标题","description":"小节说明","content_mode":"ai-generate"}]}]}。程序已为 ${OUTLINE_OUTPUT_FILE} 预置 Schema，可用 json-validation 自查，只传 file_path；本阶段结束后程序统一校验，不通过会退回问题清单继续修复。`;
 }
 
 // 构造无技术评分项模式的最终审核规则，仅检查结构和专业合理性。
@@ -1051,11 +1091,11 @@ ${originalOnly
 
 审核与修复流程：
 1. 必须先完整审核并形成问题清单，不得边审核边修改。
-2. 没有问题时不要修改 ${OUTLINE_OUTPUT_FILE}；写入 ${OUTLINE_REVIEW_FILE}，status=passed、issues=[]、user_feedback=""。
-3. 仅标题专业化和明显重复子目录合并可静默修复并设置 status=simple_fix；一级目录调整、增加或拆分目录、明显结构重排和叶子数量超出合理范围必须先集中调用一次 ask-user。
-4. 用户要求修改时设置 status=user_feedback；用户要求保留现状时不修改目录并设置 status=user_refuse。修改完成后不得再次询问。
+2. 没有问题时不要修改 ${OUTLINE_OUTPUT_FILE}；写入 ${OUTLINE_REVIEW_FILE}，status=passed、issues=[]、user_feedback=""，summary 说明通过原因。
+3. 发现问题时，为每条问题完整记录 category、problem、repair 和 confirmation_required（布尔值）。仅标题专业化和明显重复子目录合并可设 confirmation_required=false 并静默修复（status=simple_fix、user_feedback=""）；一级目录调整、增加或拆分目录、明显结构重排和叶子数量超出合理范围必须设 confirmation_required=true 并先集中调用一次 ask-user。
+4. 用户要求修改时更新 ${OUTLINE_OUTPUT_FILE} 并设置 status=user_feedback（将用户回答原文写入 user_feedback）；用户要求保留现状时不修改目录并设置 status=user_refuse。修改完成后不得再次询问。
 5. 已锁定的非挂载目录（含工程附表和商务子目录）的数量、顺序、层级、标题和描述不得修改。所有叶子保留合法 content_mode，父节点不含 content_mode，目录最多六级，id 与实际父子位置一致。
-6. issues 的 category 只能使用 leaf-count、duplicate-directory 或 professional-structure。最终将完整问题清单和处理结果写入 ${OUTLINE_REVIEW_FILE}。
+6. issues 的 category 只能使用 leaf-count、duplicate-directory 或 professional-structure。最终将完整问题清单和处理结果写入 ${OUTLINE_REVIEW_FILE}：无问题完整格式为 {"status":"passed","issues":[],"user_feedback":"","summary":"审核通过原因"}；有问题完整格式为 {"status":"user_feedback","issues":[{"category":"duplicate-directory","problem":"问题说明","repair":"修复方案","confirmation_required":true}],"user_feedback":"用户回答原文","summary":"处理结果"}。
 7. 程序已为 ${OUTLINE_OUTPUT_FILE} 和 ${OUTLINE_REVIEW_FILE} 预置 Schema，可用 json-validation 自查，只传 file_path；本阶段结束后程序统一校验两份文件，不通过会退回问题清单继续修复。未修改 ${OUTLINE_OUTPUT_FILE} 时不要为了校验而重写目录。
 
 本阶段输入材料：
@@ -1165,6 +1205,59 @@ async function runOutlineGenerationTaskV2({ agentService, ordinaryAgentService, 
       const planningReport = validateScorePlanningOutline(candidate.output_content, outputs[SCORE_DIRECTORY_PLAN_FILE], confirmedOutline);
       issues.push(...planningReport.issues);
       Object.assign(outputs, planningReport.value);
+    }
+    // 叶子分配阶段核对分支 node_id 全覆盖无重复，且分配总数与可分配预算严格一致。
+    if (meta.workflow_stage === 'leaf_allocation' && !issues.length) {
+      const allocData = outputs[LEAF_ALLOCATION_FILE];
+      const expectedBranchIds = new Set(technicalBranches.map(branch => branch.node_id));
+      const seenBranchIds = new Set();
+      let sumLeaves = 0;
+      for (const [idx, item] of (allocData?.allocations || []).entries()) {
+        if (!expectedBranchIds.has(item.node_id)) {
+          issues.push({
+            severity: 'blocking',
+            file: LEAF_ALLOCATION_FILE,
+            path: `/allocations/${idx}/node_id`,
+            message: `${LEAF_ALLOCATION_FILE} 包含非技术挂载分支 node_id：${item.node_id}`,
+          });
+        } else if (seenBranchIds.has(item.node_id)) {
+          issues.push({
+            severity: 'blocking',
+            file: LEAF_ALLOCATION_FILE,
+            path: `/allocations/${idx}/node_id`,
+            message: `${LEAF_ALLOCATION_FILE} 中 node_id 重复：${item.node_id}`,
+          });
+        }
+        seenBranchIds.add(item.node_id);
+        sumLeaves += Number(item.leaf_count || 0);
+      }
+      const missingBranchIds = [...expectedBranchIds].filter(id => !seenBranchIds.has(id));
+      if (missingBranchIds.length) {
+        issues.push({
+          severity: 'blocking',
+          file: LEAF_ALLOCATION_FILE,
+          path: '/allocations',
+          message: `${LEAF_ALLOCATION_FILE} 遗漏了技术挂载分支 node_id：${missingBranchIds.join('、')}`,
+        });
+      }
+      if (allocatedAiLeafCount !== null) {
+        if (allocData.mode !== 'allocated' || allocData.allocatable_ai_leaf_count !== allocatedAiLeafCount) {
+          issues.push({
+            severity: 'blocking',
+            file: LEAF_ALLOCATION_FILE,
+            path: '/allocatable_ai_leaf_count',
+            message: `${LEAF_ALLOCATION_FILE} 须保持 mode="allocated" 且 allocatable_ai_leaf_count=${allocatedAiLeafCount}`,
+          });
+        }
+        if (sumLeaves !== allocatedAiLeafCount) {
+          issues.push({
+            severity: 'blocking',
+            file: LEAF_ALLOCATION_FILE,
+            path: '/allocations',
+            message: `${LEAF_ALLOCATION_FILE} 各分支 leaf_count 之和为 ${sumLeaves}，必须精确等于 allocatable_ai_leaf_count（${allocatedAiLeafCount}）`,
+          });
+        }
+      }
     }
     // 用户未批准一级目录调整时，后续阶段只能在技术挂载节点下扩展，其他已确认节点保持原样。
     if (CONFIRMED_OUTLINE_LOCKED_STAGES.has(meta.workflow_stage) && !allowRootChanges && !issues.length) {
@@ -1489,7 +1582,16 @@ async function runOutlineGenerationTaskV2({ agentService, ordinaryAgentService, 
     .filter(({ item }) => item.content_mode === AI_CONTENT_MODE)
     .map(({ item }) => item.id);
   const requiresTechnicalDirectoryGeneration = confirmedAiLeafIds.length > 0;
-  if (noTechnicalScoreMode) anchorNodeIds = new Set(confirmedAiLeafIds);
+  if (noTechnicalScoreMode) {
+    anchorNodeIds = new Set(confirmedAiLeafIds);
+    if (requiresTechnicalDirectoryGeneration) {
+      const requestedLeafTarget = targetLeafCount;
+      targetLeafCount = enforceMinimumLeafTarget(targetLeafCount, 0, confirmedAiLeafIds.length);
+      if (requestedLeafTarget !== null && targetLeafCount !== requestedLeafTarget) {
+        publish(`已按锁定技术章节结构将 AI 生成叶子目标从 ${requestedLeafTarget} 调整为 ${targetLeafCount}`, 35);
+      }
+    }
+  }
   const extractTemplate = templateItems.length > 0;
 
   publish(
@@ -1643,19 +1745,17 @@ async function runOutlineGenerationTaskV2({ agentService, ordinaryAgentService, 
         }));
         anchorNodeIds = new Set(technicalBranches.map((branch) => branch.node_id));
         allowRootChanges = scoreDirectoryPlan.allow_root_changes === true;
-        // 不作为挂载节点的 AI 叶子保持为单个正文小节，计入固定数量。
+        // 不作为挂载节点的 AI 叶子保持为单个正文小节，计入固定数量；无论独立成册还是完整标，每个技术分支至少保留 1 个正文小节。
         fixedAiLeafCount = collectOutlineLeaves(confirmedOutline)
           .filter(({ item }) => item.content_mode === AI_CONTENT_MODE && !anchorNodeIds.has(item.id)).length;
-        if (standaloneTechnical) {
-          const requestedLeafTarget = targetLeafCount;
-          targetLeafCount = enforceMinimumLeafTarget(
-            targetLeafCount,
-            fixedAiLeafCount,
-            technicalBranches.length,
-          );
-          if (requestedLeafTarget !== null && targetLeafCount !== requestedLeafTarget) {
-            publish(`已按技术分支结构将 AI 生成叶子目标从 ${requestedLeafTarget} 调整为 ${targetLeafCount}`, 50);
-          }
+        const requestedLeafTarget = targetLeafCount;
+        targetLeafCount = enforceMinimumLeafTarget(
+          targetLeafCount,
+          fixedAiLeafCount,
+          technicalBranches.length,
+        );
+        if (requestedLeafTarget !== null && targetLeafCount !== requestedLeafTarget) {
+          publish(`已按技术分支结构将 AI 生成叶子目标从 ${requestedLeafTarget} 调整为 ${targetLeafCount}`, 50);
         }
         allocatedAiLeafCount = targetLeafCount === null ? null : targetLeafCount - fixedAiLeafCount;
         if (allocatedAiLeafCount !== null && technicalBranches.length > 1) {
@@ -1945,6 +2045,7 @@ module.exports = {
   runOutlineGenerationTaskV2,
   OUTLINE_OUTPUT_FILE,
   OUTLINE_JSON_SCHEMA,
+  OUTLINE_ADJUSTMENT_JSON_SCHEMA,
   buildFinalOutline,
   validateOutlineOutput,
   validateScorePlanningOutline,
@@ -1959,5 +2060,6 @@ module.exports = {
   createOutputFileRequirements,
   createOutputRepairPrompt,
   appendInlineInputFiles,
+  deriveTargetLeafCount,
   enforceMinimumLeafTarget,
 };

@@ -403,11 +403,23 @@ ${editableSection}
 ${categoryRules.join('\n')}
 选择顺序：${orderHints.join('；')}。
 ${previous.length ? `\n这是第 ${attempt} 次诊断。之前的情况：\n${describePrevious(previous)}\n请结合上次诊断及之后的实际结果，避免重复无效做法，决定本次结论。\n` : ''}
-输出字段：
+输出字段（严格纯 JSON 对象，禁止未声明属性；注意 evidence 必须是非空字符串数组 string[]，不得写成对象数组）：
 - category：${categories.join('、')} 之一；
 - cause：问题直接原因，一两句话；
-- evidence：依据数组，每项写明出处和内容；
-${allowRetry ? '- repair_summary：category 为 retry 时必填；\n' : ''}${allowGuide ? '- guidance：category 为 guide 时必填（retry 时可选）；\n' : ''}- user_message：category 为 ${categories.filter(item => item === 'stop' || item === 'finish').join(' 或 ')} 时必填。
+- evidence：字符串数组（至少 1 条），每条格式为“出处：具体依据内容”；
+${allowRetry ? '- repair_summary：category 为 retry 时必填字符串；\n' : ''}${allowGuide ? '- guidance：category 为 guide 时必填字符串（retry 时可选）；\n' : ''}- user_message：category 为 ${categories.filter(item => item === 'stop' || item === 'finish').join(' 或 ')} 时必填字符串。
+
+完整 JSON 结构示例：
+\`\`\`json
+{
+  "category": "${allowGuide ? 'guide' : 'stop'}",
+  "cause": "直接故障原因简述",
+  "evidence": [
+    "${SESSION_RECORD_FILE} 第 6 轮：具体报错与参数内容"
+  ],
+  ${allowGuide ? '"guidance": "下一步直接调用对应工具的具体参数与完成标记说明"' : '"user_message": "面向用户的通俗中文说明及可执行下一步建议"'}
+}
+\`\`\`
 
 提交与结束：
 将诊断结论写入当前工作区的 ${DIAGNOSIS_OUTPUT_FILE}，用 json-validation 自查。在提交结论的最后一次工具调用中设置 task_complete=true，结束本任务。`;

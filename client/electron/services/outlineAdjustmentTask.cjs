@@ -1,9 +1,14 @@
-const { collectOutlineIds, ruleBasisFields } = require('./technicalPlanOutline.cjs');
+const {
+  UNCLASSIFIED_CONTENT_MODE,
+  collectOutlineIds,
+  collectOutlineLeaves,
+  ruleBasisFields,
+} = require('./technicalPlanOutline.cjs');
 const { OUTLINE_AGENT_TASK_KEY } = require('./outlineGenerationAgentV2Config.cjs');
 const { LEAF_CATEGORY_RULE } = require('./outlineFormatExtraction.cjs');
 const {
   OUTLINE_OUTPUT_FILE,
-  OUTLINE_JSON_SCHEMA,
+  OUTLINE_ADJUSTMENT_JSON_SCHEMA,
   validateOutlineOutput,
   formatProgressTitle,
 } = require('./outlineGenerationTaskV2.cjs');
@@ -38,7 +43,7 @@ ${requirement}
 1. 以当前文件为准，先定位用户要求涉及的节点或事实项，并读取必要上下文。优先使用 edit 局部修改；涉及多个节点或条目的统一调整时，可使用 bash 配合 node、jq 处理。
 2. 修改后仍须保持完整根结构 {"outline":[一级目录节点]}：已有节点 id 原样保留，新节点 id 填 null，由程序分配唯一 ID；数组顺序决定排序，number 是程序计算的显示编号，不得填入 id。
 3. ${LEAF_CATEGORY_RULE}
-4. 目录最多六级，新增的目录尽量避免只有一个子节点的冗余层级；title 只写纯标题，不包含章节编号或 Markdown 标记。
+4. 目录最多六级，新增的目录尽量避免只有一个子节点的冗余层级；title 只写纯标题，不包含章节编号或 Markdown 标记。标准结构示例：{"outline":[{"id":"已有父节点ID","title":"章节标题","description":"章节说明","children":[{"id":null,"title":"新增小节标题","description":"小节说明","content_mode":"ai-generate"},{"id":"已有规则表ID","title":"评分索引表","description":"评分页码索引","content_mode":"rule-page","rule_basis":"both"}]}]}（父节点只含 children 不含 content_mode，叶子节点必填正式 content_mode 且不含 children；rule-page 叶子的 rule_basis 只能取 "technical"、"business" 或 "both"）。
 5. 如果用户要求含糊或存在多种理解，选择最符合投标文件专业惯例的做法直接执行，不要调用 ask-user 反复确认；只有当要求明显违反上述结构规则且无法合理变通时，才在最终回复中说明未执行的部分及原因。
 6. 将调整结果保存到 ${OUTLINE_OUTPUT_FILE}，保存后保持完整文件结构和未涉及内容。程序已为该文件预置 Schema，写入后调用 json-validation，只传 {"file_path":"${OUTLINE_OUTPUT_FILE}"}；校验失败后必须先修改文件，再重新校验。
 7. 全部完成后，用简体中文输出一段简短的最终总结（不超过 200 字，不使用 Markdown 标题），说明本次实际做了哪些目录调整；如有未能执行的要求，一并说明原因。该总结会直接展示给用户。`;
@@ -84,6 +89,13 @@ async function runOutlineAdjustmentTask({ agentService, workspaceStore, updateTa
     error: null,
   });
 
+  const existingOutlineIds = collectOutlineIds(storedPlan.outlineData.outline);
+  const existingUnclassifiedIds = new Set(
+    collectOutlineLeaves(storedPlan.outlineData.outline)
+      .filter(({ item }) => item.content_mode === UNCLASSIFIED_CONTENT_MODE)
+      .map(({ item }) => item.id),
+  );
+
   const agentResult = await agentService.runTask({
     task_id: task.task_id,
     title: '技术方案目录 AI 调整',
@@ -99,11 +111,13 @@ async function runOutlineAdjustmentTask({ agentService, workspaceStore, updateTa
       mode: 'resume',
     },
     initial_stage: 'outline-adjustment',
-    json_validation_schemas: { [OUTLINE_OUTPUT_FILE]: OUTLINE_JSON_SCHEMA },
+    json_validation_schemas: { [OUTLINE_OUTPUT_FILE]: OUTLINE_ADJUSTMENT_JSON_SCHEMA },
     max_retries: 0,
     onActivity: publishAgentActivity,
     validateOutput(candidate) {
-      return validateOutlineOutput(candidate.output_content, collectOutlineIds(storedPlan.outlineData.outline), { checkSchema: false });
+      return validateOutlineOutput(candidate.output_content, existingOutlineIds, {
+        allowUnclassifiedIds: existingUnclassifiedIds,
+      });
     },
     async continueTask(_candidate, meta) {
       await meta.writeFiles([{ path: OUTLINE_OUTPUT_FILE, content: JSON.stringify(meta.validation_result, null, 2) }]);
@@ -152,4 +166,4 @@ async function runOutlineAdjustmentTask({ agentService, workspaceStore, updateTa
   });
 }
 
-module.exports = { runOutlineAdjustmentTask };
+module.exports = { createOutlineAdjustmentPrompt, runOutlineAdjustmentTask };

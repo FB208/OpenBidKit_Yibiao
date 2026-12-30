@@ -430,11 +430,21 @@ function createMaterialCatalog({
           appendixSpecs: loadOrExtractAppendixSpecs(plan),
         };
       },
-      collectFiles: () => {
+      collectFiles: (options = {}) => {
         const plan = workspaceStore.loadTechnicalPlan();
         const specs = loadOrExtractAppendixSpecs(plan);
+        const targetIds = Array.isArray(options.targetNodeIds) && options.targetNodeIds.length
+          ? options.targetNodeIds
+          : null;
+        const scopedSpecs = targetIds
+          ? Object.fromEntries(
+              targetIds
+                .filter(id => specs && Object.prototype.hasOwnProperty.call(specs, id))
+                .map(id => [id, specs[id]]),
+            )
+          : specs;
         return [
-          { path: '材料/招标附表原表二维结构.json', content: `${JSON.stringify(specs, null, 2)}\n` },
+          { path: '材料/招标附表原表二维结构.json', content: `${JSON.stringify(scopedSpecs, null, 2)}\n` },
         ];
       },
     },
@@ -739,11 +749,16 @@ function createMaterialCatalog({
         const fullText = workspaceStore.readBidTemplateText();
         const { outline, leaves } = definitions['outline.tree'].read();
         const leafById = new Map(leaves.map(({ item }) => [item.id, item]));
-        const activeIds = new Set(collectActiveBidTemplateChapterIds(scan, outline));
+        const nonRuleChapterIdSet = new Set(
+          (scan.chapters || [])
+            .filter(ch => !ch.rule_page && leafById.get(ch.id)?.content_mode !== 'rule-page')
+            .map(ch => ch.id),
+        );
+        const activeIds = collectActiveBidTemplateChapterIds(scan, outline);
         const requestedIds = Array.isArray(options.targetNodeIds) && options.targetNodeIds.length
           ? options.targetNodeIds
-          : [...activeIds].filter(id => !(scan.chapters || []).find(ch => ch.id === id)?.rule_page);
-        const targetIds = requestedIds.filter(id => (scan.chapters || []).some(ch => ch.id === id));
+          : activeIds;
+        const targetIds = requestedIds.filter(id => nonRuleChapterIdSet.has(id));
         const parts = splitTemplateText(fullText);
         const slicedText = sliceTemplateText(parts, targetIds);
         const slicedScan = sliceCandidates(scan, targetIds);
@@ -863,9 +878,12 @@ function createMaterialCatalog({
       has: () => Boolean(readRestoredDraftsMap().sourceHash),
       getPath: (subPath = '') => path.join(getContentBodyDir(), '已还原底稿', subPath),
       read: () => readRestoredDraftsMap(),
-      collectFiles: () => {
+      collectFiles: (options = {}) => {
         const { sourceHash, drafts } = readRestoredDraftsMap();
-        const entries = Object.entries(drafts);
+        const wantedSet = Array.isArray(options.targetNodeIds) && options.targetNodeIds.length
+          ? new Set(options.targetNodeIds)
+          : null;
+        const entries = Object.entries(drafts).filter(([nodeId]) => !wantedSet || wantedSet.has(nodeId));
         if (!entries.length) return [];
         const files = [];
         const indexOut = {};
@@ -1120,6 +1138,7 @@ function createMaterialCatalog({
         hasOriginalPlan,
         originalPlanPartPaths,
         hasRestoredDrafts,
+        hasSelectedKnowledge: definitions['knowledge.selected'].has(),
         hasBidTemplate,
         hasRulePageChapters,
         hasUploadedPricedBoq: Boolean(boqInfo),

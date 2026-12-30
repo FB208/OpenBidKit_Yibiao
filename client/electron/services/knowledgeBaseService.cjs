@@ -647,18 +647,25 @@ function renderKnowledgeItemsJson(items) {
 }
 
 function normalizeCandidateItems(parsed) {
-  const items = Array.isArray(parsed) ? parsed : parsed?.items;
-  if (!Array.isArray(items)) return [];
-  return items.map((item) => ({
-    title: String(item?.title || '').trim(),
-    summary: String(item?.summary || item?.resume || '').trim(),
-  })).filter((item) => item.title && item.summary);
+  return parsed.items.map((item) => ({
+    title: item.title.trim(),
+    summary: item.summary.trim(),
+  }));
 }
 
+// 严格校验知识库条目提取原始返回：必须为 { items: [{ title, summary }] } 且各项均为非空字符串。
 function validateCandidateItems(value) {
-  if (!Array.isArray(value?.items)) {
-    throw new Error('AI 返回结果缺少 items 数组');
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !Array.isArray(value.items)) {
+    throw new Error('AI 返回结果必须是包含 items 数组的 JSON 对象');
   }
+  value.items.forEach((item, index) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error(`items 第 ${index + 1} 项必须是对象`);
+    }
+    if (typeof item.title !== 'string' || !item.title.trim() || typeof item.summary !== 'string' || !item.summary.trim()) {
+      throw new Error(`items 第 ${index + 1} 项必须同时包含非空字符串 title 和 summary`);
+    }
+  });
 }
 
 /** 分段提取结果按标题去重合并（仅 title/summary，不含 id） */
@@ -940,55 +947,97 @@ function compressBlockIdsToRanges(blockIds, blockOrder) {
   return ranges;
 }
 
+// 校验知识库段落范围数组格式：每项必须是 [startBlockId, endBlockId] 二维非空字符串数组。
+function assertRangePairArray(ranges, label) {
+  if (!Array.isArray(ranges) || ranges.length === 0) {
+    throw new Error(`${label} 的 ranges 必须是非空二维数组`);
+  }
+  ranges.forEach((pair, idx) => {
+    if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string' || !pair[0].trim() || typeof pair[1] !== 'string' || !pair[1].trim()) {
+      throw new Error(`${label} 的 ranges 第 ${idx + 1} 项必须是 ["起始编号","结束编号"] 二元字符串数组`);
+    }
+  });
+}
+
 function normalizeMatchResult(parsed, itemIds, blocks, blockOrder) {
-  const matches = Array.isArray(parsed?.matches) ? parsed.matches : [];
   return {
-    matches: matches.map((match) => {
-      const id = String(match?.id || '').trim();
-      const ranges = normalizeRanges(match?.ranges || match?.paragraph_ranges || match?.block_ranges || [], blockOrder);
+    matches: parsed.matches.map((match) => {
+      const id = match.id.trim();
+      const ranges = normalizeRanges(match.ranges, blockOrder);
       return itemIds.has(id) && ranges.length ? { id, ranges, block_ids: expandRanges(ranges, blocks, blockOrder) } : null;
     }).filter(Boolean),
   };
 }
 
 function validateMatchResult(value) {
-  if (!Array.isArray(value?.matches)) {
-    throw new Error('AI 返回结果缺少 matches 数组');
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !Array.isArray(value.matches)) {
+    throw new Error('AI 返回结果必须是包含 matches 数组的 JSON 对象');
   }
+  value.matches.forEach((match, index) => {
+    const label = `matches 第 ${index + 1} 项`;
+    if (!match || typeof match !== 'object' || Array.isArray(match) || typeof match.id !== 'string' || !match.id.trim()) {
+      throw new Error(`${label} 必须包含非空字符串 id`);
+    }
+    assertRangePairArray(match.ranges, label);
+  });
 }
 
 function normalizeRecoveryResult(parsed, itemIds, blocks, blockOrder) {
-  const matches = Array.isArray(parsed?.matches) ? parsed.matches : [];
-  const newItems = Array.isArray(parsed?.new_items) ? parsed.new_items : [];
-  const discarded = Array.isArray(parsed?.discarded) ? parsed.discarded : [];
-
   return {
-    matches: matches.map((match) => {
-      const id = String(match?.id || '').trim();
-      const ranges = normalizeRanges(match?.ranges || [], blockOrder);
+    matches: parsed.matches.map((match) => {
+      const id = match.id.trim();
+      const ranges = normalizeRanges(match.ranges, blockOrder);
       return itemIds.has(id) && ranges.length ? { id, ranges, block_ids: expandRanges(ranges, blocks, blockOrder) } : null;
     }).filter(Boolean),
-    new_items: newItems.map((item) => {
-      const title = String(item?.title || '').trim();
-      const summary = String(item?.summary || item?.resume || '').trim();
-      const ranges = normalizeRanges(item?.ranges || [], blockOrder);
-      return title && summary && ranges.length ? { title, summary, ranges, block_ids: expandRanges(ranges, blocks, blockOrder) } : null;
+    new_items: parsed.new_items.map((item) => {
+      const title = item.title.trim();
+      const summary = item.summary.trim();
+      const ranges = normalizeRanges(item.ranges, blockOrder);
+      return ranges.length ? { title, summary, ranges, block_ids: expandRanges(ranges, blocks, blockOrder) } : null;
     }).filter(Boolean),
-    discarded: discarded.map((item) => {
-      const ranges = normalizeRanges(item?.ranges || [], blockOrder);
+    discarded: parsed.discarded.map((item) => {
+      const ranges = normalizeRanges(item.ranges, blockOrder);
       return ranges.length ? {
         ranges,
         block_ids: expandRanges(ranges, blocks, blockOrder),
-        reason: String(item?.reason || 'AI 建议舍弃').trim() || 'AI 建议舍弃',
+        reason: item.reason.trim(),
       } : null;
     }).filter(Boolean),
   };
 }
 
 function validateRecoveryResult(value) {
-  if (!Array.isArray(value?.matches) || !Array.isArray(value?.new_items) || !Array.isArray(value?.discarded)) {
-    throw new Error('AI 返回结果缺少 matches/new_items/discarded 数组');
+  if (
+    !value
+    || typeof value !== 'object'
+    || Array.isArray(value)
+    || !Array.isArray(value.matches)
+    || !Array.isArray(value.new_items)
+    || !Array.isArray(value.discarded)
+  ) {
+    throw new Error('AI 返回结果必须同时包含 matches、new_items、discarded 三个数组');
   }
+  value.matches.forEach((match, index) => {
+    const label = `matches 第 ${index + 1} 项`;
+    if (!match || typeof match !== 'object' || Array.isArray(match) || typeof match.id !== 'string' || !match.id.trim()) {
+      throw new Error(`${label} 必须包含非空字符串 id`);
+    }
+    assertRangePairArray(match.ranges, label);
+  });
+  value.new_items.forEach((item, index) => {
+    const label = `new_items 第 ${index + 1} 项`;
+    if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.title !== 'string' || !item.title.trim() || typeof item.summary !== 'string' || !item.summary.trim()) {
+      throw new Error(`${label} 必须同时包含非空字符串 title 和 summary`);
+    }
+    assertRangePairArray(item.ranges, label);
+  });
+  value.discarded.forEach((item, index) => {
+    const label = `discarded 第 ${index + 1} 项`;
+    if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.reason !== 'string' || !item.reason.trim()) {
+      throw new Error(`${label} 必须包含非空字符串 reason`);
+    }
+    assertRangePairArray(item.ranges, label);
+  });
 }
 
 function collectHandledBlockIds(matches, discarded, systemDiscarded) {

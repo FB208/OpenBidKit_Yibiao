@@ -1,3 +1,4 @@
+const Ajv = require('ajv');
 const { FEASIBILITY_OUTLINE_AGENT_TASK_KEY } = require('./feasibilityOutlineAgentConfig.cjs');
 const {
   buildOutlineTemplateMarkdown,
@@ -44,6 +45,70 @@ const OUTLINE_JSON_SCHEMA = {
     },
   },
 };
+
+const validateFeasibilityOutlineSchema = new Ajv({ allErrors: true, strict: true }).compile(OUTLINE_JSON_SCHEMA);
+
+// 校验可研报告目录输出：执行严格三级目录 Schema 校验，并核验父节点不带知识库引用且所有知识库条目 ID 合法。
+function validateFeasibilityOutlineOutput(content, allowedKnowledgeIds = new Set()) {
+  const text = String(content || '').trim();
+  if (!text) {
+    return {
+      value: null,
+      issues: [{ severity: 'blocking', file: OUTLINE_OUTPUT_FILE, message: `${OUTLINE_OUTPUT_FILE} 未写入或内容为空，请写入完整目录 JSON` }],
+    };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return {
+      value: null,
+      issues: [{ severity: 'blocking', file: OUTLINE_OUTPUT_FILE, message: `${OUTLINE_OUTPUT_FILE} 不是合法 JSON：${error.message}` }],
+    };
+  }
+  if (!validateFeasibilityOutlineSchema(parsed)) {
+    return {
+      value: null,
+      issues: (validateFeasibilityOutlineSchema.errors || []).map(item => ({
+        severity: 'blocking',
+        file: OUTLINE_OUTPUT_FILE,
+        path: item.instancePath || '/',
+        message: `${OUTLINE_OUTPUT_FILE} 不符合结构要求：${item.instancePath || '/'} ${item.message}`,
+      })),
+    };
+  }
+  const issues = [];
+  const visit = (items, parentPath) => {
+    (items || []).forEach((item, idx) => {
+      const nodePath = `${parentPath}/${idx}`;
+      if (item.children?.length) {
+        if (Array.isArray(item.knowledge_item_ids) && item.knowledge_item_ids.length) {
+          issues.push({
+            severity: 'blocking',
+            file: OUTLINE_OUTPUT_FILE,
+            path: `${nodePath}/knowledge_item_ids`,
+            message: `非叶子节点“${item.title}”不得设置 knowledge_item_ids，请移至具体叶子小节`,
+          });
+        }
+        visit(item.children, `${nodePath}/children`);
+      } else if (Array.isArray(item.knowledge_item_ids)) {
+        for (const kid of item.knowledge_item_ids) {
+          if (!allowedKnowledgeIds.has(String(kid || '').trim())) {
+            issues.push({
+              severity: 'blocking',
+              file: OUTLINE_OUTPUT_FILE,
+              path: `${nodePath}/knowledge_item_ids`,
+              message: `节点“${item.title}”引用了不存在于参考知识库.md 的知识条目 ID：${kid}`,
+            });
+          }
+        }
+      }
+    });
+  };
+  visit(parsed.outline, '/outline');
+  return { value: issues.length ? null : parsed, issues };
+}
 
 // 规范化任务进度文案中的空白字符，保留完整提示与诊断信息。
 function formatProgressTitle(value) {
@@ -301,6 +366,9 @@ async function runFeasibilityOutlineTask({
     json_validation_schemas: {
       [OUTLINE_OUTPUT_FILE]: OUTLINE_JSON_SCHEMA,
     },
+    validateOutput(candidate) {
+      return validateFeasibilityOutlineOutput(candidate.output_content, allowedKnowledgeIds);
+    },
     max_retries: 0,
     onActivity: publishAgentActivity,
     onCheckpoint: syncAgentCheckpoint,
@@ -332,6 +400,7 @@ async function runFeasibilityOutlineTask({
 module.exports = {
   OUTLINE_OUTPUT_FILE,
   OUTLINE_JSON_SCHEMA,
+  validateFeasibilityOutlineOutput,
   readJson,
   formatProgressTitle,
   buildAgentOutlineInput,

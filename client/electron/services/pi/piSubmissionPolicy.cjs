@@ -32,12 +32,18 @@ function createSubmissionPolicy() {
   };
 }
 
-// 业务提示提供文件和工具细节，公共提示统一决定换方法及最后一轮的最低完成目标。
+// 业务提示提供文件和工具细节，公共提示统一决定换方法及最后一轮的最低完成目标（超 20 条问题仅折叠提示文本，保留 report.issues 完整数组供进展对比）。
 function buildSubmissionRepairPrompt(report, decision, businessPrompt = '') {
   const issues = decision.mode === 'minimum'
     ? report.issues.filter(issue => issue.severity === 'blocking')
     : report.issues;
-  const messages = issues.map((issue, index) => `${index + 1}. ${issue.message}`).join('\n');
+  const messages = issues.length <= 20
+    ? issues.map((issue, index) => `${index + 1}. ${issue.message}`).join('\n')
+    : [
+        ...issues.slice(0, 18).map((issue, index) => `${index + 1}. ${issue.message}`),
+        `...（中间其余 ${issues.length - 20} 项同类问题已折叠，本轮共 ${issues.length} 项问题待修复，请结合下方规格提示一次性批量修正）`,
+        ...issues.slice(-2).map((issue, offset) => `${issues.length - 1 + offset}. ${issue.message}`),
+      ].join('\n');
   const instruction = decision.mode === 'minimum'
     ? `连续两次修复未取得进展。现在进行最后一轮最低目标修复。\n最低完成目标：${report.minimumGoal || '解决下列阻塞问题，使当前产物能被后续流程正常读取和使用。'}\n本轮只要求消除上述阻塞问题，暂不要求消除一致性、表格、字数等质量瑕疵；此前业务提示中的质量完成条件本轮不再作为验收条件。完成最低目标后重新提交；如果仍有阻塞问题，任务将停止。`
     : decision.mode === 'change-strategy'

@@ -1,6 +1,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { resolveTargetJsonFile, syncTextFileIfNeeded } = require('./jsonSchemaValidatorTool.cjs');
 
 const TOOL_ID = 'boq-price-calculator';
 const AMOUNT_DIGITS = '零壹贰叁肆伍陆柒捌玖';
@@ -186,25 +187,25 @@ function computeBoqLineItem(item, index, groupLabel) {
   };
 }
 
-// 定位计价入参文件（优先从共享 contentBodyDir 读取，兼容会话工作区相对路径）。
+// 定位计价入参文件（与 json-schema-validator 共用同一物理文件选择规则，杜绝校验与计价读到不同副本）。
 function resolveBoqInputFilePath(inputFile, contentBodyDir, sessionWorkspaceDir, defaultRel = '专项数据/priced-boq-input.json') {
-  const rel = String(inputFile || defaultRel).replace(/^content-body[\\/]/, '');
-  const primary = path.join(contentBodyDir, rel);
-  if (fs.existsSync(primary)) return primary;
-  const secondary = path.join(sessionWorkspaceDir, rel);
-  if (fs.existsSync(secondary)) return secondary;
-  throw new Error(`未找到计价输入文件：${rel}（请先写入 ${defaultRel}）`);
+  const relPath = String(inputFile || defaultRel).trim().replace(/^content-body[\\/]/, '');
+  const resolvedPath = resolveTargetJsonFile(relPath, { contentBodyDir, sessionWorkspaceDir });
+  if (resolvedPath && fs.existsSync(resolvedPath)) return { resolvedPath, relPath };
+  throw new Error(`未找到计价输入文件：${relPath}（请先写入 ${defaultRel}）`);
 }
 
 // 按整数分精确计算政府采购货物/服务/信息化分项报价表并核验采购预算上限。
 function calculatePriceSchedule(params, { targetBodyDir, targetSessionDir }) {
-  const inputPath = resolveBoqInputFilePath(
+  const { resolvedPath: inputPath, relPath: inputRelPath } = resolveBoqInputFilePath(
     params.input_file,
     targetBodyDir,
     targetSessionDir,
     '专项数据/itemized-pricing-input.json',
   );
-  const rawInput = JSON.parse(fs.readFileSync(inputPath, 'utf8').replace(/^\uFEFF/, ''));
+  const normalizedInputRaw = fs.readFileSync(inputPath, 'utf8').replace(/^\uFEFF/, '').trim();
+  const inputSha256 = crypto.createHash('sha256').update(normalizedInputRaw, 'utf8').digest('hex');
+  const rawInput = JSON.parse(normalizedInputRaw);
   const projectName = String(rawInput.project_name || '').trim();
   if (!projectName) throw new Error('itemized-pricing-input.json 缺少非空的 project_name');
 
@@ -325,6 +326,13 @@ function calculatePriceSchedule(params, { targetBodyDir, targetSessionDir }) {
   };
 
   const computedRelPath = '专项数据/itemized-pricing-computed.json';
+  if (!path.isAbsolute(inputRelPath)) {
+    const syncedInputText = `${normalizedInputRaw}\n`;
+    syncTextFileIfNeeded(path.join(targetBodyDir, inputRelPath), syncedInputText);
+    if (targetSessionDir !== targetBodyDir) {
+      syncTextFileIfNeeded(path.join(targetSessionDir, inputRelPath), syncedInputText);
+    }
+  }
   writeJsonAtomic(path.join(targetBodyDir, computedRelPath), computed);
   if (targetSessionDir !== targetBodyDir) {
     writeJsonAtomic(path.join(targetSessionDir, computedRelPath), computed);
@@ -339,12 +347,18 @@ function calculatePriceSchedule(params, { targetBodyDir, targetSessionDir }) {
   };
   writeProducedFact(targetSessionDir, 'bid_total_amount', fact);
 
+  const inlineItemsMaxCount = 80;
   return {
     mode: 'calculate_price_schedule',
     within_limit: true,
+    input_file: inputRelPath,
+    input_sha256: inputSha256,
     computed_file: computedRelPath,
     summary: computed.summary,
     category_subtotals: categorySubtotals,
+    ...(computedItems.length <= inlineItemsMaxCount
+      ? { items: computedItems }
+      : { items_omitted_note: '分项品目超过 80 项，请按当前工作区相对路径读取 专项数据/itemized-pricing-computed.json' }),
     bid_total_amount: fact,
   };
 }
@@ -408,8 +422,10 @@ function executeBoqPriceCalculation(params = {}, { contentBodyDir, sessionWorksp
     throw new Error(`未知的 boq-price-calculator 模式：${mode}（可选：calculate_boq | calculate_price_schedule | normalize_uploaded_total | emit_placeholder）`);
   }
 
-  const inputPath = resolveBoqInputFilePath(params.input_file, targetBodyDir, targetSessionDir);
-  const rawInput = JSON.parse(fs.readFileSync(inputPath, 'utf8').replace(/^\uFEFF/, ''));
+  const { resolvedPath: inputPath, relPath: inputRelPath } = resolveBoqInputFilePath(params.input_file, targetBodyDir, targetSessionDir);
+  const normalizedInputRaw = fs.readFileSync(inputPath, 'utf8').replace(/^\uFEFF/, '').trim();
+  const inputSha256 = crypto.createHash('sha256').update(normalizedInputRaw, 'utf8').digest('hex');
+  const rawInput = JSON.parse(normalizedInputRaw);
   const projectName = String(rawInput.project_name || '').trim();
   if (!projectName) throw new Error('priced-boq-input.json 缺少非空的 project_name');
 
@@ -580,6 +596,13 @@ function executeBoqPriceCalculation(params = {}, { contentBodyDir, sessionWorksp
   };
 
   const computedRelPath = '专项数据/priced-boq-computed.json';
+  if (!path.isAbsolute(inputRelPath)) {
+    const syncedInputText = `${normalizedInputRaw}\n`;
+    syncTextFileIfNeeded(path.join(targetBodyDir, inputRelPath), syncedInputText);
+    if (targetSessionDir !== targetBodyDir) {
+      syncTextFileIfNeeded(path.join(targetSessionDir, inputRelPath), syncedInputText);
+    }
+  }
   writeJsonAtomic(path.join(targetBodyDir, computedRelPath), computed);
   if (targetSessionDir !== targetBodyDir) {
     writeJsonAtomic(path.join(targetSessionDir, computedRelPath), computed);
@@ -597,6 +620,8 @@ function executeBoqPriceCalculation(params = {}, { contentBodyDir, sessionWorksp
   return {
     mode,
     within_limit: true,
+    input_file: inputRelPath,
+    input_sha256: inputSha256,
     computed_file: computedRelPath,
     summary: computed.summary,
     item_counts: {
@@ -630,7 +655,10 @@ function createAgentTool({ Type, contentBodyDir, sessionWorkspaceDir, recordInvo
     }, { additionalProperties: false }),
     async execute(_callId, params) {
       const details = executeBoqPriceCalculation(params, { contentBodyDir, sessionWorkspaceDir });
-      recordInvocation?.(TOOL_ID, { mode: params.mode });
+      recordInvocation?.(TOOL_ID, {
+        mode: params.mode,
+        ...(details.input_file ? { input_file: details.input_file, input_sha256: details.input_sha256 } : {}),
+      });
       return {
         content: [{ type: 'text', text: JSON.stringify(details, null, 2) }],
         details,

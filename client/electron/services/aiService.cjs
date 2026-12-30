@@ -979,22 +979,41 @@ function formatJsonIssues(error) {
   return [error?.message || String(error || '字段校验失败')];
 }
 
-function buildJsonRepairMessages(invalidContent, issues, targetDescription) {
+// 从原始请求消息末尾提取目标 JSON 格式说明段落（截断超长业务原文），供自动修复请求获知期望键名与嵌套结构。
+function extractJsonSchemaHintFromMessages(messages) {
+  if (!Array.isArray(messages)) return '';
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const raw = typeof messages[i]?.content === 'string' ? messages[i].content : '';
+    if (!raw) continue;
+    const match = raw.match(/(?:JSON\s*格式|目标\s*JSON\s*结构|返回格式|只输出\s*JSON[，,：:\s]*格式如下|输出一个\s*JSON\s*对象|返回\s*JSON\s*[：:])[\s\S]{0,4000}/i);
+    if (match) {
+      return match[0].trim().slice(0, 4000);
+    }
+  }
+  return '';
+}
+
+function buildJsonRepairMessages(invalidContent, issues, targetDescription, schemaHint = '') {
   const issueLines = (issues || []).map((item, index) => `${index + 1}. ${item}`).join('\n');
-  return [
+  const messages = [
     {
       role: 'system',
-      content: `你是一个严格的 JSON 修复助手。请根据给出的原始内容和校验问题，修复现有结果。
+      content: `你是一个严格的 JSON 修复助手。请根据给出的目标 JSON 结构、原始内容和校验问题，修复现有结果。
 
 要求：
 1. 优先在原结果基础上做最小必要修改，不要整体重写
-2. 尽量保留原有结构、字段值、节点顺序和已生成内容
+2. 严格对齐目标 JSON 结构要求的顶层键名、数组元素形态与枚举取值，修正拼写错误或多余包裹层级
 3. 若缺少必填字段，应结合现有上下文补齐合理内容，不要用空字符串敷衍
 4. 若存在多余说明、代码块包裹、字段名错误、children 结构不规范或顶层包裹错误，应修正为合法 JSON
 5. 必须修复 JSON 字符串中的非法反斜杠转义，例如将 1\\. 改为 1.，或将必须保留的反斜杠写成 \\\\
 6. 只返回修复后的完整 JSON，不要输出任何解释`,
     },
     { role: 'user', content: `目标结果类型：${targetDescription}` },
+  ];
+  if (schemaHint) {
+    messages.push({ role: 'user', content: `目标 JSON 结构与字段要求：\n${schemaHint}` });
+  }
+  messages.push(
     { role: 'user', content: `当前校验问题：\n${issueLines}` },
     {
       role: 'user',
@@ -1002,9 +1021,10 @@ function buildJsonRepairMessages(invalidContent, issues, targetDescription) {
     },
     {
       role: 'user',
-      content: '请在保留原有正确内容的前提下，仅修复上述问题，并返回完整 JSON。',
+      content: '请在保留原有正确内容的前提下，严格按目标 JSON 结构修复上述问题，并返回完整 JSON。',
     },
-  ];
+  );
+  return messages;
 }
 
 async function emitProgress(progressCallback, message) {
@@ -1015,20 +1035,20 @@ async function emitProgress(progressCallback, message) {
   await Promise.resolve(progressCallback(message));
 }
 
+// 先对模型原始解析结果执行严格结构校验，杜绝 normalizer 用空数组或默认值静默掩盖漏键/错键；校验通过后再做确定性转换。
 function normalizeJsonPayload(request, parsed) {
-  const normalized = request.normalizer ? request.normalizer(parsed) : parsed;
   if (request.validator) {
-    request.validator(normalized);
+    request.validator(parsed);
   }
-  return normalized;
+  return request.normalizer ? request.normalizer(parsed) : parsed;
 }
 
-async function repairJsonResponse(app, config, invalidContent, issues, responseFormat, progressCallback, progressLabel, repairMessagesBuilder, logTitle, signal) {
+async function repairJsonResponse(app, config, invalidContent, issues, responseFormat, progressCallback, progressLabel, repairMessagesBuilder, logTitle, signal, schemaHint = '') {
   await emitProgress(progressCallback, `${progressLabel}格式校验失败，正在基于当前结果进行修复。`);
   return chatWithConfig(app, config, {
     messages: repairMessagesBuilder
-      ? repairMessagesBuilder({ invalidContent, issues, progressLabel })
-      : buildJsonRepairMessages(invalidContent, issues, progressLabel),
+      ? repairMessagesBuilder({ invalidContent, issues, progressLabel, schemaHint })
+      : buildJsonRepairMessages(invalidContent, issues, progressLabel, schemaHint),
     response_format: responseFormat,
     logTitle: logTitle ? `${logTitle}修复` : `${progressLabel}修复`,
     signal,
@@ -1040,6 +1060,7 @@ async function parseOrRepairJsonResponseWithConfig(app, config, request, content
   const progressLabel = request.progressLabel || 'JSON结果';
   const failureMessage = request.failureMessage || '模型返回的 JSON 数据格式无效';
   const logTitle = resolveAiLogTitle(request, progressLabel);
+  const schemaHint = request.schemaHint || extractJsonSchemaHintFromMessages(request.messages);
 
   try {
     return normalizeJsonPayload(request, parseJsonContent(content));
@@ -1057,6 +1078,7 @@ async function parseOrRepairJsonResponseWithConfig(app, config, request, content
         request.repairMessagesBuilder,
         logTitle,
         request.signal,
+        schemaHint,
       );
       return normalizeJsonPayload(request, parseJsonContent(repairedContent));
     } catch (repairError) {
@@ -1079,6 +1101,7 @@ async function collectJsonResponseWithConfig(app, config, request) {
   const progressLabel = request.progressLabel || 'JSON结果';
   const failureMessage = request.failureMessage || '模型返回的 JSON 数据格式无效';
   const logTitle = resolveAiLogTitle(request, progressLabel);
+  const schemaHint = request.schemaHint || extractJsonSchemaHintFromMessages(request.messages);
   let lastError = null;
 
   for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
@@ -1110,6 +1133,7 @@ async function collectJsonResponseWithConfig(app, config, request) {
           request.repairMessagesBuilder,
           logTitle,
           request.signal,
+          schemaHint,
         );
         const repairedParsed = parseJsonContent(repairedContent);
         return normalizeJsonPayload(request, repairedParsed);

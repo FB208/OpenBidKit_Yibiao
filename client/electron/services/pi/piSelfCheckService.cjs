@@ -787,12 +787,22 @@ async function analyzePiSelfCheckWithModel(aiService, input) {
     const result = await aiService.requestJson({
       messages: [{
         role: 'user',
-        content: `你是易标客户端 Pi Agent 自检诊断器。请根据诊断数据定位根因。\n\n约束：\n1. 只能从 action_catalog 中选择 recommended_action_ids。\n2. 不得生成脚本、命令或要求修改系统防火墙。\n3. 结论必须引用明确证据。\n4. 返回 JSON：{"summary":"","root_cause":"","confidence":"high|medium|low","evidence":[],"recommended_action_ids":[],"manual_actions":[]}。\n\naction_catalog：${JSON.stringify(actionCatalog)}\n\ndiagnostics：${sanitizeDiagnosisInput(input)}`,
+        content: `你是易标客户端 Pi Agent 自检诊断器。请根据诊断数据定位根因。\n\n约束：\n1. 只能从 action_catalog 中选择 recommended_action_ids。\n2. 不得生成脚本、命令或要求修改系统防火墙。\n3. 结论必须引用明确证据。\n4. 返回 JSON：{"summary":"一句话结论","root_cause":"根因说明","confidence":"high","evidence":["证据1"],"recommended_action_ids":["动作ID"],"manual_actions":["人工处理建议"]}（confidence 只能取 high、medium 或 low；evidence、recommended_action_ids、manual_actions 均为字符串数组）。\n\naction_catalog：${JSON.stringify(actionCatalog)}\n\ndiagnostics：${sanitizeDiagnosisInput(input)}`,
       }],
       schemaName: 'Pi智能体自检诊断',
       max_retries: 1,
       timeout_ms: 60000,
       logTitle: 'Pi智能体自检诊断',
+      validator(raw) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('诊断结果必须是 JSON 对象');
+        if (typeof raw.summary !== 'string' || typeof raw.root_cause !== 'string') throw new Error('诊断结果必须包含字符串 summary 与 root_cause');
+        if (!['high', 'medium', 'low'].includes(raw.confidence)) throw new Error('confidence 只能是 high、medium 或 low');
+        for (const arrKey of ['evidence', 'recommended_action_ids', 'manual_actions']) {
+          if (!Array.isArray(raw[arrKey]) || raw[arrKey].some(x => typeof x !== 'string')) {
+            throw new Error(`${arrKey} 必须是字符串数组`);
+          }
+        }
+      },
     });
     return {
       success: true,

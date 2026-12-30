@@ -56,25 +56,48 @@ ${slotGuide}
     "fields": [
       { "name": "项目名称", "subject": "本项目", "fill_by": "ai", "candidate_ids": ["c_01"] },
       { "name": "投标文件正副本标注", "subject": "本投标文件", "fill_by": "ai", "candidate_ids": ["p_copy"] },
-      { "name": "法定代表人签字", "subject": "法定代表人", "fill_by": "manual", "candidate_ids": ["c_09"] }
+      { "name": "法定代表人签字", "subject": "法定代表人", "fill_by": "manual", "candidate_ids": ["c_09"] },
+      { "name": "业绩项目名称", "subject": "类似项目业绩", "fill_by": "ai", "candidate_ids": ["c_15"] },
+      { "name": "业绩实施地点", "subject": "类似项目业绩", "fill_by": "ai", "candidate_ids": ["c_16"] }
     ],
     "ignored_candidate_ids": [],
     "positions": [
       { "id": "p_copy", "at": "b1", "op": "choose", "text": "正本（副本）", "options": ["正本", "副本"] }
     ],
     "removals": [
-      { "at": "b5", "text": "附件1：", "kind": "heading-number" }
-    ]
+      { "at": "b5", "text": "附件1：", "kind": "heading-number" },
+      { "at": "b12", "text": "（请按实填写）" }
+    ],
+    "headings": [{ "chapter_id": "章节ID", "at": "b6" }],
+    "repeats": [{ "entries": [{ "from": "b20", "to": "b21" }, { "from": "b22", "to": "b23" }] }],
+    "table_expansions": [{ "table_id": "t12", "template_row": 2, "row_count": 1 }]
   },
   "fill": {
     "values": [
       { "name": "项目名称", "value": "××项目" },
       { "name": "投标文件正副本标注", "selected": ["正本"] },
-      { "name": "项目经理身份证正面", "image_id": "img_xxx" }
+      { "name": "项目经理身份证正面", "image_id": "img_xxx" },
+      { "name": "投标总报价小写", "fact_ref": { "fact_key": "bid_total_amount", "form": "amount" } }
     ],
-    "rows": [],
+    "rows": [
+      {
+        "table_id": "t12",
+        "row": 2,
+        "values": [
+          { "name": "业绩项目名称", "value": "某政务信息化平台建设项目" }
+        ]
+      }
+    ],
     "unresolved": [
-      { "name": "核心设备3C认证证书", "reason": "招标★实质性要求提供3C证书扫描件，资信库暂无对应图片" }
+      { "name": "核心设备3C认证证书", "reason": "招标★实质性要求提供3C证书扫描件，资信库暂无对应图片" },
+      { "table_id": "t12", "row": 2, "name": "业绩实施地点", "reason": "资信库该条业绩未记录实施地点" }
+    ],
+    "blank": [
+      { "name": "选填备注", "reason": "非必填选填项，无额外说明留空" },
+      { "table_id": "t18", "row": 2, "reason": "非必填选填附表，无适用记录整表留空" }
+    ],
+    "links": [
+      { "target": { "name": "大写金额" }, "source": { "name": "小写元金额" }, "form": "uppercase" }
     ],
     "generated": [
       {
@@ -84,13 +107,21 @@ ${slotGuide}
         "basis": "技术评分标准“项目实施团队配置”要求提供身份证、学历、职称及社保证明",
         "blocks": [{ "attachment": "项目经理身份证正面" }],
         "fields": [{ "name": "项目经理身份证正面", "subject": "项目经理", "kind": "attachment", "fill_by": "ai" }]
+      },
+      {
+        "mode": "body",
+        "after": "3.1",
+        "basis": "纯标题空壳章挂载营业执照扫描件",
+        "blocks": [{ "attachment": "营业执照" }],
+        "fields": [{ "name": "营业执照", "subject": "投标人", "kind": "attachment", "fill_by": "ai" }]
       }
     ]
   }
 }
 \`\`\`
+（注：\`positions\`、\`removals\`、\`headings\`、\`repeats\`、\`table_expansions\`、\`blank\`、\`links\`、\`generated\` 无对应需求时可省略或填 \`[]\`；注意 \`rows[*]\` 必填 \`table_id\`、\`row\`、\`values\` 数组，\`blank[*]\` 与 \`unresolved[*]\` 必填非空 \`reason\`，\`removals[*]\` 必填 \`at\` 与 \`text\`。）
 
-写入根目录下的 \`${FILL_OUTPUT_FILE}\` 后，直接设置 \`task_complete=true\` 调用 \`${VALIDATOR_TOOL_ID}\`（\`{"file_path":"${FILL_OUTPUT_FILE}"}\`）完成 C# 沙盒与填值契约校验，工具会同时返回 \`${FILLED_PREVIEW_OUTPUT_FILE}\` 供自检核对。`;
+写入根目录下的 \`${FILL_OUTPUT_FILE}\` 后，直接设置 \`task_complete=true\` 调用一次 \`${VALIDATOR_TOOL_ID}\`（\`{"file_path":"${FILL_OUTPUT_FILE}"}\`）完成 C# 沙盒与填值契约校验并进入自检（禁止先传 \`task_complete=false\` 试探通过后再重复调第二次；若校验未通过程序会自动退回供你修复）。`;
 }
 
 // 基础分类声明：通用商务模版填空（排在报价分类之后、规则和页码分类之前）。
@@ -182,7 +213,7 @@ function getValidationRules(req) {
 1. **无漏挖空位与无叠字残字**：逐章通读预览文本，确认原模版中所有无下划线空格、括号待填位、拆散的年月日均已挖槽填入通顺完整内容，无“项目项目”“有限公司公司”重复词，无半截日期或误删法定声明文字；单图位置未误塞入多张重复图片。
 2. **签署代表与包号一致性**：确认授权委托书及各表落款的授权代表姓名、职务与 \`材料/全局事实设定.md\` 完全一致，单标段无包号已填 \`/\`。
 3. **资信证明应附尽附与缺证标红**：对照资格要求、\`★\` 实质性要求及商务/技术评分要求，确认资信库已有的企业证照、业绩证明及项目经理/团队人员证件图片均已挂入对应商务章节或通过 \`mode="attach"\` 挂入对应技术小节之后；缺失的强制或评分证明材料均已列入 \`fill.unresolved\` 呈现 \`【待填写：…】\` 提示。
-如需修正，修改 \`${FILL_OUTPUT_FILE}\` 后再次调用 \`${VALIDATOR_TOOL_ID}\`（\`task_complete=true\`）校验通过；确认完全无误后简要说明通过并结束。`,
+若预览核对完全无误、无需修改 \`${FILL_OUTPUT_FILE}\`，直接简短说明通过即可结束（严禁在未修改 JSON 文件的情况下重复调用 \`${VALIDATOR_TOOL_ID}\` 或另写脚本重复检查）；仅当确需修正时，修改 \`${FILL_OUTPUT_FILE}\` 后再次调用 \`${VALIDATOR_TOOL_ID}\`（\`task_complete=true\`）提交。`,
     });
   }
   return { hardRules, agentReviews };

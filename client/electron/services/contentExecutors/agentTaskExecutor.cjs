@@ -23,8 +23,8 @@ const {
 } = require('../contentTools/businessAndRuleValidatorTool.cjs');
 const { buildRestorationContext } = require('../contentTools/originalRangeRestorerTool.cjs');
 const {
-  LEDGER_FILE,
   LEDGER_JSON,
+  listLedgerProtectedFiles,
   assertConsistencyCompletion,
 } = require('../contentTools/consistencyLedgerTools.cjs');
 const { countHtmlWords } = require('../contentTools/htmlWordAdjusterTool.cjs');
@@ -172,6 +172,24 @@ async function executeAgentTask({
     projectContext,
     signal,
   });
+
+  // 单节重生成与一致性审计可能读取或增量更新前序已产出的 专项数据/*.json：按原修改时间镜像到当前会话目录，且不纳入只读输入基线
+  const needsStructuredDataMirror = task.outputKind === 'section-html' || rules.contentBodyProtection === 'audit-editable-only';
+  const sharedStructuredDir = path.join(contentBodyDir, '专项数据');
+  if (needsStructuredDataMirror && sessionWorkspaceDir !== contentBodyDir && fs.existsSync(sharedStructuredDir)) {
+    const sessionStructuredDir = path.join(sessionWorkspaceDir, '专项数据');
+    fs.mkdirSync(sessionStructuredDir, { recursive: true });
+    for (const entry of fs.readdirSync(sharedStructuredDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      const srcFile = path.join(sharedStructuredDir, entry.name);
+      const dstFile = path.join(sessionStructuredDir, entry.name);
+      if (!fs.existsSync(dstFile)) {
+        const srcStat = fs.statSync(srcFile);
+        fs.copyFileSync(srcFile, dstFile);
+        fs.utimesSync(dstFile, srcStat.atime, srcStat.mtime);
+      }
+    }
+  }
 
   // 2. 配置共享正式产物目录的只读基线保护
   const { baseline: contentBodyBaseline, editableTargets } = setupContentBodyProtection({
@@ -365,10 +383,11 @@ async function executeAgentTask({
     }
 
     const workspaceInstructions = [
-      `共享正式产物目录（所有正式受限 HTML 正文/、配图 图片/ 及 专项数据/ 均存放在此目录）：${contentBodyDir}`,
-      '当前会话工作区所需输入材料已按阶段提示词中的相对路径挂载就绪，请直接按相对路径用 read 读取，无需先运行目录列举命令。',
-      '运行环境说明：当前系统为 Windows，bash 工具实际运行在 Windows PowerShell 5.1 下。读写、编辑和检索文件请优先直接使用原生 read、write、edit、grep 工具；确需执行命令时必须使用 PowerShell 语法，切勿使用 ls -la、2>/dev/null、wc、&& 等 POSIX Bash 语法。',
-      `已挂载的业务工具均已自动绑定共享正式产物目录；若需使用 read / write / edit 直接读取或修改 正文/<ID>.html 或 专项数据/*.json，请访问路径：${contentBodyDir}。`,
+      '当前会话工作区所需输入材料（材料/、规范/ 等）及结构化文件（如 专项数据/*.json、任务/*.json、商务模版填写结果.json、规则表结果.json）均使用当前工作目录相对路径直接通过 read / write / edit 及校验工具读写（计算与校验工具会自动同步共享目录，切勿给 JSON 文件传绝对路径，也无需先运行 ls 或 bash 扫描目录）。',
+      '关键词检索与按行区间读取请直接使用跨平台原生工具 grep 与 read（支持 offset / limit 分段读取），禁止在 bash 中拼接 grep / sed / awk 等 POSIX 专有命令（避免跨平台 Shell 语法报错）；凡已配备专用确定性校验或计算工具（如 business-and-rule-validator、json-schema-validator、boq-price-calculator、appendix-table-calculator）的目标 JSON，写盘后直接调用对应工具核验，严禁另写 _check.js、node -e 等临时脚本手工复查 Schema 或候选覆盖率。',
+      ...(needsStructuredDataMirror
+        ? [`正式受限 HTML 存放于共享目录：${contentBodyDir}（generate-sections、restricted-html-builder、search-sections、repair-sections 等工具已自动绑定该目录；通过 restricted-html-builder 构建的小节已由工具完成闭合与二维表格列宽校验并落盘，无需再去该目录回读 HTML；仅在单节局部修改或审计定向核查目标 正文/<ID>.html 时按该路径访问目标文件，严禁对该共享目录执行 ls / Get-ChildItem 全目录扫描或翻阅非目标文件）。`]
+        : []),
     ].join('\n');
 
     const retryReminderTool = rules.retryReminderToolId ? toolRegistry.get(rules.retryReminderToolId) : null;
@@ -425,8 +444,7 @@ async function executeAgentTask({
                 signal: runSignal,
                 onActivity,
                 protectLedger: () => {
-                  const lf = [LEDGER_JSON, LEDGER_FILE].filter(f => fs.existsSync(path.join(meta.workspace_dir, f)));
-                  meta.baseline?.setGroup(BASELINE_GROUPS.ledger, lf);
+                  meta.baseline?.setGroup(BASELINE_GROUPS.ledger, listLedgerProtectedFiles(meta.workspace_dir));
                 },
               }),
             },
@@ -444,8 +462,7 @@ async function executeAgentTask({
           });
         }
         if (rules.protectLedgerFiles) {
-          const ledgerFiles = [LEDGER_JSON, LEDGER_FILE].filter(f => fs.existsSync(path.join(piToolContext.workspaceDir, f)));
-          piToolContext.baseline?.setGroup(BASELINE_GROUPS.ledger, ledgerFiles);
+          piToolContext.baseline?.setGroup(BASELINE_GROUPS.ledger, listLedgerProtectedFiles(piToolContext.workspaceDir));
         }
         const tools = toolRegistry.createAgentTools(
           rules.requiredTools || [],
@@ -492,8 +509,7 @@ async function executeAgentTask({
             wordAdjust: wordAdjustHolder,
             consistency: consistencyHolder,
             protectLedger: () => {
-              const lf = [LEDGER_JSON, LEDGER_FILE].filter(f => fs.existsSync(path.join(piToolContext.workspaceDir, f)));
-              piToolContext.baseline?.setGroup(BASELINE_GROUPS.ledger, lf);
+              piToolContext.baseline?.setGroup(BASELINE_GROUPS.ledger, listLedgerProtectedFiles(piToolContext.workspaceDir));
             },
             getRegisteredSchemas: () => currentStageJsonSchemas,
             getBusinessValidationHandler: () => currentBusinessValidationHandler,
@@ -585,6 +601,20 @@ async function executeAgentTask({
         const contract = valRules.hardRules?.artifactContract;
         if (contract) {
           issues.push(...verifyMustInvokeTools(meta.workspace_dir, contract.mustInvokeTools));
+          if (schemaRes.valid && (contract.mustInvokeTools || []).includes('boq-price-calculator')) {
+            const lastBoqMeta = toolRegistry.readToolInvocations(meta.workspace_dir)?.['boq-price-calculator']?.last_meta;
+            for (const key of ['boq_input_schema', 'itemized_pricing_input_schema']) {
+              const currentSha = schemaRes.sha256ByKey?.[key];
+              if (currentSha && lastBoqMeta?.input_sha256 && lastBoqMeta.input_sha256 !== currentSha) {
+                const targetFile = valRules.hardRules.jsonSchemas[key].targetFile;
+                issues.push({
+                  severity: 'blocking',
+                  file: targetFile,
+                  message: `计价入参文件 ${targetFile} 在上次调用 boq-price-calculator 后发生过修改，尚未用最新入参重新计价；请重新调用 boq-price-calculator 与 restricted-html-builder 刷新计价结果和正文 HTML。`,
+                });
+              }
+            }
+          }
           const factRes = verifyRequiredProducedFacts(meta.workspace_dir, contract.requiredProducedFacts);
           issues.push(...factRes.issues);
 

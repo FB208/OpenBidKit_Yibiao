@@ -34,9 +34,20 @@ function normalizeText(value) {
   return String(value || '').trim();
 }
 
+const BID_DOCUMENT_ID_KEYS = [
+  'bidDocumentId',
+  'bid_document_id',
+  'documentId',
+  'document_id',
+  'fileId',
+  'file_id',
+  'sourceFile',
+  'source_file',
+];
+
 function getBidDocumentIdFromItem(item, bidDocumentIds) {
-  const candidates = [item.bidDocumentId, item.bid_document_id, item.documentId, item.document_id, item.fileId, item.file_id, item.sourceFile, item.source_file]
-    .map((value) => normalizeText(value))
+  const candidates = BID_DOCUMENT_ID_KEYS
+    .map((key) => normalizeText(item?.[key]))
     .filter(Boolean);
   for (const candidate of candidates) {
     if (bidDocumentIds.has(candidate)) return candidate;
@@ -44,18 +55,170 @@ function getBidDocumentIdFromItem(item, bidDocumentIds) {
   return bidDocumentIds.size === 1 ? Array.from(bidDocumentIds)[0] : '';
 }
 
+// 生成附在提示词末尾 JSON 格式区的真实示例 ID 与有效取值对照说明，供首次生成与独立 JSON 修复请求使用。
+function buildBidDocumentSchemaHint(bidDocuments, preferredId = '') {
+  const docs = (Array.isArray(bidDocuments) ? bidDocuments : []).filter((doc) => doc?.id);
+  const exampleId = normalizeText(preferredId) || docs[0]?.id || 'bid-1';
+  const validNote = docs.length
+    ? `有效 bidDocumentId 取值：${docs.map((doc, idx) => `"${doc.id}"（${doc.fileName || `投标文件${idx + 1}`}）`).join('、')}`
+    : '';
+  return { exampleId, validNote };
+}
+
 function formatBidDocumentsForPrompt(input) {
   const documents = Array.isArray(input.bidDocuments) ? input.bidDocuments : [];
   return documents.map((document, index) => `【投标文件${index + 1}｜bidDocumentId：${document.id}｜文件名：${document.fileName || document.id}】\n${document.content}`).join('\n\n--- 投标文件分隔线 ---\n\n');
 }
 
-function getArrayPayload(parsed, keys) {
-  if (Array.isArray(parsed)) return parsed;
-  if (!parsed || typeof parsed !== 'object') return [];
-  for (const key of keys) {
-    if (Array.isArray(parsed[key])) return parsed[key];
+// 校验普通对象与指定非空字符串字段集，不通过时直接抛出精确报错驱动 JSON 修复。
+function assertPlainObject(value, label) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${label} 必须是 JSON 对象`);
   }
-  return [];
+}
+
+function assertNonEmptyTextFields(item, fields, label) {
+  assertPlainObject(item, label);
+  const missing = fields.filter(key => typeof item[key] !== 'string' || !item[key].trim());
+  if (missing.length) {
+    throw new Error(`${label} 缺少非空字符串字段：${missing.join('、')}`);
+  }
+}
+
+// 校验单条检查结果的投标文件归属 ID：单文件缺省时放行交由归一化自动绑定，填错或多文件缺失时报错并列出全部有效 ID。
+function assertItemBidDocumentId(item, bidDocumentIds, label) {
+  assertPlainObject(item, label);
+  if (bidDocumentIds.size === 0) return;
+  const validListText = Array.from(bidDocumentIds).join('、');
+  const rawPrimary = item.bidDocumentId;
+  if (rawPrimary !== undefined && rawPrimary !== null && typeof rawPrimary !== 'string') {
+    throw new Error(`${label} 的 bidDocumentId 必须是字符串（必须填写以下有效 bidDocumentId 之一：${validListText}）`);
+  }
+  const primaryId = typeof rawPrimary === 'string' ? rawPrimary.trim() : '';
+  if (primaryId) {
+    if (!bidDocumentIds.has(primaryId)) {
+      throw new Error(`${label} 的 bidDocumentId 无效（收到“${primaryId}”），必须填写以下有效 bidDocumentId 之一：${validListText}`);
+    }
+    return;
+  }
+  const aliasIds = BID_DOCUMENT_ID_KEYS
+    .slice(1)
+    .map((key) => (typeof item[key] === 'string' ? item[key].trim() : ''))
+    .filter(Boolean);
+  if (aliasIds.length > 0) {
+    if (aliasIds.some((id) => bidDocumentIds.has(id))) return;
+    throw new Error(`${label} 的 bidDocumentId 无效（收到“${aliasIds[0]}”），必须填写以下有效 bidDocumentId 之一：${validListText}`);
+  }
+  if (bidDocumentIds.size === 1) return;
+  throw new Error(`${label} 缺少非空字符串字段：bidDocumentId（必须填写以下有效 bidDocumentId 之一：${validListText}）`);
+}
+
+// 严格校验废标项定稿/单次/全局合稿 JSON 结构：顶层必须为 { findings: [...] } 且每项满足枚举与必填字段。
+function validateRejectionFindingsPayload(parsed, bidDocuments) {
+  assertPlainObject(parsed, '废标项检查结果');
+  if (!Array.isArray(parsed.findings)) {
+    throw new Error('废标项检查结果顶层必须包含 findings 数组');
+  }
+  const bidDocumentIds = new Set((Array.isArray(bidDocuments) ? bidDocuments : []).map(doc => doc.id).filter(Boolean));
+  parsed.findings.forEach((item, index) => {
+    const label = `findings 第 ${index + 1} 项`;
+    assertItemBidDocumentId(item, bidDocumentIds, label);
+    assertNonEmptyTextFields(item, ['type', 'severity', 'title', 'summary', 'requirement', 'bidEvidence', 'riskReason', 'suggestion'], label);
+    if (!['invalidBid', 'rejectionItem'].includes(item.type)) {
+      throw new Error(`${label} 的 type 只能是 invalidBid 或 rejectionItem，实际收到：${item.type}`);
+    }
+    if (!['high', 'medium', 'low'].includes(item.severity)) {
+      throw new Error(`${label} 的 severity 只能是 high、medium 或 low，实际收到：${item.severity}`);
+    }
+  });
+}
+
+// 严格校验废标项滚动审阅增量 Patch 结构：顶层必填 5 个数组且每项必填字段完整。
+function validateRollingRejectionPatchPayload(parsed, bidDocuments) {
+  assertPlainObject(parsed, '废标项滚动审阅 patch');
+  const requiredArrays = ['evidenceAdds', 'pendingRiskAdds', 'pendingRiskUpdates', 'pendingRiskResolves', 'confirmedRiskAdds'];
+  for (const key of requiredArrays) {
+    if (!Array.isArray(parsed[key])) {
+      throw new Error(`废标项滚动审阅 patch 缺少必填数组字段：${key}`);
+    }
+  }
+  const bidDocumentIds = new Set((Array.isArray(bidDocuments) ? bidDocuments : []).map(doc => doc.id).filter(Boolean));
+  parsed.evidenceAdds.forEach((item, idx) => {
+    const label = `evidenceAdds 第 ${idx + 1} 项`;
+    assertItemBidDocumentId(item, bidDocumentIds, label);
+    assertNonEmptyTextFields(item, ['name', 'evidence', 'locationHint', 'source'], label);
+  });
+  parsed.pendingRiskAdds.forEach((item, idx) => {
+    const label = `pendingRiskAdds 第 ${idx + 1} 项`;
+    assertItemBidDocumentId(item, bidDocumentIds, label);
+    assertNonEmptyTextFields(item, ['type', 'severity', 'title', 'summary', 'requirement', 'bidEvidence', 'riskReason', 'suggestion', 'statusReason'], label);
+    if (!['invalidBid', 'rejectionItem'].includes(item.type)) throw new Error(`${label} 的 type 只能是 invalidBid 或 rejectionItem`);
+    if (!['high', 'medium', 'low'].includes(item.severity)) throw new Error(`${label} 的 severity 只能是 high、medium 或 low`);
+  });
+  parsed.pendingRiskUpdates.forEach((item, idx) => {
+    assertNonEmptyTextFields(item, ['id', 'bidEvidence', 'riskReason', 'statusReason'], `pendingRiskUpdates 第 ${idx + 1} 项`);
+  });
+  parsed.pendingRiskResolves.forEach((item, idx) => {
+    assertNonEmptyTextFields(item, ['id', 'reason', 'locationHint'], `pendingRiskResolves 第 ${idx + 1} 项`);
+  });
+  validateRejectionFindingsPayload({ findings: parsed.confirmedRiskAdds }, bidDocuments);
+}
+
+// 严格校验错别字检查 JSON 结构：顶层必须为 { findings: [...] } 且每项必填字段完整。
+function validateTypoFindingsPayload(parsed, bidDocuments) {
+  assertPlainObject(parsed, '错别字检查结果');
+  if (!Array.isArray(parsed.findings)) {
+    throw new Error('错别字检查结果顶层必须包含 findings 数组');
+  }
+  const bidDocumentIds = new Set((Array.isArray(bidDocuments) ? bidDocuments : []).map(doc => doc.id).filter(Boolean));
+  parsed.findings.forEach((item, index) => {
+    const label = `错别字 findings 第 ${index + 1} 项`;
+    assertItemBidDocumentId(item, bidDocumentIds, label);
+    assertNonEmptyTextFields(item, ['wrongText', 'correctText', 'originalExcerpt', 'reason'], label);
+  });
+}
+
+// 严格校验逻辑谬误定稿/单次/全局合稿 JSON 结构：顶层必须为 { findings: [...] } 且每项必填字段完整。
+function validateLogicFindingsPayload(parsed, bidDocuments) {
+  assertPlainObject(parsed, '逻辑谬误检查结果');
+  if (!Array.isArray(parsed.findings)) {
+    throw new Error('逻辑谬误检查结果顶层必须包含 findings 数组');
+  }
+  const bidDocumentIds = new Set((Array.isArray(bidDocuments) ? bidDocuments : []).map(doc => doc.id).filter(Boolean));
+  parsed.findings.forEach((item, index) => {
+    const label = `逻辑检查 findings 第 ${index + 1} 项`;
+    assertItemBidDocumentId(item, bidDocumentIds, label);
+    assertNonEmptyTextFields(item, ['title', 'originalText', 'locationHint', 'fallacyReason', 'suggestion'], label);
+  });
+}
+
+// 严格校验逻辑谬误滚动检查增量 Patch 结构：顶层必填 5 个数组且每项必填字段完整。
+function validateRollingLogicPatchPayload(parsed, bidDocuments) {
+  assertPlainObject(parsed, '逻辑谬误滚动检查 patch');
+  const requiredArrays = ['factAdds', 'pendingIssueAdds', 'pendingIssueUpdates', 'pendingIssueResolves', 'confirmedIssueAdds'];
+  for (const key of requiredArrays) {
+    if (!Array.isArray(parsed[key])) {
+      throw new Error(`逻辑谬误滚动检查 patch 缺少必填数组字段：${key}`);
+    }
+  }
+  const bidDocumentIds = new Set((Array.isArray(bidDocuments) ? bidDocuments : []).map(doc => doc.id).filter(Boolean));
+  parsed.factAdds.forEach((item, idx) => {
+    const label = `factAdds 第 ${idx + 1} 项`;
+    assertItemBidDocumentId(item, bidDocumentIds, label);
+    assertNonEmptyTextFields(item, ['category', 'name', 'value', 'evidence', 'locationHint'], label);
+  });
+  parsed.pendingIssueAdds.forEach((item, idx) => {
+    const label = `pendingIssueAdds 第 ${idx + 1} 项`;
+    assertItemBidDocumentId(item, bidDocumentIds, label);
+    assertNonEmptyTextFields(item, ['title', 'originalText', 'locationHint', 'fallacyReason', 'suggestion', 'statusReason'], label);
+  });
+  parsed.pendingIssueUpdates.forEach((item, idx) => {
+    assertNonEmptyTextFields(item, ['id', 'originalText', 'fallacyReason', 'statusReason'], `pendingIssueUpdates 第 ${idx + 1} 项`);
+  });
+  parsed.pendingIssueResolves.forEach((item, idx) => {
+    assertNonEmptyTextFields(item, ['id', 'reason', 'locationHint'], `pendingIssueResolves 第 ${idx + 1} 项`);
+  });
+  validateLogicFindingsPayload({ findings: parsed.confirmedIssueAdds }, bidDocuments);
 }
 
 function normalizeFindingType(value) {
@@ -158,6 +321,8 @@ ${analysis}` },
 }
 
 function buildRejectionCheckFinalMessages(input, analysis, draftFindings) {
+  const { exampleId, validNote } = buildBidDocumentSchemaHint(input.bidDocuments);
+  const schemaHeader = validNote ? `JSON 格式（${validNote}）：` : 'JSON 格式：';
   return [
     ...buildCommonRejectionCheckMessages(input),
     { role: 'user', content: `【废标项检查任务 v1｜第一轮分析结果】
@@ -178,11 +343,11 @@ ${draftFindings}` },
 6. severity 只能是 high、medium、low；type 只能是 invalidBid 或 rejectionItem。
 7. 如果没有符合条件的风险，返回 {"findings":[]}。
 
-JSON 格式：
+${schemaHeader}
 {
   "findings": [
     {
-      "bidDocumentId": "对应投标文件的 bidDocumentId，例如 bid-xxxx",
+      "bidDocumentId": "${exampleId}",
       "type": "invalidBid",
       "severity": "high",
       "title": "不超过 28 个中文字符的风险标题",
@@ -201,6 +366,8 @@ JSON 格式：
 }
 
 function buildTypoCheckMessages(input) {
+  const { exampleId, validNote } = buildBidDocumentSchemaHint(input.bidDocuments);
+  const schemaHeader = validNote ? `JSON 格式（${validNote}）：` : 'JSON 格式：';
   return [
     buildBidDocumentsMessage(input),
     { role: 'user', content: `【错别字检查任务 v1】
@@ -214,13 +381,15 @@ function buildTypoCheckMessages(input) {
 4. originalExcerpt 尽量摘录包含 wrongText 的原文短片段，便于程序校验；不要改写原文。
 5. 如果没有明确错别字，返回 {"findings":[]}。
 
-JSON 格式：{"findings":[{"bidDocumentId":"对应投标文件的 bidDocumentId","wrongText":"原文中的错别字或短词","correctText":"建议正确字词","originalExcerpt":"包含错别字的原文短片段","reason":"为什么判断为错别字"}]}
+${schemaHeader}{"findings":[{"bidDocumentId":"${exampleId}","wrongText":"原文中的错别字或短词","correctText":"建议正确字词","originalExcerpt":"包含错别字的原文短片段","reason":"为什么判断为错别字"}]}
 
 仅输出 JSON，不要输出 Markdown、代码块或解释。` },
   ];
 }
 
 function buildLogicCheckMessages(input) {
+  const { exampleId, validNote } = buildBidDocumentSchemaHint(input.bidDocuments);
+  const schemaHeader = validNote ? `JSON 格式（${validNote}）：` : 'JSON 格式：';
   return [
     buildBidDocumentsMessage(input),
     { role: 'user', content: `【逻辑谬误检查任务 v1】
@@ -237,7 +406,7 @@ function buildLogicCheckMessages(input) {
 3. title 必须简短明确，便于作为折叠列表标题。
 4. 如果没有明确逻辑谬误，返回 {"findings":[]}。
 
-JSON 格式：{"findings":[{"bidDocumentId":"对应投标文件的 bidDocumentId","title":"不超过 28 个中文字符的简短标题","originalText":"关键原文摘录，可包含同一份文件内多处摘录","locationHint":"大概位置、章节、表格或上下文线索","fallacyReason":"谬误原因或前后不一致原因","suggestion":"修改建议"}]}
+${schemaHeader}{"findings":[{"bidDocumentId":"${exampleId}","title":"不超过 28 个中文字符的简短标题","originalText":"关键原文摘录，可包含同一份文件内多处摘录","locationHint":"大概位置、章节、表格或上下文线索","fallacyReason":"谬误原因或前后不一致原因","suggestion":"修改建议"}]}
 
 仅输出 JSON，不要输出 Markdown、代码块或解释。` },
   ];
@@ -245,27 +414,23 @@ JSON 格式：{"findings":[{"bidDocumentId":"对应投标文件的 bidDocumentId
 
 function normalizeRejectionCheckFindings(parsed, bidDocuments) {
   const bidDocumentIds = new Set((Array.isArray(bidDocuments) ? bidDocuments : []).map((document) => document.id).filter(Boolean));
-  return getArrayPayload(parsed, ['findings', 'items', 'risks'])
-    .filter((item) => item && typeof item === 'object' && !Array.isArray(item))
+  return parsed.findings
     .map((item) => {
       const bidDocumentId = getBidDocumentIdFromItem(item, bidDocumentIds);
       const title = normalizeText(item.title).slice(0, 80);
-      const bidEvidence = normalizeText(item.bidEvidence || item.evidence || item.bid_evidence);
-      const riskReason = normalizeText(item.riskReason || item.reason || item.risk_reason);
       return {
         id: normalizeText(item.id) || createId('rejection_finding'),
         bidDocumentId,
-        type: normalizeFindingType(item.type),
-        severity: normalizeSeverity(item.severity),
+        type: item.type,
+        severity: item.severity,
         title,
-        summary: normalizeText(item.summary) || title,
-        requirement: normalizeText(item.requirement || item.source) || '未明确引用具体检查依据，请人工复核。',
-        bidEvidence,
-        riskReason,
-        suggestion: normalizeText(item.suggestion) || '请结合招标文件要求和投标文件原文人工复核后处理。',
+        summary: normalizeText(item.summary),
+        requirement: normalizeText(item.requirement),
+        bidEvidence: normalizeText(item.bidEvidence),
+        riskReason: normalizeText(item.riskReason),
+        suggestion: normalizeText(item.suggestion),
       };
-    })
-    .filter((item) => item.bidDocumentId && item.title && item.bidEvidence && item.riskReason);
+    });
 }
 
 function findVerifiedTypoPosition(bidContent, wrongText, originalExcerpt, options = {}) {
@@ -323,15 +488,14 @@ function normalizeTypoCheckFindings(parsed, bidDocuments, options = {}) {
   const documentMap = new Map(documents.map((document) => [document.id, document]));
   const seen = new Set();
   const findings = [];
-  for (const item of getArrayPayload(parsed, ['findings', 'items', 'typos'])) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+  for (const item of parsed.findings) {
     const bidDocumentId = getBidDocumentIdFromItem(item, bidDocumentIds);
     const bidDocument = documentMap.get(bidDocumentId);
     if (!bidDocument?.content) continue;
-    const wrongText = normalizeText(item.wrongText || item.wrong_text || item.wrong || item.typo).slice(0, 60);
-    const correctText = normalizeText(item.correctText || item.correct_text || item.correct || item.suggestion).slice(0, 60);
-    const originalExcerpt = normalizeText(item.originalExcerpt || item.original_excerpt || item.excerpt || item.context);
-    const reason = normalizeText(item.reason || item.riskReason || item.detail) || '疑似错别字，请结合原文复核。';
+    const wrongText = normalizeText(item.wrongText).slice(0, 60);
+    const correctText = normalizeText(item.correctText).slice(0, 60);
+    const originalExcerpt = normalizeText(item.originalExcerpt);
+    const reason = normalizeText(item.reason);
     if (!wrongText || !correctText || wrongText === correctText) continue;
     const position = findVerifiedTypoPosition(bidDocument.content, wrongText, originalExcerpt, options);
     if (position < 0) continue;
@@ -356,15 +520,13 @@ function normalizeLogicCheckFindings(parsed, bidDocuments) {
   const bidDocumentIds = new Set((Array.isArray(bidDocuments) ? bidDocuments : []).map((document) => document.id).filter(Boolean));
   const seen = new Set();
   const findings = [];
-  for (const item of getArrayPayload(parsed, ['findings', 'items', 'risks', 'issues'])) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+  for (const item of parsed.findings) {
     const bidDocumentId = getBidDocumentIdFromItem(item, bidDocumentIds);
-    const title = normalizeText(item.title || item.summary).slice(0, 80);
-    const originalText = normalizeText(item.originalText || item.original_text || item.evidence || item.bidEvidence) || '未提供明确原文摘录，请结合位置线索复核。';
-    const locationHint = normalizeText(item.locationHint || item.location_hint || item.location || item.position) || '未明确具体位置，请结合原文摘录复核。';
-    const fallacyReason = normalizeText(item.fallacyReason || item.fallacy_reason || item.reason || item.riskReason);
-    const suggestion = normalizeText(item.suggestion || item.recommendation) || '请结合投标文件上下文人工复核后修改。';
-    if (!bidDocumentId || !title || !fallacyReason) continue;
+    const title = normalizeText(item.title).slice(0, 80);
+    const originalText = normalizeText(item.originalText);
+    const locationHint = normalizeText(item.locationHint);
+    const fallacyReason = normalizeText(item.fallacyReason);
+    const suggestion = normalizeText(item.suggestion);
     const key = `${bidDocumentId}\u0000${title}\u0000${fallacyReason}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -594,21 +756,20 @@ function normalizeRollingRejectionResolve(item) {
 }
 
 function normalizeRollingRejectionPatch(parsed, bidDocuments, fallbackBidDocumentId = '') {
-  const source = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  const evidenceAdds = getArrayPayload(source, ['evidenceAdds', 'evidence_adds', 'submittedEvidenceAdds', 'submitted_evidence_adds', 'submittedEvidence', 'submitted_evidence'])
+  const evidenceAdds = parsed.evidenceAdds
     .map((item) => normalizeRollingEvidenceItem(item, bidDocuments, fallbackBidDocumentId))
     .filter(Boolean);
-  const pendingRiskAdds = getArrayPayload(source, ['pendingRiskAdds', 'pending_risk_adds', 'pendingRisks', 'pending_risks'])
+  const pendingRiskAdds = parsed.pendingRiskAdds
     .map((item) => normalizeRollingRejectionRiskItem(item, bidDocuments, fallbackBidDocumentId))
     .filter(Boolean);
-  const pendingRiskUpdates = getArrayPayload(source, ['pendingRiskUpdates', 'pending_risk_updates', 'riskUpdates', 'risk_updates'])
+  const pendingRiskUpdates = parsed.pendingRiskUpdates
     .map((item) => normalizeRollingRejectionRiskUpdate(item, bidDocuments, fallbackBidDocumentId))
     .filter(Boolean);
-  const pendingRiskResolves = getArrayPayload(source, ['pendingRiskResolves', 'pending_risk_resolves', 'riskResolves', 'risk_resolves', 'resolvedRisks', 'resolved_risks'])
+  const pendingRiskResolves = parsed.pendingRiskResolves
     .map(normalizeRollingRejectionResolve)
     .filter(Boolean);
   const confirmedRisks = normalizeRejectionCheckFindings({
-    findings: getArrayPayload(source, ['confirmedRiskAdds', 'confirmed_risk_adds', 'confirmedRisks', 'confirmed_risks', 'confirmedFindings', 'confirmed_findings', 'findings']),
+    findings: parsed.confirmedRiskAdds,
   }, bidDocuments);
 
   return { evidenceAdds, pendingRiskAdds, pendingRiskUpdates, pendingRiskResolves, confirmedRiskAdds: confirmedRisks };
@@ -756,21 +917,20 @@ function normalizeRollingLogicResolve(item) {
 }
 
 function normalizeRollingLogicPatch(parsed, bidDocuments, fallbackBidDocumentId = '') {
-  const source = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  const factAdds = getArrayPayload(source, ['factAdds', 'fact_adds', 'factRegisterAdds', 'fact_register_adds', 'facts', 'factRegister', 'fact_register'])
+  const factAdds = parsed.factAdds
     .map((item) => normalizeLogicFactItem(item, bidDocuments, fallbackBidDocumentId))
     .filter(Boolean);
-  const pendingIssueAdds = getArrayPayload(source, ['pendingIssueAdds', 'pending_issue_adds', 'pendingIssues', 'pending_issues'])
+  const pendingIssueAdds = parsed.pendingIssueAdds
     .map((item) => normalizeRollingLogicIssueItem(item, bidDocuments, fallbackBidDocumentId))
     .filter(Boolean);
-  const pendingIssueUpdates = getArrayPayload(source, ['pendingIssueUpdates', 'pending_issue_updates', 'issueUpdates', 'issue_updates'])
+  const pendingIssueUpdates = parsed.pendingIssueUpdates
     .map((item) => normalizeRollingLogicIssueUpdate(item, bidDocuments, fallbackBidDocumentId))
     .filter(Boolean);
-  const pendingIssueResolves = getArrayPayload(source, ['pendingIssueResolves', 'pending_issue_resolves', 'issueResolves', 'issue_resolves', 'resolvedIssues', 'resolved_issues'])
+  const pendingIssueResolves = parsed.pendingIssueResolves
     .map(normalizeRollingLogicResolve)
     .filter(Boolean);
   const confirmedIssues = normalizeLogicCheckFindings({
-    findings: getArrayPayload(source, ['confirmedIssueAdds', 'confirmed_issue_adds', 'confirmedIssues', 'confirmed_issues', 'confirmedFindings', 'confirmed_findings', 'findings']),
+    findings: parsed.confirmedIssueAdds,
   }, bidDocuments);
 
   return { factAdds, pendingIssueAdds, pendingIssueUpdates, pendingIssueResolves, confirmedIssueAdds: confirmedIssues };
@@ -1044,6 +1204,8 @@ ${input.customCheckItems.trim()}`,
 
 function buildRollingRejectionSegmentMessages(input, segment, stateSummary) {
   const bidDocumentIdList = formatBidDocumentIdList(input.bidDocuments);
+  const { exampleId, validNote } = buildBidDocumentSchemaHint(input.bidDocuments, segment.documentId);
+  const schemaHeader = validNote ? `JSON 格式（${validNote}）：` : 'JSON 格式：';
   return [
     ...buildRollingRejectionBaseMessages(input),
     {
@@ -1082,13 +1244,13 @@ Patch 要求：
 6. 不检查签字、盖章、密封、纸质正副本、现场递交、纸质原件等事项。
 7. 每条风险、证据和事实必须保留 bidDocumentId，且只能使用上方有效 bidDocumentId；如果当前片段没有明确切换文件，默认使用 ${segment.documentId}。
 
-JSON 格式：
+${schemaHeader}
 {
-  "evidenceAdds": [{"bidDocumentId":"有效 bidDocumentId","name":"材料或响应线索名称","evidence":"原文线索或摘要","locationHint":"章节/表格/位置线索","source":"对应检查项或说明"}],
-  "pendingRiskAdds": [{"bidDocumentId":"有效 bidDocumentId","type":"invalidBid","severity":"medium","title":"待确认问题","summary":"摘要","requirement":"检查依据","bidEvidence":"当前证据或缺口","riskReason":"为什么需要继续确认","suggestion":"建议","statusReason":"仍需后续片段确认的原因"}],
+  "evidenceAdds": [{"bidDocumentId":"${exampleId}","name":"材料或响应线索名称","evidence":"原文线索或摘要","locationHint":"章节/表格/位置线索","source":"对应检查项或说明"}],
+  "pendingRiskAdds": [{"bidDocumentId":"${exampleId}","type":"invalidBid","severity":"medium","title":"待确认问题","summary":"摘要","requirement":"检查依据","bidEvidence":"当前证据或缺口","riskReason":"为什么需要继续确认","suggestion":"建议","statusReason":"仍需后续片段确认的原因"}],
   "pendingRiskUpdates": [{"id":"pendingRisks 中已有 id","bidEvidence":"补充证据或缺口","riskReason":"更新原因","statusReason":"当前仍需确认的原因"}],
   "pendingRiskResolves": [{"id":"pendingRisks 中已有 id","reason":"被当前片段或累计线索排除的原因","locationHint":"位置线索"}],
-  "confirmedRiskAdds": [{"bidDocumentId":"有效 bidDocumentId","type":"invalidBid","severity":"high","title":"风险标题","summary":"摘要","requirement":"检查依据","bidEvidence":"明确投标文件证据","riskReason":"风险原因","suggestion":"建议"}]
+  "confirmedRiskAdds": [{"bidDocumentId":"${exampleId}","type":"invalidBid","severity":"high","title":"风险标题","summary":"摘要","requirement":"检查依据","bidEvidence":"明确投标文件证据","riskReason":"风险原因","suggestion":"建议"}]
 }`,
     },
   ];
@@ -1096,6 +1258,8 @@ JSON 格式：
 
 function buildRejectionFinalBatchMessages(input, candidates, stateSummary, batchIndex, totalBatches) {
   const bidDocumentIdList = formatBidDocumentIdList(input.bidDocuments);
+  const { exampleId, validNote } = buildBidDocumentSchemaHint(input.bidDocuments);
+  const schemaHeader = validNote ? `JSON 格式（${validNote}）：` : 'JSON 格式：';
   return [
     ...buildRollingRejectionBaseMessages(input),
     {
@@ -1122,13 +1286,15 @@ ${JSON.stringify(candidates, null, 2)}
 5. 同一问题合并为一条，bidDocumentId 必须来自上方有效 bidDocumentId。
 6. 如果没有符合条件的风险，返回 {"findings":[]}。
 
-JSON 格式：{"findings":[{"bidDocumentId":"有效 bidDocumentId","type":"invalidBid","severity":"high","title":"不超过 28 个中文字符的风险标题","summary":"一句话概括风险","requirement":"对应检查依据或招标要求","bidEvidence":"投标文件中的明确证据、章节、原文摘录或缺失位置说明","riskReason":"为什么该证据可能构成无效标或废标项风险","suggestion":"建议用户如何处理或复核"}]}`,
+${schemaHeader}{"findings":[{"bidDocumentId":"${exampleId}","type":"invalidBid","severity":"high","title":"不超过 28 个中文字符的风险标题","summary":"一句话概括风险","requirement":"对应检查依据或招标要求","bidEvidence":"投标文件中的明确证据、章节、原文摘录或缺失位置说明","riskReason":"为什么该证据可能构成无效标或废标项风险","suggestion":"建议用户如何处理或复核"}]}`,
     },
   ];
 }
 
 function buildRejectionGlobalMergeMessages(input, findings, finalSummary) {
   const bidDocumentIdList = formatBidDocumentIdList(input.bidDocuments);
+  const { exampleId, validNote } = buildBidDocumentSchemaHint(input.bidDocuments);
+  const schemaHeader = validNote ? `JSON 格式（${validNote}）：` : 'JSON 格式：';
   return [
     ...buildRollingRejectionBaseMessages(input),
     {
@@ -1156,13 +1322,15 @@ ${JSON.stringify({ findings }, null, 2)}
 5. bidDocumentId 必须来自上方有效 bidDocumentId。
 6. 如果没有符合条件的风险，返回 {"findings":[]}。
 
-JSON 格式：{"findings":[{"bidDocumentId":"有效 bidDocumentId","type":"invalidBid","severity":"high","title":"不超过 28 个中文字符的风险标题","summary":"一句话概括风险","requirement":"对应检查依据或招标要求","bidEvidence":"投标文件中的明确证据、章节、原文摘录或缺失位置说明","riskReason":"为什么该证据可能构成无效标或废标项风险","suggestion":"建议用户如何处理或复核"}]}`,
+${schemaHeader}{"findings":[{"bidDocumentId":"${exampleId}","type":"invalidBid","severity":"high","title":"不超过 28 个中文字符的风险标题","summary":"一句话概括风险","requirement":"对应检查依据或招标要求","bidEvidence":"投标文件中的明确证据、章节、原文摘录或缺失位置说明","riskReason":"为什么该证据可能构成无效标或废标项风险","suggestion":"建议用户如何处理或复核"}]}`,
     },
   ];
 }
 
 function buildRollingLogicSegmentMessages(input, segment, stateSummary) {
   const bidDocumentIdList = formatBidDocumentIdList(input.bidDocuments);
+  const { exampleId, validNote } = buildBidDocumentSchemaHint(input.bidDocuments, segment.documentId);
+  const schemaHeader = validNote ? `JSON 格式（${validNote}）：` : 'JSON 格式：';
   return [
     {
       role: 'user',
@@ -1199,13 +1367,13 @@ Patch 要求：
 5. confirmedIssueAdds 只放证据明确、无法由上下文解释或修正的问题。
 6. 每条事实和问题必须保留 bidDocumentId，且只能使用上方有效 bidDocumentId；如果当前片段没有明确切换文件，默认使用 ${segment.documentId}。
 
-JSON 格式：
+${schemaHeader}
 {
-  "factAdds": [{"bidDocumentId":"有效 bidDocumentId","category":"事实类型","name":"事实名称","value":"事实值","evidence":"原文摘录或摘要","locationHint":"章节/表格/位置线索"}],
-  "pendingIssueAdds": [{"bidDocumentId":"有效 bidDocumentId","title":"待确认问题","originalText":"相关原文摘录","locationHint":"位置线索","fallacyReason":"疑似矛盾原因","suggestion":"建议","statusReason":"仍需后续片段确认的原因"}],
+  "factAdds": [{"bidDocumentId":"${exampleId}","category":"事实类型","name":"事实名称","value":"事实值","evidence":"原文摘录或摘要","locationHint":"章节/表格/位置线索"}],
+  "pendingIssueAdds": [{"bidDocumentId":"${exampleId}","title":"待确认问题","originalText":"相关原文摘录","locationHint":"位置线索","fallacyReason":"疑似矛盾原因","suggestion":"建议","statusReason":"仍需后续片段确认的原因"}],
   "pendingIssueUpdates": [{"id":"pendingIssues 中已有 id","originalText":"补充原文","fallacyReason":"更新原因","statusReason":"当前仍需确认的原因"}],
   "pendingIssueResolves": [{"id":"pendingIssues 中已有 id","reason":"被当前片段或累计线索排除的原因","locationHint":"位置线索"}],
-  "confirmedIssueAdds": [{"bidDocumentId":"有效 bidDocumentId","title":"问题标题","originalText":"关键原文摘录","locationHint":"位置线索","fallacyReason":"谬误原因或前后不一致原因","suggestion":"修改建议"}]
+  "confirmedIssueAdds": [{"bidDocumentId":"${exampleId}","title":"问题标题","originalText":"关键原文摘录","locationHint":"位置线索","fallacyReason":"谬误原因或前后不一致原因","suggestion":"修改建议"}]
 }`,
     },
   ];
@@ -1213,6 +1381,8 @@ JSON 格式：
 
 function buildLogicFinalBatchMessages(input, candidates, stateSummary, batchIndex, totalBatches) {
   const bidDocumentIdList = formatBidDocumentIdList(input.bidDocuments);
+  const { exampleId, validNote } = buildBidDocumentSchemaHint(input.bidDocuments);
+  const schemaHeader = validNote ? `JSON 格式（${validNote}）：` : 'JSON 格式：';
   return [
     {
       role: 'user',
@@ -1237,13 +1407,15 @@ ${JSON.stringify(candidates, null, 2)}
 4. 同一问题合并为一条，bidDocumentId 必须来自上方有效 bidDocumentId。
 5. 如果没有明确逻辑谬误，返回 {"findings":[]}。
 
-JSON 格式：{"findings":[{"bidDocumentId":"有效 bidDocumentId","title":"不超过 28 个中文字符的简短标题","originalText":"关键原文摘录，可包含同一份文件内多处摘录","locationHint":"大概位置、章节、表格或上下文线索","fallacyReason":"谬误原因或前后不一致原因","suggestion":"修改建议"}]}`,
+${schemaHeader}{"findings":[{"bidDocumentId":"${exampleId}","title":"不超过 28 个中文字符的简短标题","originalText":"关键原文摘录，可包含同一份文件内多处摘录","locationHint":"大概位置、章节、表格或上下文线索","fallacyReason":"谬误原因或前后不一致原因","suggestion":"修改建议"}]}`,
     },
   ];
 }
 
 function buildLogicGlobalMergeMessages(input, findings, finalSummary) {
   const bidDocumentIdList = formatBidDocumentIdList(input.bidDocuments);
+  const { exampleId, validNote } = buildBidDocumentSchemaHint(input.bidDocuments);
+  const schemaHeader = validNote ? `JSON 格式（${validNote}）：` : 'JSON 格式：';
   return [
     {
       role: 'user',
@@ -1269,7 +1441,7 @@ ${JSON.stringify({ findings }, null, 2)}
 4. bidDocumentId 必须来自上方有效 bidDocumentId。
 5. 如果没有明确逻辑谬误，返回 {"findings":[]}。
 
-JSON 格式：{"findings":[{"bidDocumentId":"有效 bidDocumentId","title":"不超过 28 个中文字符的简短标题","originalText":"关键原文摘录，可包含同一份文件内多处摘录","locationHint":"大概位置、章节、表格或上下文线索","fallacyReason":"谬误原因或前后不一致原因","suggestion":"修改建议"}]}`,
+${schemaHeader}{"findings":[{"bidDocumentId":"${exampleId}","title":"不超过 28 个中文字符的简短标题","originalText":"关键原文摘录，可包含同一份文件内多处摘录","locationHint":"大概位置、章节、表格或上下文线索","fallacyReason":"谬误原因或前后不一致原因","suggestion":"修改建议"}]}`,
     },
   ];
 }
@@ -1337,6 +1509,7 @@ async function runRollingRejectionItemCheck(aiService, input, onProgress) {
       schemaName: 'RollingRejectionCheckPatch',
       progressLabel: '投标包废标项滚动审阅',
       failureMessage: '废标项滚动审阅状态格式无效，请重新检查',
+      validator: (raw) => validateRollingRejectionPatchPayload(raw, input.bidDocuments),
     }, onProgress, '投标包废标项滚动审阅');
     state = applyRollingRejectionPatch(state, normalizeRollingRejectionPatch(payload, input.bidDocuments, segment.documentId));
   }
@@ -1354,6 +1527,7 @@ async function runRollingRejectionItemCheck(aiService, input, onProgress) {
       schemaName: 'RejectionCheckFindings',
       progressLabel: '投标包废标项检查定稿',
       failureMessage: '废标项检查结果格式无效，请重新检查',
+      validator: (raw) => validateRejectionFindingsPayload(raw, input.bidDocuments),
     }, onProgress, '投标包废标项检查定稿');
     findings.push(...normalizeRejectionCheckFindings(finalPayload, input.bidDocuments));
   }
@@ -1365,6 +1539,7 @@ async function runRollingRejectionItemCheck(aiService, input, onProgress) {
     schemaName: 'RejectionCheckGlobalMergeFindings',
     progressLabel: '废标项风险全局合稿',
     failureMessage: '废标项风险全局合稿结果格式无效，请重新检查',
+    validator: (raw) => validateRejectionFindingsPayload(raw, input.bidDocuments),
   }, onProgress, '废标项风险全局合稿');
   return dedupeRejectionFindings(normalizeRejectionCheckFindings(mergedPayload, input.bidDocuments));
 }
@@ -1384,6 +1559,7 @@ async function runSegmentedTypoCheck(aiService, input, onProgress) {
         schemaName: 'TypoCheckFindings',
         progressLabel: `${documentLabel}错别字检查`,
         failureMessage: '错别字检查结果格式无效，请重新检查',
+        validator: (raw) => validateTypoFindingsPayload(raw, [document]),
       }, onProgress, `${documentLabel}错别字检查`);
       findings.push(...normalizeTypoCheckFindings(payload, [document], {
         segmentStartOffset: segment.startOffset,
@@ -1410,6 +1586,7 @@ async function runRollingLogicCheck(aiService, input, onProgress) {
       schemaName: 'RollingLogicCheckPatch',
       progressLabel: '投标包逻辑滚动检查',
       failureMessage: '逻辑谬误滚动检查状态格式无效，请重新检查',
+      validator: (raw) => validateRollingLogicPatchPayload(raw, input.bidDocuments),
     }, onProgress, '投标包逻辑滚动检查');
     state = applyRollingLogicPatch(state, normalizeRollingLogicPatch(payload, input.bidDocuments, segment.documentId));
   }
@@ -1427,6 +1604,7 @@ async function runRollingLogicCheck(aiService, input, onProgress) {
       schemaName: 'LogicCheckFindings',
       progressLabel: '投标包逻辑谬误检查定稿',
       failureMessage: '逻辑谬误检查结果格式无效，请重新检查',
+      validator: (raw) => validateLogicFindingsPayload(raw, input.bidDocuments),
     }, onProgress, '投标包逻辑谬误检查定稿');
     findings.push(...normalizeLogicCheckFindings(finalPayload, input.bidDocuments));
   }
@@ -1438,6 +1616,7 @@ async function runRollingLogicCheck(aiService, input, onProgress) {
     schemaName: 'LogicCheckGlobalMergeFindings',
     progressLabel: '逻辑问题全局合稿',
     failureMessage: '逻辑问题全局合稿结果格式无效，请重新检查',
+    validator: (raw) => validateLogicFindingsPayload(raw, input.bidDocuments),
   }, onProgress, '逻辑问题全局合稿');
   return dedupeLogicFindings(normalizeLogicCheckFindings(mergedPayload, input.bidDocuments));
 }
@@ -1467,6 +1646,7 @@ async function runRejectionItemCheck(aiService, input, onProgress) {
     schemaName: 'RejectionCheckFindings',
     progressLabel: '废标项检查结果',
     failureMessage: '废标项检查结果格式无效，请重新检查',
+    validator: (raw) => validateRejectionFindingsPayload(raw, input.bidDocuments),
   }, onProgress, '第三轮定稿');
   return normalizeRejectionCheckFindings(payload, input.bidDocuments);
 }
@@ -1482,6 +1662,7 @@ async function runTypoCheck(aiService, input, onProgress) {
     schemaName: 'TypoCheckFindings',
     progressLabel: '错别字检查结果',
     failureMessage: '错别字检查结果格式无效，请重新检查',
+    validator: (raw) => validateTypoFindingsPayload(raw, input.bidDocuments),
   }, onProgress, '错别字检查');
   onProgress('正在校验错别字原文位置。');
   return normalizeTypoCheckFindings(payload, input.bidDocuments);
@@ -1498,6 +1679,7 @@ async function runLogicCheck(aiService, input, onProgress) {
     schemaName: 'LogicCheckFindings',
     progressLabel: '逻辑谬误检查结果',
     failureMessage: '逻辑谬误检查结果格式无效，请重新检查',
+    validator: (raw) => validateLogicFindingsPayload(raw, input.bidDocuments),
   }, onProgress, '逻辑谬误检查');
   return normalizeLogicCheckFindings(payload, input.bidDocuments);
 }
@@ -1740,6 +1922,11 @@ async function runRejectionCheckTask({ aiService, workspaceStore, updateTask, ch
 }
 
 module.exports = {
+  buildTypoCheckMessages,
+  normalizeTypoCheckFindings,
+  validateLogicFindingsPayload,
+  validateRejectionFindingsPayload,
+  validateTypoFindingsPayload,
   runRejectionItemsExtractionTask,
   runRejectionCheckTask,
 };

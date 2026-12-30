@@ -1,16 +1,126 @@
 const Ajv = require('ajv');
 const { buildBidSectionContextHint } = require('../utils/bidSectionContext.cjs');
 const { GLOBAL_FACTS_AGENT_TASK_KEY } = require('./globalFactsAgentV2Config.cjs');
-const {
-  formatBidAnalysisFactsForPrompt,
-  formatOutlineForPrompt,
-  loadKnowledgeItems,
-  normalizeGlobalFactsMode,
-  normalizeGlobalFactsResponse,
-  normalizeReferenceDocumentIds,
-  validateGlobalFactsResponse,
-} = require('./globalFactsTask.cjs');
 const { buildCredentialLibraryInput } = require('./materialCatalog.cjs');
+
+// 规范化全局事实不确定信息补全模式。
+function normalizeGlobalFactsMode(value) {
+  return value === 'omit' || value === 'placeholder' ? value : 'fabricate';
+}
+
+function singleLine(value) {
+  return String(value || '').replace(/\s+/g, ' ').trim();
+}
+
+function normalizeFactId(value, index) {
+  const normalized = String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_\-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return normalized || `fact_${String(index + 1).padStart(3, '0')}`;
+}
+
+function ensureUniqueId(id, used) {
+  let nextId = id;
+  let suffix = 2;
+  while (used.has(nextId)) {
+    nextId = `${id}_${suffix}`;
+    suffix += 1;
+  }
+  used.add(nextId);
+  return nextId;
+}
+
+// 规范化通过 Schema 校验后的全局事实分组（去首尾空白并保证分组 ID 唯一）。
+function normalizeGlobalFactsResponse(value) {
+  const used = new Set();
+  const groups = (Array.isArray(value?.groups) ? value.groups : [])
+    .map((group, index) => {
+      const title = singleLine(group?.title);
+      const content = String(group?.content || '').trim();
+      if (!title || !content) return null;
+      const id = ensureUniqueId(normalizeFactId(group?.id || title, index), used);
+      return { id, title, content };
+    })
+    .filter(Boolean);
+  return { groups };
+}
+
+// 校验规范化后的全局事实分组非空且字段有效。
+function validateGlobalFactsResponse(value) {
+  if (!Array.isArray(value?.groups) || !value.groups.length) {
+    throw new Error('全局事实结果缺少有效的非空 groups');
+  }
+  value.groups.forEach((group, index) => {
+    if (!group.id || !group.title || !String(group.content || '').trim()) {
+      throw new Error(`全局事实第 ${index + 1} 项缺少有效 id、title 或 content`);
+    }
+  });
+}
+
+// 将目录树整理为供全局事实 Agent 阅读的缩进文本。
+function formatOutlineForPrompt(items, level = 1, lines = []) {
+  for (const item of items || []) {
+    const number = singleLine(item.number);
+    const title = singleLine(item?.title || '未命名章节');
+    const description = singleLine(item?.description || '');
+    const label = number ? `${number} ${title}` : title;
+    lines.push(`${'  '.repeat(Math.max(0, level - 1))}- ${label}${description ? `：${description}` : ''}`);
+    if (item?.children?.length) formatOutlineForPrompt(item.children, level + 1, lines);
+  }
+  return lines.join('\n');
+}
+
+// 提取去重后的参考知识库文档 ID 列表。
+function normalizeReferenceDocumentIds(storedPlan) {
+  const raw = storedPlan?.referenceKnowledgeDocumentIds || [];
+  return Array.isArray(raw) ? [...new Set(raw.map((id) => String(id || '').trim()).filter(Boolean))] : [];
+}
+
+// 读取选定的参考知识库完整条目列表。
+function loadKnowledgeItems(knowledgeBaseService, documentIds, log) {
+  if (!documentIds.length) {
+    log('未选择参考知识库，本次只基于招标文件解析结果和目录预设关键信息。', 12);
+    return [];
+  }
+  if (!knowledgeBaseService?.readReferences) {
+    log('未找到知识库读取服务，本次不使用知识库条目。', 12);
+    return [];
+  }
+  const items = [];
+  for (const reference of knowledgeBaseService.readReferences(documentIds) || []) {
+    const documentId = String(reference?.document?.id || '').trim();
+    for (const item of Array.isArray(reference?.items) ? reference.items : []) {
+      const title = singleLine(item?.title);
+      const content = String(item?.content || '').trim();
+      if (!title || !content) continue;
+      items.push({
+        id: `${documentId}::${singleLine(item?.id)}`,
+        title,
+        resume: singleLine(item?.resume),
+        content,
+      });
+    }
+  }
+  log(items.length ? `已读取 ${items.length} 条知识库完整条目。` : '未读取到可用知识库完整条目。', 14);
+  return items;
+}
+
+// 汇总已完成的招标文件关键信息解析结果。
+function formatBidAnalysisFactsForPrompt(storedPlan) {
+  const pick = (itemId, label) => {
+    const item = storedPlan?.bidAnalysisTasks?.[itemId];
+    const content = item?.status === 'success' ? String(item.content || '').trim() : '';
+    return content ? `## ${label}\n${content}` : '';
+  };
+  return [
+    pick('projectInfo', '项目信息'),
+    pick('partAInfo', '甲方信息'),
+    pick('deliveryAndServiceRequirements', '交货和服务要求'),
+    pick('responseFileRequirements', '响应文件要求'),
+  ].filter(Boolean).join('\n\n') || '未提供招标文件关键解析结果。';
+}
 
 const GLOBAL_FACTS_OUTPUT_FILE = 'global-facts.json';
 const CREDENTIAL_FACTS_FILE = '资信库.json';

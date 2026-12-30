@@ -1,6 +1,7 @@
 const { splitUserTextByContextLimit } = require('../utils/userTextSplitter.cjs');
 const { warmPromptPrefix } = require('../utils/promptPrefixCache.cjs');
 const {
+  ANALYSIS_JSON_EXAMPLE,
   analysisToMarkdown,
   buildAnalysisMergeSystemPrompt,
   buildAnalysisMergeUserInstruction,
@@ -13,6 +14,7 @@ const {
   buildParametersUserInstruction,
   formatProjectInfo,
   renderOutlineForPrompt,
+  validateAnalysisJsonPayload,
 } = require('./feasibilityReportPrompts.cjs');
 const { loadLightweightKnowledgeItems } = require('./feasibilityOutlineTask.cjs');
 
@@ -146,6 +148,8 @@ async function runFeasibilityAnalysisTask({ aiService, workspaceStore, updateTas
       progressLabel: '可研资料分析',
       failureMessage: '资料分析结果不是有效 JSON',
       logTitle: total > 1 ? `可研资料分析-第${index}段` : '可研资料分析',
+      schemaHint: ANALYSIS_JSON_EXAMPLE,
+      validator: validateAnalysisJsonPayload,
     });
   }
 
@@ -168,6 +172,8 @@ async function runFeasibilityAnalysisTask({ aiService, workspaceStore, updateTas
       progressLabel: '可研资料分析合并',
       failureMessage: '合并分析结果不是有效 JSON',
       logTitle: '可研资料分析合并',
+      schemaHint: ANALYSIS_JSON_EXAMPLE,
+      validator: validateAnalysisJsonPayload,
     });
   }
 

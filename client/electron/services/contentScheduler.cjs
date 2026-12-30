@@ -249,7 +249,12 @@ function buildExecutionPlan({
     }
 
     if (hasBidTemplate) {
-      const residualBusinessIds = [...activeBusinessChapterSet].filter(id => !claimedSpecializedBusinessIds.has(id));
+      const rulePageLeafIds = leaves
+        .filter(({ item }) => item.content_mode === 'rule-page')
+        .map(({ item }) => item.id);
+      const rulePageIdSet = new Set(rulePageLeafIds);
+      const residualBusinessIds = [...activeBusinessChapterSet]
+        .filter(id => !claimedSpecializedBusinessIds.has(id) && !rulePageIdSet.has(id));
       if (businessFillIncomplete && residualBusinessIds.length > 0) {
         for (const id of residualBusinessIds) addNodeToTask('template-fill', id, 'business-template');
       }
@@ -257,8 +262,7 @@ function buildExecutionPlan({
         hasRulePageChapters(workspaceStore, outline)
         && (regenerate || prevRuntime.rule_page?.phase !== 'completed' || prevRuntime.rule_page?.status === 'error' || !workspaceStore.readRulePageTables())
       ) {
-        const rpIds = leaves.filter(({ item }) => item.content_mode === 'rule-page').map(({ item }) => item.id);
-        for (const id of rpIds) addNodeToTask('rule-page', id, 'rule-table');
+        for (const id of rulePageLeafIds) addNodeToTask('rule-page', id, 'rule-table');
       }
     }
   }

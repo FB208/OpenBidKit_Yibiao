@@ -96,9 +96,42 @@ function dedupeSections(sections) {
     .map((section, index) => ({ ...section, id: `section-${index + 1}` }));
 }
 
+// 严格校验多标段识别提取/合并原始 JSON 结构，拒绝将顶层键名错误或残缺条目静默兜底为空标段。
+function validateRawSectionsPayload(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !Array.isArray(value.sections)) {
+    throw new Error('多标段识别返回结果必须是包含 sections 数组的 JSON 对象');
+  }
+  value.sections.forEach((section, idx) => {
+    const label = `sections 第 ${idx + 1} 项`;
+    if (!section || typeof section !== 'object' || Array.isArray(section)) {
+      throw new Error(`${label} 必须是对象`);
+    }
+    if (typeof section.title !== 'string' || !section.title.trim()) {
+      throw new Error(`${label} 缺少非空字符串 title`);
+    }
+    if (!Array.isArray(section.includeRanges) || section.includeRanges.length === 0) {
+      throw new Error(`${label} 必须包含非空数组 includeRanges`);
+    }
+    section.includeRanges.forEach((range, rIdx) => {
+      if (
+        !range
+        || typeof range !== 'object'
+        || !Number.isInteger(Number(range.startLine))
+        || !Number.isInteger(Number(range.endLine))
+        || Number(range.startLine) < 1
+        || Number(range.endLine) < Number(range.startLine)
+      ) {
+        throw new Error(`${label} 的 includeRanges 第 ${rIdx + 1} 项必须包含合法整数行号 startLine 与 endLine（endLine >= startLine >= 1）`);
+      }
+    });
+    if (!Array.isArray(section.evidence)) {
+      throw new Error(`${label} 必须包含字符串数组 evidence`);
+    }
+  });
+}
+
 function normalizeSectionsResponse(value, totalLines) {
-  const sourceSections = Array.isArray(value?.sections) ? value.sections : [];
-  const sections = dedupeSections(sourceSections
+  const sections = dedupeSections(value.sections
     .map((section, index) => normalizeSection(section, index, totalLines))
     .filter(Boolean));
   return {
@@ -171,8 +204,26 @@ function buildMergeMessages(segmentResults) {
 1. 同一标段跨多个分段出现时合并为一个 sections 项。
 2. 不要把通用条款合并到任何标段。
 3. 不要新增分段结果中没有的行号范围。
-4. 如果最终少于两个标段，返回已有结果。
+4. 如果最终少于两个标段，返回已有结果（没有任何标段时返回 {"sections":[]}）。
 5. 只返回 JSON，不要输出 Markdown、代码块、解释或额外文字。
+
+返回格式：
+{
+  "sections": [
+    {
+      "id": "section-1",
+      "index": 1,
+      "unit": "标段",
+      "title": "一标段",
+      "headLine": "一标段：设备采购及安装",
+      "description": "设备采购、安装、调试及售后服务。",
+      "includeRanges": [
+        { "startLine": 120, "endLine": 180, "reason": "一标段采购清单" }
+      ],
+      "evidence": ["一标段：设备采购及安装"]
+    }
+  ]
+}
 
 分段结果：
 ${JSON.stringify(segmentResults, null, 2)}`,
@@ -226,6 +277,7 @@ async function runBidSectionExtractionTask({ aiService, workspaceStore, updateTa
         response_format: { type: 'json_object' },
         logTitle: `多标段识别-第${index + 1}段`,
         progressLabel: `多标段识别第${index + 1}段`,
+        validator: validateRawSectionsPayload,
       });
       segmentResults.push(normalizeSectionsResponse(raw, totalLines));
       log(`已完成第 ${index + 1}/${sourceSegments.length} 段标段候选提取。`, Math.min(80, 12 + Math.round(((index + 1) / sourceSegments.length) * 60)));
@@ -237,6 +289,7 @@ async function runBidSectionExtractionTask({ aiService, workspaceStore, updateTa
         response_format: { type: 'json_object' },
         logTitle: '多标段识别-候选合并',
         progressLabel: '多标段识别候选合并',
+        validator: validateRawSectionsPayload,
       })
       : segmentResults[0];
     const merged = normalizeSectionsResponse(mergedRaw, totalLines);

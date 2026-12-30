@@ -1,4 +1,4 @@
-const { LEDGER_FILE } = require('../../contentTools/consistencyLedgerTools.cjs');
+const { LEDGER_FILE, LEDGER_VOLUMES_DIR } = require('../../contentTools/consistencyLedgerTools.cjs');
 const { taskFilePath, TASK_FILE_WRITING } = require('../../contentGenerationTaskFiles.cjs');
 
 const FLOW_ID = 'flow:audit';
@@ -15,19 +15,23 @@ function buildAuditStagePrompt(projectContext) {
   2. 若需修改未上传自动生成的《已标价工程量清单》单价或子目：必须先修改 \`专项数据/priced-boq-input.json\`，调用 \`boq-price-calculator\`（\`mode="calculate_boq"\`）重新执行整数分核算产出新的 \`专项数据/priced-boq-computed.json\` 与 \`bid_total_amount\` 动态事实，再调用 \`restricted-html-builder\` 重建清单 HTML；
   3. 若需修改《开标分项一览表》或《开标一览表》的品目、品牌型号或单价：必须先修改 \`专项数据/itemized-pricing-input.json\` 并调用 \`boq-price-calculator\`（\`mode="calculate_price_schedule"\`，纯汇总一口价且无分项表时调用 \`mode="normalize_uploaded_total"\`）重新核算产出新的 \`专项数据/itemized-pricing-computed.json\` 与 \`bid_total_amount\` 动态事实，再调用 \`restricted-html-builder\` 同步重建《开标分项一览表》与《开标一览表》HTML（保持《开标一览表》原有的大类汇总/整包汇总或明细层级与分项表分类小计 \`category_subtotals\`、总价 100% 一致；规划调度器在审计完成后会自动将新 \`bid_total_amount\` 重代入刷新商务模版 Word 报价字段）。`;
 
-  return `现在执行全文一致性审计，一次完成跨节核查与修复。程序已并发提取本轮各成功小节的事实与问题写入《${LEDGER_FILE}》。
+  return `现在执行全文一致性审计，一次完成跨节核查与修复。程序已并发核对本轮各成功小节，结果写入《${LEDGER_FILE}》；内容较多时拆分在 \`${LEDGER_VOLUMES_DIR}/\` 下，《${LEDGER_FILE}》开头列有分册清单。
 
 ${structuredSectionClause}
 
+文件位置（无需列目录查找）：
+- 当前工作区：\`材料/\`（全局事实、招标关键信息、报价台账、商务摘要等）、《${LEDGER_FILE}》、\`${LEDGER_VOLUMES_DIR}/\`、\`任务/\`、\`程序清单/\`；
+- 共享正式产物目录（完整路径见台账开头）：\`正文/<小节ID>.html\`、\`专项数据/*.json\`。
+
 执行步骤：
-1. 阅读 \`材料/全局事实设定.md\`、《${LEDGER_FILE}》及（如存在的）\`材料/已编制商务章节与附件摘要.json\`（只读核对商务部分已填人员姓名、签署代表职务与已挂接附件；若台账中有“核对失败的小节”，先调用 \`recheck-sections\` 重核，仍失败则从共享正式产物目录读取该小节 HTML 自行核对并在提交时列入 \`manually_checked_section_ids\`）。
-2. 剔除因适用对象、施工阶段或条件不同产生的合理差异；聚焦真正的前后矛盾（数量、工期期限、频次时限、地点范围、金额、核心技术参数、责任归属不一致）以及与全局事实设定的冲突。核实原文优先调用 \`search-sections\` 按关键词检索段落（工具已自动绑定共享正式产物目录），不要逐节全文读取 HTML 以免撑大上下文。
-3. 确定统一结论：与全局事实冲突的以全局事实为准；全局事实未规定的结合 \`材料/招标关键信息与评分要求.md\` 选定合理统一取值。
+1. 用 \`read\` 直接读取当前工作区已挂载的 \`材料/全局事实设定.md\`、《${LEDGER_FILE}》、\`材料/已编制商务章节与附件摘要.json\`（只读核对商务部分已填人员姓名、签署代表职务与已挂接附件），无需先列目录。若台账中有“核对失败的小节”，先调用 \`recheck-sections\` 重核，仍失败则从共享正式产物目录读取该小节 HTML 自行核对并在提交时列入 \`manually_checked_section_ids\`。
+2. 台账列有分册时，按清单逐册完整读完全部分册，不跳读。复核台账已列出的单节问题；再比对各节事实，找出同一事实取值不同或说法互相排斥之处，包括名称不同但指向同一指标、周期、对象或职责的事实，以及同一事项分散在不同类别中的情况。剔除因适用对象、施工阶段或条件不同产生的合理差异；聚焦真正的前后矛盾（数量、工期期限、频次时限、地点范围、金额、核心技术参数、责任归属不一致）以及与全局事实设定的冲突。
+3. 核实原文时，优先用 \`search-sections\` 按关键词批量检索（工具已自动绑定共享正式产物目录）；需要看上下文时，在同一轮并行 \`read\` 多个小节正文（共享正式产物目录下的 \`正文/<小节ID>.html\`，完整路径见台账开头），不要逐节分轮读取，也不必编写脚本把正文导出成临时文件再读。确定统一结论：与全局事实冲突的以全局事实为准；全局事实未规定的结合 \`材料/招标关键信息与评分要求.md\` 选定合理统一取值。
 4. 执行修复：
    - 普通文字小节矛盾超过 5 节时，写入 \`${taskFilePath('repair')}\`（\`{"rules":"统一修复规则","sections":[{"section_id":"小节ID","instructions":"具体修改要求"}]}\`）${TASK_FILE_WRITING}调用 \`repair-sections\` 并发修复；5 节及以下可直接精准编辑共享正式产物目录下的 \`正文/<ID>.html\`（\`search-sections\`、\`recheck-sections\`、\`repair-sections\` 已自动绑定共享正式产物目录，无需在当前会话工作区相对路径下查找 \`正文/\`）；
    - 涉及工程附表或已标价清单数值调整时，严格按上方【结构化小节协同与联动重算规则】调用计算工具与 \`restricted-html-builder\` 联动重算，保持表内与表间每分钱/每个合计 100% 闭合；
    - 严禁删除、篡改或调序已插入的 \`<figure>\` 图片块、图注、提示词与图片引用。
-5. 修复核实完成后，**必须调用 \`complete-consistency-round\` 工具提交审计结论并在该调用上设置 \`task_complete=true\`**（本阶段只能通过 \`complete-consistency-round\` 结束）。`;
+5. \`repair-sections\` 返回后，读取当前工作区的 \`程序清单/一致性修复结果.json\`（及本次重建的结构化小节 HTML）核对改动到位、无失败项，**必须随即调用 \`complete-consistency-round\` 工具提交审计结论并在该调用上设置 \`task_complete=true\`**（本阶段只能通过 \`complete-consistency-round\` 结束）。提交时程序会自动校验受限 HTML 结构、二维表格与图片基线，不必另写脚本全量复查正文。`;
 }
 
 // 固定流程声明：一致性审计。

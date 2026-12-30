@@ -233,6 +233,33 @@ function buildOutlineTemplateMarkdown(templateId, targetWords) {
   ].join('\n');
 }
 
+const ANALYSIS_JSON_EXAMPLE = JSON.stringify(
+  Object.fromEntries(ANALYSIS_FIELDS.map(([key]) => [key, 'Markdown 文本'])),
+  null,
+  2,
+);
+
+// 校验可研资料分析与合并返回的 JSON：必须为普通对象且完整包含 ANALYSIS_FIELDS 全部 9 个字符串键。
+function validateAnalysisJsonPayload(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('可研资料分析结果必须是 JSON 对象');
+  }
+  const expectedKeys = ANALYSIS_FIELDS.map(([key]) => key);
+  const expectedSet = new Set(expectedKeys);
+  const missingKeys = expectedKeys.filter(key => !(key in payload));
+  if (missingKeys.length) {
+    throw new Error(`可研资料分析结果缺少必填字段：${missingKeys.join('、')}`);
+  }
+  const extraKeys = Object.keys(payload).filter(key => !expectedSet.has(key));
+  if (extraKeys.length) {
+    throw new Error(`可研资料分析结果包含未声明字段：${extraKeys.join('、')}`);
+  }
+  const nonStringKeys = expectedKeys.filter(key => typeof payload[key] !== 'string');
+  if (nonStringKeys.length) {
+    throw new Error(`可研资料分析结果以下字段值必须是字符串（无信息时填空字符串 ""）：${nonStringKeys.join('、')}`);
+  }
+}
+
 function buildAnalysisSystemPrompt() {
   return [
     '你是严谨的中国建设项目可行性研究资料分析专家。只能基于项目参数和用户资料提取事实；不得编造金额、规模、地点、期限、政策名称或技术参数。',
@@ -258,7 +285,7 @@ function buildAnalysisUserInstruction(segmentIndex, totalSegments) {
 当前资料分段：${segmentIndex}/${totalSegments}
 
 JSON 格式：
-${JSON.stringify(Object.fromEntries(ANALYSIS_FIELDS.map(([key]) => [key, 'Markdown 文本'])), null, 2)}`;
+${ANALYSIS_JSON_EXAMPLE}`;
 }
 
 function buildAnalysisMergeSystemPrompt() {
@@ -266,7 +293,10 @@ function buildAnalysisMergeSystemPrompt() {
 }
 
 function buildAnalysisMergeUserInstruction() {
-  return '请合并重复信息、保留具体事实并标明资料矛盾。missing_information 只保留综合全部分段后仍然缺失、矛盾或需要确认的关键项。只返回与输入相同字段的 JSON。';
+  return `请合并重复信息、保留具体事实并标明资料矛盾。missing_information 只保留综合全部分段后仍然缺失、矛盾或需要确认的关键项。只返回与输入相同字段的 JSON（无信息字段填空字符串 ""）。
+
+JSON 格式：
+${ANALYSIS_JSON_EXAMPLE}`;
 }
 
 function analysisToMarkdown(payload = {}) {
@@ -335,6 +365,8 @@ function renderOutlineForPrompt(items, prefix = '') {
 module.exports = {
   OUTLINE_TEMPLATES,
   ANALYSIS_FIELDS,
+  ANALYSIS_JSON_EXAMPLE,
+  validateAnalysisJsonPayload,
   formatProjectInfo,
   formatOutlineTemplateTree,
   getOutlineTemplatePrompt,

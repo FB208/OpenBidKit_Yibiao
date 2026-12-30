@@ -8,15 +8,19 @@ const { TASK_FILE_WRITING, LIST_DIR, LIST_FILES, taskFilePath, readTaskFile, wri
 const { warmPromptPrefix, sharedPrefixMessages } = require('../utils/promptPrefixCache.cjs');
 const { AI_QUEUE_SCOPE_PAUSED } = require('../utils/aiRequestQueue.cjs');
 const { AI_UPSTREAM_UNAVAILABLE, createAiBatchGuard, isBatchCancelled } = require('../utils/aiBatchGuard.cjs');
+const { loadPiModules } = require('./pi/piSessionFactory.cjs');
 
 // 修改较多小节时通过 repair-sections 并发派发；主 Agent 也可直接修改少量小节，结果在提交时校验。
 const CONSISTENCY_TOOLS = [...NATIVE_AGENT_TOOLS, 'ask-user', 'search-sections', 'recheck-sections', 'repair-sections', 'complete-consistency-round', SUBMISSION_FIX_TOOL, 'report-failure'];
 const LEDGER_JSON = '正文一致性事实台账.json';
 const LEDGER_FILE = '正文一致性事实台账.md';
+const LEDGER_VOLUMES_DIR = '台账分册';
 // 核对口径或台账结构变化时递增，旧缓存整体失效。
 const LEDGER_VERSION = 3;
 const ISSUE_TYPES = ['与全局事实冲突', '小节内部矛盾'];
 const FACT_CATEGORIES = ['人数与数量', '日期与期限', '频次与时限', '地点与范围', '金额', '技术参数', '编号与名称', '责任归属', '其他'];
+// 装册顺序：相关类别相邻，尽量落在同一册，便于比对分散在不同类别中的同一事项。
+const LEDGER_CATEGORY_ORDER = ['日期与期限', '频次与时限', '人数与数量', '金额', '技术参数', '地点与范围', '编号与名称', '责任归属', '其他'];
 const SEARCH_LIMIT = 80;
 const SNIPPET_LENGTH = 400;
 const REPAIR_INSTRUCTIONS = '只修复主 Agent 指定的矛盾及本批统一修复规则涉及的内容，遵循其统一结论，只改与矛盾直接相关的数值或陈述，其他用词、称谓和表述保持原样，不检查或调整总字数。主 Agent 给出的段落 ID 只用于定位：问题文字不在该段时，在本节内按语义找到同一问题所在位置修改，不因段落 ID 不符而失败；指定问题在本节已不存在（例如已经修复）时不修改，简短说明后结束；本轮修改后提交真实结果，未完全消除的矛盾交由主 Agent 统一验收；只有无法继续执行的实际阻断才调用 report-failure。';
@@ -131,8 +135,10 @@ function readLedger(workspaceDir) {
   return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { sections: {} };
 }
 
+// 原子写入工作区文本文件，自动创建父目录。
 function writeWorkspaceFile(workspaceDir, file, content) {
   const target = path.join(workspaceDir, file);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.writeFileSync(`${target}.tmp`, content, 'utf8');
   fs.renameSync(`${target}.tmp`, target);
 }
@@ -141,9 +147,39 @@ const hashHtml = html => crypto.createHash('sha256').update(html).digest('hex');
 
 const writeLedgerJson = (workspaceDir, ledger) => writeWorkspaceFile(workspaceDir, LEDGER_JSON, JSON.stringify(ledger, null, 2));
 
-// 按目录顺序列出本轮目标的问题，事实按类别和主体排列；参考小节只提供事实，便于相邻比对跨节取值。
-// 核对失败的小节单独列出原因，交给主 Agent 重新核对或自行核对。
-function buildLedgerMarkdown(sections, ledger) {
+const fitsReadLimits = (text, limits) => Buffer.byteLength(text, 'utf8') <= limits.maxBytes && text.split('\n').length <= limits.maxLines;
+
+// 同类别内 (主体, 取值) 完全相同的记录合并为一行；同主体存在多个取值时按不同原文摘录分组保留引文，单值主体省略引文。按主体分组返回，确保续册时同一主体不跨册。
+function mergeCategoryFactGroups(facts, category, multiValueSubjects) {
+  const merged = new Map();
+  for (const { section, fact } of facts.filter(item => item.fact.category === category)) {
+    const subject = fact.subject.trim();
+    const value = fact.value.trim();
+    const quote = (fact.quote || '').replace(/\s+/g, ' ').trim();
+    const ref = `${section.number}${section.reference ? '（参考）' : ''}[${fact.block_id || '未定位'}]`;
+    const key = `${subject}\u0000${value}`;
+    if (!merged.has(key)) merged.set(key, { subject, value, refs: [], byQuote: new Map(), raw: 0 });
+    const item = merged.get(key);
+    item.refs.push(ref);
+    if (!item.byQuote.has(quote)) item.byQuote.set(quote, []);
+    item.byQuote.get(quote).push(ref);
+    item.raw += 1;
+  }
+  const groups = new Map();
+  for (const item of [...merged.values()].sort((left, right) => left.subject.localeCompare(right.subject, 'zh-Hans-CN'))) {
+    if (!groups.has(item.subject)) groups.set(item.subject, { raw: 0, lines: [] });
+    const group = groups.get(item.subject);
+    group.raw += item.raw;
+    const citations = multiValueSubjects.has(item.subject)
+      ? [...item.byQuote.entries()].map(([quote, refs]) => `${refs.join('、')}${quote ? `“${quote}”` : ''}`).join('；')
+      : item.refs.join('、');
+    group.lines.push(`- ${item.subject}：${item.value} —— ${citations}`);
+  }
+  return [...groups.values()];
+}
+
+// 生成主台账与动态分册：全文一次 read 能读完时单文件内联；否则置顶分册清单，按读取上限拆分事实及超长的问题/目录区块。
+function buildLedgerArtifacts(sections, ledger, contentBodyDir, limits) {
   const incremental = sections.some(section => section.reference);
   const label = section => `${section.number} ${section.title}`;
   const tag = section => !incremental ? '' : section.reference ? '[参考·只读] ' : '[本轮目标] ';
@@ -152,30 +188,187 @@ function buildLedgerMarkdown(sections, ledger) {
   const issues = checked.filter(section => !section.reference)
     .flatMap(section => ledger.sections[section.id].issues.map(issue => ({ section, issue })));
   const facts = checked.flatMap(section => ledger.sections[section.id].facts.map(fact => ({ section, fact })));
-  const factLines = FACT_CATEGORIES.flatMap(category => {
-    const group = facts.filter(({ fact }) => fact.category === category)
-      .sort((left, right) => left.fact.subject.localeCompare(right.fact.subject, 'zh-Hans-CN'));
-    return group.length ? [`### ${category}`, ...group.map(({ section, fact }) => `- ${fact.subject}：${fact.value} —— ${section.number}${section.reference ? '（参考）' : ''} [${fact.block_id || '未定位'}]${fact.quote ? `“${fact.quote}”` : ''}`), ''] : [];
-  });
-  return [
+
+  const valuesBySubject = new Map();
+  for (const { fact } of facts) {
+    const subject = fact.subject.trim();
+    if (!valuesBySubject.has(subject)) valuesBySubject.set(subject, new Set());
+    valuesBySubject.get(subject).add(fact.value.trim());
+  }
+  const multiValueSubjects = new Set([...valuesBySubject].filter(([, values]) => values.size > 1).map(([subject]) => subject));
+  const categories = LEDGER_CATEGORY_ORDER
+    .map(category => ({ category, groups: mergeCategoryFactGroups(facts, category, multiValueSubjects) }))
+    .filter(item => item.groups.length);
+  const categoryBlock = (category, groups, suffix = '') => [
+    `### ${category}${suffix}（原始 ${groups.reduce((sum, g) => sum + g.raw, 0)} 条，合并后 ${groups.reduce((sum, g) => sum + g.lines.length, 0)} 行）`,
+    ...groups.flatMap(g => g.lines),
+    '',
+  ];
+
+  const bodyPathHint = contentBodyDir ? `；正文文件位于 ${String(contentBodyDir).replace(/\\/g, '/')}/正文/<小节ID>.html` : '';
+  const intro = [
     '# 正文一致性事实台账',
-    `程序并发核对${incremental ? '本轮新增小节，并汇总已完成小节的事实作为只读参考' : '本轮各目标小节'}，只读。方括号内为原小节 HTML 中元素的 id；核实原文时使用 search-sections 或定点读取原小节文件。`,
+    `程序并发核对${incremental ? '本轮新增小节，并汇总已完成小节的事实作为只读参考' : '本轮各目标小节'}，只读。方括号内为原小节 HTML 中元素的 id${bodyPathHint}。同一事实取值完全相同的多节记录已合并为一行，未删减任何事实。`,
     '',
+  ];
+  const dirLines = sections.map(section => `- ${tag(section)}${label(section)}｜小节 ID：${section.id}`);
+  const failedTitle = `## 核对失败的小节（共 ${failed.length} 节，其问题和事实未列入本台账）`;
+  const failedGuide = '先调用 recheck-sections 重新核对（失败原因指向本节 HTML 时可先修正再核对）；仍失败时读取原小节文件自行核对问题和事实，提交结论时在 manually_checked_section_ids 中列出。';
+  const failedLines = failed.map(section => `- ${tag(section)}${label(section)}｜小节 ID：${section.id}｜原因：${ledger.failures?.[section.id] || '尚未核对'}`);
+  const issuesLabel = `${incremental ? '本轮目标' : ''}小节核对发现的问题`;
+  const issuesTitle = `## 一、${issuesLabel}（共 ${issues.length} 项）`;
+  const issueLines = issues.map(({ section, issue }, index) => `${index + 1}. [${label(section)}｜${section.id}｜${issue.block_id || '未定位'}] ${issue.type}：${issue.problem}；依据：${issue.evidence}；建议：${issue.suggestion}`);
+  const factsTitle = `## 二、可核对事实（原始共 ${facts.length} 条，按类别及主体排列${incremental ? '；标注“参考”的来自已完成小节，只读' : ''}）`;
+
+  const inline = [
+    ...intro,
     '## 小节目录',
-    ...sections.map(section => `- ${tag(section)}${label(section)}｜小节 ID：${section.id}｜文件：${section.file}`),
+    ...dirLines,
     '',
-    ...(failed.length ? [
-      `## 核对失败的小节（共 ${failed.length} 节，其问题和事实未列入本台账）`,
-      '先调用 recheck-sections 重新核对（失败原因指向本节 HTML 时可先修正再核对）；仍失败时读取原小节文件自行核对问题和事实，提交结论时在 manually_checked_section_ids 中列出。',
-      ...failed.map(section => `- ${tag(section)}${label(section)}｜小节 ID：${section.id}｜文件：${section.file}｜原因：${ledger.failures?.[section.id] || '尚未核对'}`),
-      '',
-    ] : []),
-    `## 一、${incremental ? '本轮目标' : ''}小节核对发现的问题（共 ${issues.length} 项）`,
-    ...(issues.length ? issues.map(({ section, issue }, index) => `${index + 1}. [${label(section)}｜${section.id}｜${issue.block_id || '未定位'}] ${issue.type}：${issue.problem}；依据：${issue.evidence}；建议：${issue.suggestion}`) : ['无']),
+    ...(failed.length ? [failedTitle, failedGuide, ...failedLines, ''] : []),
+    issuesTitle,
+    ...(issueLines.length ? issueLines : ['无']),
     '',
-    `## 二、可核对事实（共 ${facts.length} 条，按类别及主体排列${incremental ? '；标注“参考”的来自已完成小节，只读' : ''}）`,
-    ...(facts.length ? factLines : ['无']),
+    factsTitle,
+    ...(categories.length ? categories.flatMap(c => categoryBlock(c.category, c.groups)) : ['无']),
   ].join('\n');
+  if (fitsReadLimits(inline, limits)) return { main: inline, volumes: [] };
+
+  const factPartsList = [];
+  let current = [];
+  const renderFactVolume = parts => [
+    `# 可核对事实分册：${[...new Set(parts.map(p => p.category))].join('、')}`,
+    '',
+    ...parts.flatMap(p => categoryBlock(p.category, p.groups, p.suffix)),
+  ].join('\n');
+  const flush = () => { if (current.length) factPartsList.push(current); current = []; };
+
+  for (const { category, groups } of categories) {
+    const whole = { category, groups, suffix: '' };
+    if (fitsReadLimits(renderFactVolume([...current, whole]), limits)) { current.push(whole); continue; }
+    flush();
+    if (fitsReadLimits(renderFactVolume([whole]), limits)) { current.push(whole); continue; }
+    let chunk = [];
+    let part = 0;
+    for (const group of groups) {
+      const next = { category, groups: [...chunk, group], suffix: part ? '（续）' : '' };
+      if (chunk.length && !fitsReadLimits(renderFactVolume([next]), limits)) {
+        factPartsList.push([{ category, groups: chunk, suffix: part ? '（续）' : '' }]);
+        part += 1;
+        chunk = [group];
+      } else chunk.push(group);
+    }
+    current.push({ category, groups: chunk, suffix: part ? '（续）' : '' });
+  }
+  flush();
+
+  const factVolumes = factPartsList.map((parts) => {
+    const labels = parts.map(p => `${p.category}${p.suffix}`);
+    const raw = parts.reduce((sum, p) => sum + p.groups.reduce((s, g) => s + g.raw, 0), 0);
+    return {
+      categories: labels,
+      raw,
+      summary: `${labels.join('、')}（原始 ${raw} 条）`,
+      content: renderFactVolume(parts),
+    };
+  });
+
+  const packLineSection = (volumeTitle, labelName, extraIntro, items, unit) => {
+    const chunks = [];
+    let lines = [];
+    let part = 0;
+    const render = (list, p) => [`# ${volumeTitle}${p ? '（续）' : ''}`, ...extraIntro, '', ...list, ''].join('\n');
+    for (const line of items) {
+      if (lines.length && !fitsReadLimits(render([...lines, line], part), limits)) {
+        const tagLabel = `${labelName}${part ? '（续）' : ''}`;
+        chunks.push({ categories: [tagLabel], raw: 0, summary: `${tagLabel}（${lines.length} ${unit}）`, content: render(lines, part) });
+        part += 1;
+        lines = [line];
+      } else lines.push(line);
+    }
+    if (lines.length) {
+      const tagLabel = `${labelName}${part ? '（续）' : ''}`;
+      chunks.push({ categories: [tagLabel], raw: 0, summary: `${tagLabel}（${lines.length} ${unit}）`, content: render(lines, part) });
+    }
+    return chunks;
+  };
+
+  const compose = ({ keepDir, keepFailed, keepIssues }) => {
+    const preVolumes = [
+      ...(!keepDir ? packLineSection('小节目录分册', '小节目录', [], dirLines, '节') : []),
+      ...(!keepFailed && failed.length ? packLineSection('核对失败的小节分册', '核对失败的小节', [failedGuide], failedLines, '节') : []),
+      ...(!keepIssues && issueLines.length ? packLineSection(`${issuesLabel}分册`, issuesLabel, [], issueLines, '项') : []),
+    ];
+    const volumeFiles = [...preVolumes, ...factVolumes].map((vol, index) => ({
+      file: `${LEDGER_VOLUMES_DIR}/第${index + 1}册.md`,
+      categories: vol.categories,
+      raw: vol.raw,
+      content: vol.content,
+      summary: vol.summary,
+    }));
+    const main = [
+      ...intro,
+      `## 分册清单（共 ${volumeFiles.length} 册，每册可一次 read 完整读完，须全部阅读）`,
+      ...volumeFiles.map(v => `- ${v.file}：${v.summary}`),
+      '',
+      keepDir ? '## 小节目录' : `## 小节目录（共 ${sections.length} 节）`,
+      ...(keepDir ? dirLines : ['已拆入上方分册清单，须完整阅读。']),
+      '',
+      ...(failed.length ? [
+        failedTitle,
+        failedGuide,
+        ...(keepFailed ? failedLines : ['已拆入上方分册清单，须完整阅读。']),
+        '',
+      ] : []),
+      issuesTitle,
+      ...(keepIssues ? (issueLines.length ? issueLines : ['无']) : ['已拆入上方分册清单，须完整阅读。']),
+      '',
+      factsTitle,
+      categories.length ? '已拆入上方分册清单，须全部阅读。' : '无',
+      '',
+    ].join('\n');
+    return { main, volumes: volumeFiles.map(({ summary: _summary, ...rest }) => rest) };
+  };
+
+  const state = { keepDir: true, keepFailed: true, keepIssues: true };
+  let built = compose(state);
+  if (!fitsReadLimits(built.main, limits) && issueLines.length) {
+    state.keepIssues = false;
+    built = compose(state);
+  }
+  if (!fitsReadLimits(built.main, limits) && failed.length) {
+    state.keepFailed = false;
+    built = compose(state);
+  }
+  if (!fitsReadLimits(built.main, limits) && dirLines.length) {
+    state.keepDir = false;
+    built = compose(state);
+  }
+  return built;
+}
+
+// 读取 Pi read 单次返回上限，清理旧分册并原子写出最新主台账与分册。
+async function writeLedgerArtifacts(workspaceDir, sections, ledger, contentBodyDir = workspaceDir) {
+  const { codingAgent } = await loadPiModules();
+  const limits = { maxBytes: codingAgent.DEFAULT_MAX_BYTES, maxLines: codingAgent.DEFAULT_MAX_LINES };
+  const { main, volumes } = buildLedgerArtifacts(sections, ledger, contentBodyDir, limits);
+  fs.rmSync(path.join(workspaceDir, LEDGER_VOLUMES_DIR), { recursive: true, force: true });
+  for (const volume of volumes) writeWorkspaceFile(workspaceDir, volume.file, volume.content);
+  writeWorkspaceFile(workspaceDir, LEDGER_FILE, main);
+  return { main, volumes, limits };
+}
+
+// 列出工作区中已落盘的全部台账文件（含 JSON、主台账与全部分册），供只读基线保护登记。
+function listLedgerProtectedFiles(workspaceDir) {
+  const volumeDir = path.join(workspaceDir, LEDGER_VOLUMES_DIR);
+  const volumeFiles = fs.existsSync(volumeDir)
+    ? fs.readdirSync(volumeDir, { withFileTypes: true })
+        .filter(entry => entry.isFile())
+        .map(entry => `${LEDGER_VOLUMES_DIR}/${entry.name}`)
+        .sort((left, right) => left.localeCompare(right, 'zh-Hans-CN', { numeric: true }))
+    : [];
+  return [LEDGER_JSON, LEDGER_FILE, ...volumeFiles]
+    .filter(file => fs.existsSync(path.join(workspaceDir, file)));
 }
 
 // 全轮相同的核对规则放在 system，只提供全局事实公共段和本节正文，便于并发请求复用前缀缓存。
@@ -234,19 +427,28 @@ async function checkLedgerSections({ aiService, workspaceDir, contentBodyDir = w
         signal: guard.signal, logTitle: `一致性核对-${section.number}-${section.title}`, progressLabel: `一致性核对 ${section.number}`,
         failureMessage: `小节 ${section.number} ${section.title} 的一致性核对结果无效`,
         messages: sharedPrefixMessages(system, sharedInput, `本节：${section.number} ${section.title}（小节 ID：${section.id}）\n${section.reference ? '本节为已完成的参考小节：issues 返回空数组，只抽取 facts。\n' : ''}本节正文（方括号内为段落编号）：\n${blocks.map((block, index) => `[B${index + 1}] ${block.text}`).join('\n')}`),
-        normalizer: output => ({
-          issues: section.reference ? [] : (output?.issues || []).map(issue => ({ ...issue, block_id: blockId(issue?.block_id) })),
-          facts: (output?.facts || []).map(fact => ({ ...fact, block_id: blockId(fact?.block_id) })),
-        }),
         validator(output) {
+          if (!output || typeof output !== 'object' || Array.isArray(output) || !Array.isArray(output.issues) || !Array.isArray(output.facts)) {
+            throw new Error('一致性核对结果必须是同时包含 issues 数组与 facts 数组的 JSON 对象');
+          }
           const text = value => typeof value === 'string' && value.trim();
-          for (const issue of output.issues) {
-            if (!ISSUE_TYPES.includes(issue.type) || !text(issue.problem) || typeof issue.evidence !== 'string' || typeof issue.suggestion !== 'string') throw new Error('issues 每项须包含合法 type 及 problem、evidence、suggestion');
+          if (!section.reference) {
+            for (const issue of output.issues) {
+              if (!issue || typeof issue !== 'object' || !ISSUE_TYPES.includes(issue.type) || !text(issue.problem) || typeof issue.evidence !== 'string' || typeof issue.suggestion !== 'string') {
+                throw new Error('issues 每项须包含合法 type 及 problem、evidence、suggestion');
+              }
+            }
           }
           for (const fact of output.facts) {
-            if (!FACT_CATEGORIES.includes(fact.category) || !text(fact.subject) || !text(fact.value) || typeof fact.quote !== 'string') throw new Error('facts 每项须包含合法 category 及 subject、value、quote');
+            if (!fact || typeof fact !== 'object' || !FACT_CATEGORIES.includes(fact.category) || !text(fact.subject) || !text(fact.value) || typeof fact.quote !== 'string') {
+              throw new Error('facts 每项须包含合法 category 及 subject、value、quote');
+            }
           }
         },
+        normalizer: output => ({
+          issues: section.reference ? [] : output.issues.map(issue => ({ ...issue, block_id: blockId(issue.block_id) })),
+          facts: output.facts.map(fact => ({ ...fact, block_id: blockId(fact.block_id) })),
+        }),
       });
       guard.signal.throwIfAborted();
       guard.success();
@@ -297,7 +499,7 @@ async function extractConsistencyLedger({ aiService, workspaceDir, contentBodyDi
     await checkLedgerSections({ aiService, workspaceDir, contentBodyDir, ledger, pending, total: sections.length, signal, onActivity,
       onChecked: () => onProgress(done(), sections.length) });
   }
-  writeWorkspaceFile(workspaceDir, LEDGER_FILE, buildLedgerMarkdown(sections, ledger));
+  await writeLedgerArtifacts(workspaceDir, sections, ledger, contentBodyDir);
   const failed = Object.keys(ledger.failures).length;
   reportExtraction(onActivity, sections.length, [], { label: failed ? `小节事实核对完成，${failed} 节核对失败交由主 Agent 处理` : '小节事实核对完成', done: true });
   return ledger;
@@ -305,7 +507,7 @@ async function extractConsistencyLedger({ aiService, workspaceDir, contentBodyDi
 
 // 单轮审计：只处理正文前后矛盾和与全局事实冲突；主 Agent 基于台账比对，统一经 repair-sections 修复。
 function buildConsistencyPrompt(state, { hasKnowledgeBase, workspaceDir, contentBodyDir = workspaceDir }) {
-  if (state.status === 'completed') return '一致性审计已经结束。保留现有正文及结果清单，读取正文生成结果.json并标记 task_complete=true；不要重新审计、修复或调整字数。';
+  if (state.status === 'completed') return `一致性审计已经结束。保留现有正文，读取《${LEDGER_FILE}》并标记 task_complete=true；不要重新审计、修复或调整字数。`;
   const incremental = auditScope(workspaceDir, contentBodyDir).references.length > 0;
   return `现在执行全文一致性审计，一次完成审计和修复，不分轮次。一致性审计只处理两类问题：正文前后矛盾（同一小节内部或不同小节之间），以及正文与全局事实设定冲突。程序已${incremental ? '核对本轮新增小节，并汇总已完成小节的事实作为参考' : '并发核对本轮每个目标小节'}，结果在《${LEDGER_FILE}》：包括小节与全局事实的冲突、小节内部矛盾，以及按类别排列的可核对事实。
 ${incremental ? '本轮为新增小节审计：只审计和修改本轮目标小节；台账中标注“参考·只读”的已完成小节不修改，只作为比对依据。新增小节与参考小节不一致时，修改新增小节，使其与参考小节保持一致。\n' : ''}1. 阅读全局事实设定.md和该台账。台账的阅读方式自行决定，可按类别分段读取，但须覆盖其中全部问题和全部类别的事实；不必逐节通读正文。台账列出“核对失败的小节”时，这些小节的问题和事实未列入台账：先调用 recheck-sections 重新核对（失败原因指向本节 HTML 时可先修正再核对）；仍失败时读取原小节文件自行核对问题和事实，提交结论时在 manually_checked_section_ids 中列出。
@@ -460,7 +662,7 @@ function createContentGenerationConsistencyTools({ agentService, aiService, sign
         if (error?.code === AI_UPSTREAM_UNAVAILABLE) failTask(error);
         throw error;
       } finally {
-        writeWorkspaceFile(workspaceDir, LEDGER_FILE, buildLedgerMarkdown(sections, ledger));
+        await writeLedgerArtifacts(workspaceDir, sections, ledger, bodyDir);
         protectLedger();
       }
       reportExtraction(onActivity, sections.length, [], { label: '小节事实核对完成', done: true });
@@ -557,4 +759,4 @@ function createContentGenerationConsistencyTools({ agentService, aiService, sign
   }];
 }
 
-module.exports = { CONSISTENCY_TOOLS, LEDGER_FILE, LEDGER_JSON, sectionAuditText, extractConsistencyLedger, buildConsistencyPrompt, collectConsistencySubmissionIssues, assertConsistencyCompletion, buildConsistencyReminder, finalizeConsistencyAudit, createContentGenerationConsistencyTools };
+module.exports = { CONSISTENCY_TOOLS, LEDGER_FILE, LEDGER_JSON, LEDGER_VOLUMES_DIR, buildLedgerArtifacts, writeLedgerArtifacts, listLedgerProtectedFiles, sectionAuditText, extractConsistencyLedger, buildConsistencyPrompt, collectConsistencySubmissionIssues, assertConsistencyCompletion, buildConsistencyReminder, finalizeConsistencyAudit, createContentGenerationConsistencyTools };
