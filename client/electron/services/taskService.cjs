@@ -504,7 +504,6 @@ function createTaskService({ app, technicalPlanExport, templateStore, aiService,
       startBidDocumentAdjustment({ origin: 'export', failureId: exportFailureId,
         exportOptions: {
           exportFormat: snapshot.export_format,
-          exportTemplateScope: snapshot.export_template_scope,
           unifyHeadingNumbering: snapshot.unify_heading_numbering,
         } });
     }

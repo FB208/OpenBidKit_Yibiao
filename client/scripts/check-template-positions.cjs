@@ -1018,11 +1018,14 @@ test('整本导出分页：商务生成模板附在商务章节和技术小节�
   assert.equal((rightCellXml.match(/<w:p[ >]/g) || []).length, 4, '未插入图片的右格保留原有预留空回车与待填写占位段');
 });
 
-test('标题样式遵循模板样式范围，按模板统一标题序号独立控制商务模版编号与标题原编号保留', async () => {
+test('按模板统一章节标题：开启时全书标题统一套用模板样式并清除原件缩进与修饰，关闭时仅提取商务章保留原件标题与原编号', async () => {
   const { candidates } = await scanFile('heading-style-source', [
     para([run('投标文件', '<w:sz w:val="52"/>')], '<w:jc w:val="center"/>'),
     para('封面正文'),
-    para('附件1：授权书', '<w:ind w:firstLine="420"/>'),
+    para([
+      run('附件1：', '<w:b/><w:u w:val="single"/>'),
+      run('授权书', '<w:b/><w:u w:val="single"/>'),
+    ], '<w:jc w:val="center"/><w:ind w:firstLine="420" w:firstLineChars="200"/>'),
     para('（按招标文件格式填写）'),
     para('授权书正文：____'),
     sectPr(),
@@ -1049,15 +1052,27 @@ test('标题样式遵循模板样式范围，按模板统一标题序号独立�
   const preview = fs.readFileSync(path.join(applied.jobDir, 'template-preview.txt'), 'utf8');
   assert.match(preview, /〔标题原编号：附件1：〕/, '效果正文区分显示标题原编号');
   assert.match(preview, /〔已去掉：（按招标文件格式填写）〕/, '效果正文正常显示普通格式移除');
-  const chapters = JSON.parse(fs.readFileSync(path.join(planDir, 'heading-style-fields.json'), 'utf8')).chapters;
+  const baseChapters = JSON.parse(fs.readFileSync(path.join(planDir, 'heading-style-fields.json'), 'utf8')).chapters;
+  await service.runJob({
+    action: 'append-generated-chapters',
+    request: {
+      input: 'technical-plan/heading-style-template.docx',
+      output: 'technical-plan/heading-style-base.docx',
+      chapters: [{ id: 'g1', title: '资格证明附件', blocks: [{ segments: [{ text: '证明说明' }] }] }],
+      fields: [],
+    },
+  }).then((res) => {
+    const gen = JSON.parse(fs.readFileSync(path.join(res.jobDir, 'generated-chapters.json'), 'utf8'));
+    baseChapters.push({ id: 'g1', title: '资格证明附件', auto_fill: true, heading: true, start_block: gen.chapters[0].start_block, end_block: gen.chapters[0].end_block });
+  });
 
   // 单章预览去掉普通格式说明，保留标题原编号并解壳。
   const sliced = await service.runJob({
     action: 'slice-template-chapter',
     request: {
       input: 'technical-plan/heading-style-template.docx',
-      start_block: chapters[1].start_block,
-      end_block: chapters[1].end_block,
+      start_block: baseChapters[1].start_block,
+      end_block: baseChapters[1].end_block,
     },
   });
   const slicedXml = new AdmZip(path.join(sliced.jobDir, 'chapter.docx')).readAsText('word/document.xml');
@@ -1067,62 +1082,69 @@ test('标题样式遵循模板样式范围，按模板统一标题序号独立�
 
   const format = {
     ...defaultExportFormat,
-    headings: defaultExportFormat.headings.map((heading, index) => (index === 0
-      ? { ...heading, font: '楷体', size: '三号', alignment: '左对齐', bold: true, text_color: '#FF0000', spacing_before_pt: 24, first_line_indent_chars: 2, numbering_format: 'custom', numbering_template: '第{zh}章' }
-      : heading)),
+    headings: defaultExportFormat.headings.map((heading, index) => {
+      if (index === 0) {
+        return { ...heading, font: '楷体', size: '三号', alignment: '居中对齐', bold: false, text_color: '#FF0000', spacing_before_pt: 24, first_line_indent_chars: 0, numbering_format: 'custom', numbering_template: '第{zh}章' };
+      }
+      if (index === 1) {
+        return { ...heading, font: '仿宋', size: '四号', alignment: '左对齐', bold: true, text_color: '#112233', spacing_before_pt: 12, first_line_indent_chars: 0 };
+      }
+      return heading;
+    }),
   };
-  const renderCase = async ({ useTemplate, unifyNumber }) => {
-    const chapter = (id, title, number) => `<section data-yb-business-chapter="${id}" data-yb-business-level="1" data-yb-business-title="${title}"${number ? ` data-yb-outline-number="${number}"` : (id === 'c0' ? ' data-yb-front-page="true"' : '')} data-yb-anchor-start="" data-yb-anchor-end="" data-yb-export-template="${useTemplate}" data-yb-export-page-template="business"></section>`;
+  const renderCase = async ({ unifyHeading }) => {
     const html = [
-      chapter('c0', '投标文件封面', ''),
-      chapter('c1', '授权书', unifyNumber ? '2' : ''),
-      `<section data-yb-export-template="${useTemplate}" data-yb-export-page-template="${useTemplate}"><h1 data-yb-outline-number="3">附录</h1><p>正文</p></section>`,
+      '<section data-yb-business-chapter="c0" data-yb-business-level="1" data-yb-business-title="投标文件封面" data-yb-anchor-start="" data-yb-anchor-end="" data-yb-front-page="true" data-yb-cover-page="true" data-yb-export-template="true" data-yb-export-page-template="business"></section>',
+      '<section data-yb-export-template="true" data-yb-export-page-template="true"><h1>投标文件总目录</h1><p>YIBIAOTOC</p></section>',
+      `<section data-yb-business-chapter="c1" data-yb-business-level="1" data-yb-business-title="授权书"${unifyHeading ? ' data-yb-outline-number="1"' : ''} data-yb-anchor-start="" data-yb-anchor-end="" data-yb-export-template="${unifyHeading}" data-yb-export-page-template="business"></section>`,
+      '<section data-yb-business-chapter="g1" data-yb-business-level="2" data-yb-business-title="资格证明附件" data-yb-generated="attach" data-yb-anchor-start="" data-yb-anchor-end="" data-yb-export-template="true" data-yb-export-page-template="business"></section>',
+      '<section data-yb-export-template="true" data-yb-export-page-template="true"><h1 data-yb-outline-number="2">附录</h1><p>正文</p></section>',
     ].join('\n');
     const converted = await service.createRestrictedHtmlDocx(html, format, {
       copyAssets: true,
       wholeDocument: true,
-      businessTemplate: { input: 'technical-plan/heading-style-template.docx', chapters },
+      businessTemplate: { input: 'technical-plan/heading-style-base.docx', chapters: baseChapters },
     });
     const zip = new AdmZip(Buffer.from(converted.bytes));
     const docXml = zip.readAsText('word/document.xml');
     const paragraphs = [...docXml.matchAll(/<w:p[ >][\s\S]*?<\/w:p>/g)].map((match) => match[0]);
     const find = (value) => paragraphs.find((paragraph) => [...paragraph.matchAll(/<w:t(?: [^>]*)?>([^<]*)<\/w:t>/g)].map((match) => match[1]).join('') === value);
-    const styled = (paragraph) => Boolean(paragraph) && paragraph.includes('w:eastAsia="楷体"') && /<w:color w:val="FF0000" ?\/>/.test(paragraph);
-    return { zip, docXml, find, styled };
+    const styledLevel1 = (paragraph) => Boolean(paragraph) && paragraph.includes('w:eastAsia="楷体"') && /<w:color w:val="FF0000" ?\/>/.test(paragraph) && /<w:sz w:val="32" ?\/>/.test(paragraph);
+    const styledLevel2 = (paragraph) => Boolean(paragraph) && paragraph.includes('w:eastAsia="仿宋"') && /<w:color w:val="112233" ?\/>/.test(paragraph) && /<w:sz w:val="28" ?\/>/.test(paragraph);
+    return { zip, docXml, find, styledLevel1, styledLevel2 };
   };
 
-  // 1. 仅技术方案 + 开启统一标题序号：商务保留原模板标题外观，但去掉原编号并套用导出模板编号。
-  const aiOnlyUnified = await renderCase({ useTemplate: false, unifyNumber: true });
-  const aiOnlyTitle = aiOnlyUnified.find('第二章 授权书');
-  assert.ok(aiOnlyTitle, '仅技术方案且开启统一序号时，去掉原标题编号并按模板编号');
-  assert.ok(!aiOnlyUnified.styled(aiOnlyTitle), '仅技术方案时，商务标题外观保留原模版不套用导出模板');
-  assert.doesNotMatch(aiOnlyUnified.docXml, /按招标文件格式填写/, '普通格式说明始终去掉');
-  const aiOnlyAppendix = aiOnlyUnified.find('第三章 附录');
-  assert.ok(aiOnlyAppendix && !aiOnlyUnified.styled(aiOnlyAppendix), '样式范围外程序标题保持基础外观，但编号格式仍与模板一致');
-  assert.doesNotMatch(aiOnlyUnified.zip.readAsText('word/styles.xml'), /楷体/, '基础默认标题样式不混入模板外观');
+  // 1. 开启按模板统一章节标题：总目录、商务提取章、附后证明材料与 HTML 章全部按所选模板统一排版，清除原件首行缩进与粗体/下划线残留，封面保持原样。
+  const unified = await renderCase({ unifyHeading: true });
+  assert.match(unified.zip.readAsText('word/styles.xml'), /楷体/, '全局样式表按所选导出模板写入标题样式');
+  const unifiedTocTitle = unified.find('投标文件总目录');
+  assert.ok(unified.styledLevel1(unifiedTocTitle), '总目录标题套用所选导出模板一级标题样式，不落入硬编码蓝灰兜底');
+  const unifiedBizTitle = unified.find('第一章 授权书');
+  assert.ok(unified.styledLevel1(unifiedBizTitle), '商务提取章标题套用导出模板一级标题样式与序号');
+  assert.match(unifiedBizTitle, /<w:pStyle w:val="Heading1" ?\/>/, '商务提取章标题切换为 Heading1 样式');
+  assert.match(unifiedBizTitle, /<w:jc w:val="center" ?\/>/);
+  assert.match(unifiedBizTitle, /w:before="480"/);
+  assert.doesNotMatch(unifiedBizTitle, /<w:ind\b/, '清除原件标题携带的首行缩进，避免居中标题向右偏移');
+  assert.doesNotMatch(unifiedBizTitle, /<w:b[\s/>]/, '模板不加粗时清除原件标题加粗');
+  assert.doesNotMatch(unifiedBizTitle, /<w:u[\s/>]/, '清除原件标题残留的下划线修饰');
+  assert.doesNotMatch(unified.docXml, /按招标文件格式填写/, '普通格式说明始终去掉');
+  const unifiedAttachTitle = unified.find('资格证明附件');
+  assert.ok(unified.styledLevel2(unifiedAttachTitle), '附在商务章后的证明材料标题统一按导出模板对应级别排版');
+  const unifiedHtmlTitle = unified.find('第二章 附录');
+  assert.ok(unified.styledLevel1(unifiedHtmlTitle), 'HTML 章节标题与商务章节标题外观一致');
+  assert.ok(!unified.styledLevel1(unified.find('投标文件')), '前置页封面标题始终保持模版原样');
 
-  // 2. 整个文件 + 开启统一标题序号：商务标题同时套用模板外观与编号，前置页仍保持原样。
-  const docUnified = await renderCase({ useTemplate: true, unifyNumber: true });
-  const docTitle = docUnified.find('第二章 授权书');
-  assert.ok(docTitle && docUnified.styled(docTitle) && /<w:sz w:val="32" ?\/>/.test(docTitle) && /<w:b ?\/>/.test(docTitle), '整个文件时商务标题套用一级标题外观');
-  assert.match(docTitle, /<w:jc w:val="left" ?\/>/);
-  assert.match(docTitle, /w:before="480"/);
-  assert.match(docTitle, /<w:ind w:firstLine="420" ?\/>/, '首行缩进保留模版原样');
-  assert.ok(!docUnified.styled(docUnified.find('投标文件')), '前置页封面标题始终保持模版原样');
-
-  // 3. 仅技术方案 + 关闭统一标题序号：商务保留原模板标题和原编号且解壳，后续章节顺延为第三章。
-  const aiOnlyOriginal = await renderCase({ useTemplate: false, unifyNumber: false });
-  const originalTitle = aiOnlyOriginal.find('附件1：授权书');
-  assert.ok(originalTitle, '关闭统一序号时保留招标原模板标题与原编号');
-  assert.ok(!aiOnlyOriginal.styled(originalTitle), '仅技术方案下商务标题外观保持原模版');
-  assert.doesNotMatch(aiOnlyOriginal.docXml, /yibiao:heading-number:/, '保留原编号时已解壳，不残留内容控件');
-  assert.doesNotMatch(aiOnlyOriginal.docXml, /按招标文件格式填写/, '关闭统一序号时普通格式说明仍去掉');
-  assert.ok(aiOnlyOriginal.find('第三章 附录'), '关闭统一序号后，其余章节编号按整本目录顺延');
-
-  // 4. 整个文件 + 关闭统一标题序号：商务保留原编号，同时套用导出模板标题外观。
-  const docOriginal = await renderCase({ useTemplate: true, unifyNumber: false });
-  const docOriginalTitle = docOriginal.find('附件1：授权书');
-  assert.ok(docOriginalTitle && docOriginal.styled(docOriginalTitle), '整个文件且关闭统一序号时，保留原编号但套用模板标题外观');
+  // 2. 关闭按模板统一章节标题：仅提取商务章保留招标原件标题文字、原编号与原标题外观，总目录/附后证明材料/HTML 章节仍使用导出模板样式。
+  const original = await renderCase({ unifyHeading: false });
+  const originalBizTitle = original.find('附件1：授权书');
+  assert.ok(originalBizTitle, '关闭统一章节标题时保留招标原模板标题与原编号');
+  assert.ok(!original.styledLevel1(originalBizTitle), '关闭统一章节标题时商务提取章保留原模版外观');
+  assert.match(originalBizTitle, /w:firstLine="420"/, '关闭统一章节标题时保留原模版缩进');
+  assert.doesNotMatch(original.docXml, /yibiao:heading-number:/, '保留原编号时已解壳，不残留内容控件');
+  assert.doesNotMatch(original.docXml, /按招标文件格式填写/, '关闭统一章节标题时普通格式说明仍去掉');
+  assert.ok(original.styledLevel1(original.find('投标文件总目录')), '关闭统一章节标题时总目录标题仍按所选导出模板排版');
+  assert.ok(original.styledLevel2(original.find('资格证明附件')), '关闭统一章节标题时程序新增的附后证明材料标题仍按所选导出模板排版');
+  assert.ok(original.styledLevel1(original.find('第二章 附录')), '关闭统一章节标题时 HTML 章节编号顺延且按所选导出模板排版');
 });
 
 test('回填不改取值文字：后文是另一个标签时只补空格，取值与后文重复的字由填写 Agent 按原句处理', async () => {
@@ -3458,7 +3480,7 @@ test('目录编号统一：前置页与目录生成节点不编号，正文从1�
   assert.match(md, /- 1 评分因素及评标标准页码检索/);
   assert.match(md, /- 2\.1 项目实施团队配置/);
 
-  const exportEntries = collectOutlineExportEntries(withFront, false);
+  const exportEntries = collectOutlineExportEntries(withFront);
   assert.deepEqual(
     exportEntries.map(({ item }) => [item.id, item.number]),
     [
@@ -4309,12 +4331,12 @@ test('整本导出全局页眉页脚页码与纸张页边距统一（封面隐�
     },
   };
 
-  // 模拟 exportTemplateScope = 'ai-only' 组装出的整本 HTML：
+  // 模拟整本导出组装出的混排 HTML：
   // 节 1：商务封面（cover-page=true）
-  // 节 2：总目录（ai-only 下 useTemplate=false）
-  // 节 3：商务模版章（ai-only 下 useTemplate=false，pageKind=business）
-  // 节 4：技术方案 HTML 正文（useTemplate=true）
-  // 节 5：外部横向工程量清单（ai-only 下 useTemplate=false，pageKind=external:ext_boq）
+  // 节 2：总目录
+  // 节 3：商务模版章（pageKind=business）
+  // 节 4：技术方案 HTML 正文
+  // 节 5：外部横向工程量清单（pageKind=external:ext_boq）
   const html = [
     '<section data-yb-business-chapter="ch_cover" data-yb-business-level="1" data-yb-business-title="投标文件封面" data-yb-anchor-start="" data-yb-anchor-end="" data-yb-front-page="true" data-yb-cover-page="true" data-yb-export-template="false" data-yb-export-page-template="business"></section>',
     '<section data-yb-export-template="false" data-yb-export-page-template="false"><h1>总目录</h1><p>YIBIAOTOC</p></section>',

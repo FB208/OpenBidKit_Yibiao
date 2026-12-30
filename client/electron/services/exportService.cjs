@@ -2343,20 +2343,14 @@ function buildOutlineHeadingParagraph(item, context, level) {
   return paragraph([textRun(displayTitle, runOptions)], paraOptions);
 }
 
-/** 展开目录并计算样式范围；只有全部后代都为生成正文时，父标题才套用模板。 */
-function collectOutlineExportEntries(items, aiOnly, level = 1, prefix = '', activeBusinessChapterIds = null) {
+/** 展开目录并按树顺序计算层级与导出编号。 */
+function collectOutlineExportEntries(items, level = 1, prefix = '') {
   const sourceItems = level === 1 ? numberOutline(items || [], prefix) : (items || []);
   return sourceItems.flatMap((item) => {
-    const descendants = collectOutlineExportEntries(item.children, aiOnly, level + 1, item.number || '', activeBusinessChapterIds);
-    const useTemplate = !aiOnly || (descendants.length
-      ? descendants.every((entry) => entry.useTemplate)
-      : isEffectiveHtmlBodyLeaf(item, activeBusinessChapterIds));
+    const descendants = collectOutlineExportEntries(item.children, level + 1, item.number || '');
     return [{
       item,
       level,
-      useTemplate,
-      // 混合目录的公共父标题保持基础样式，但跟随首个子目录的页面，避免孤立标题页。
-      sectionTemplate: descendants[0]?.sectionTemplate ?? useTemplate,
     }, ...descendants];
   });
 }
@@ -2377,21 +2371,15 @@ function applyExportFormatContext(context, exportFormat) {
     : undefined;
 }
 
-/** 相邻同范围目录共用一节；章节页框在章尾及范围边界收尾，正文和表格保持顶层。 */
+/** 按目录顺序输出标题及正文；开启章节页框时在一级标题及章尾收口，正文和表格保持顶层。 */
 async function addOutlineItems(ranges, items, context) {
-  let range = ranges[ranges.length - 1];
-  for (const entry of collectOutlineExportEntries(items, context.aiOnly)) {
-    if (context.chapterFrame && (entry.level === 1 || !entry.useTemplate || range.useTemplate !== entry.sectionTemplate)) {
+  const range = ranges[ranges.length - 1];
+  for (const entry of collectOutlineExportEntries(items)) {
+    if (context.chapterFrame && entry.level === 1) {
       range.children.push(chapterFrameClosingParagraph(context));
       context.chapterFrame = null;
     }
-    if (range.useTemplate !== entry.sectionTemplate) {
-      range = { useTemplate: entry.sectionTemplate, children: [] };
-      ranges.push(range);
-    }
-    const format = entry.useTemplate ? context.templateFormat : context.basicFormat;
-    if (context.exportFormat !== format) applyExportFormatContext(context, format);
-    if (entry.useTemplate && !context.chapterFrame) context.chapterFrame = getChapterFrameConfig(format);
+    if (!context.chapterFrame) context.chapterFrame = getChapterFrameConfig(context.templateFormat);
     context.sectionStart = range.children.length === 0;
     await addOutlineItem(range.children, entry.item, context, entry.level);
   }
@@ -2581,16 +2569,8 @@ async function buildDocxResult(payload, options = {}) {
   // 页边距与装饰共用同一套几何，先把共享模块加载好，后面的同步取用才有值
   await loadChromeModule();
   const exportFormat = (payload && payload.export_format) || null;
-  // 范围由技术方案项目显式传入，其他导出业务仍使用自己的完整模板。
-  const aiOnly = payload.export_template_scope === 'ai-only';
   const pageSetup = exportFormat?.page || null;
   const pageMarginCm = resolveWordPageMargins(pageSetup);
-  const basicFormat = {
-    page: Object.fromEntries([
-      'paper_size', 'orientation', 'two_column',
-      'margin_top_cm', 'margin_bottom_cm', 'margin_left_cm', 'margin_right_cm',
-    ].map((key) => [key, pageSetup?.[key]])),
-  };
   const stats = countOutlineStats(payload.outline || []);
   const context = {
     baseDir: payload.base_dir || payload.baseDir,
@@ -2607,9 +2587,6 @@ async function buildDocxResult(payload, options = {}) {
     developerLogger: options.developerLogger,
     exportFormat,
     templateFormat: exportFormat,
-    basicFormat,
-    aiOnly,
-    // 正文区域大小在全部范围内保持一致，图片也不能按无装饰页另算高度。
     pageMargins: pageMarginCm,
     feasibility: readFeasibilityExportContext(payload),
   };
@@ -2618,13 +2595,12 @@ async function buildDocxResult(payload, options = {}) {
     content_metrics: countOutlineContentMetrics(payload.outline || []),
   });
 
-  // 仅 AI 模式下文档默认样式保持基础排版，模板直接应用于选定的段落，避免继承泄漏。
-  applyExportFormatContext(context, aiOnly ? basicFormat : exportFormat);
+  applyExportFormatContext(context, exportFormat);
   const bodyFont = context.bodyRunFont;
   const bodySizeHalfPt = context.bodyRunSize;
 
   const children = [];
-  const ranges = [{ useTemplate: !aiOnly, children }];
+  const ranges = [{ useTemplate: true, children }];
   const feasibility = context.feasibility;
   if (feasibility?.includeCover) {
     children.push(...buildFeasibilityCoverParagraphs(payload, feasibility));
@@ -2673,7 +2649,7 @@ async function buildDocxResult(payload, options = {}) {
   const pageNumberEnabled = isPageNumberEnabled(pageSetup);
   const pageNumberStart = Math.max(1, Math.floor(Number(pageSetup ? pageSetup.page_number_start : 1) || 1));
   const numbering = createNumberingConfig(context);
-  const headingStyles = buildHeadingParagraphStyles(aiOnly ? null : exportFormat);
+  const headingStyles = buildHeadingParagraphStyles(exportFormat);
   const columnCount = resolveColumnCount(pageSetup);
   const firstTemplateRange = ranges.findIndex((range) => range.useTemplate);
   const sections = [];
@@ -3007,60 +2983,48 @@ if (require.main === module) {
     });
     format.heading_border.enabled = true;
     Object.assign(format.body_text, { font: '楷体', size: '三号', first_line_indent_chars: 3 });
-    for (const scope of ['ai-only', 'document']) {
-      const zip = new AdmZip(await buildDocxBuffer({ outline, export_format: format, export_template_scope: scope }));
-      const $ = cheerio.load(zip.readAsText('word/document.xml'), { xmlMode: true });
-      const rels = cheerio.load(zip.readAsText('word/_rels/document.xml.rels'), { xmlMode: true });
-      const isWhole = scope === 'document';
-      for (const text of ['混合父标题', '【待填写：补充本节内容】', '【待填写：按招标文件格式补充本节内容】', '框外子标题']) {
-        const p = $('w\\:p').filter((_, node) => $(node).text().includes(text)).first();
-        assert.equal(p.find('w\\:pBdr').length, isWhole ? 1 : 0);
-      }
-      for (const text of ['纯AI父标题', 'AI正文', '工程附表说明']) {
-        assert.equal($('w\\:p').filter((_, node) => $(node).text().includes(text)).first().find('w\\:pBdr').length, 1);
-      }
-      const bodyHeading = $('w\\:p').filter((_, node) => $(node).text() === '正文内子标题').first();
-      assert.equal(bodyHeading.find('w\\:pBdr > w\\:top').length, 1);
-      assert.equal(bodyHeading.find('w\\:pBdr > w\\:left').length, 1);
-      assert.equal(bodyHeading.find('w\\:pBdr > w\\:right').length, 1);
-      assert.equal(bodyHeading.find('w\\:shd').attr('w:fill'), normalizeDocxColor(format.heading_border.level_cell_colors[1]));
-      assert.equal(bodyHeading.find('w\\:ind').attr('w:left'), String(CHAPTER_FRAME_PADDING_TWIPS));
-      assert.equal(bodyHeading.find('w\\:ind').attr('w:right'), String(CHAPTER_FRAME_PADDING_TWIPS));
-      const separators = $('w\\:p').filter((_, node) => $(node).text().startsWith('────')).toArray();
-      assert.equal(separators.length, 2);
-      for (const [index, node] of separators.entries()) {
-        const separator = $(node);
-        const framedSeparator = index === 0 || isWhole;
-        assert.equal(separator.find('w\\:pBdr > w\\:left').length, framedSeparator ? 1 : 0);
-        assert.equal(separator.find('w\\:pBdr > w\\:right').length, framedSeparator ? 1 : 0);
-        assert.equal(separator.find('w\\:pBdr > w\\:top').length, 0);
-        assert.equal(separator.find('w\\:ind').attr('w:left'), framedSeparator ? String(CHAPTER_FRAME_PADDING_TWIPS) : undefined);
-        assert.equal(separator.find('w\\:ind').attr('w:right'), framedSeparator ? String(CHAPTER_FRAME_PADDING_TWIPS) : undefined);
-        assert.equal(separator.find('w\\:jc').attr('w:val'), 'center');
-      }
-      const sectionScopes = isWhole ? [true] : [false, true, false, true];
-      const sectionNodes = $('w\\:sectPr').toArray();
-      assert.equal(sectionNodes.length, sectionScopes.length);
-      assert.deepEqual($('w\\:pgNumType').toArray().map((node) => $(node).attr('w:start')).filter(Boolean), ['7']);
-      for (const [index, node] of sectionNodes.entries()) {
-        const section = $(node);
-        assert.equal(section.children('w\\:type').attr('w:val'), 'nextPage');
-        assert.equal(section.children('w\\:pgSz').attr('w:orient'), 'landscape');
-        assert.equal(section.children('w\\:cols').attr('w:num'), '2');
-        const titlePage = section.children('w\\:titlePg').attr('w:val');
-        assert.equal(titlePage !== 'false' && titlePage !== '0', index === (isWhole ? 0 : 1));
-        for (const [part, text] of [['header', '范围页眉'], ['footer', '范围页脚']]) {
-          const id = section.children(`w\\:${part}Reference`).filter((_, ref) => $(ref).attr('w:type') === 'default').attr('r:id');
-          const target = rels('Relationship').filter((_, rel) => rels(rel).attr('Id') === id).attr('Target');
-          assert.equal(zip.readAsText(`word/${target}`).includes(text), sectionScopes[index]);
-        }
-      }
-      if (!isWhole) assert.doesNotMatch(zip.readAsText('word/styles.xml'), /楷体/);
+    const zip = new AdmZip(await buildDocxBuffer({ outline, export_format: format }));
+    const $ = cheerio.load(zip.readAsText('word/document.xml'), { xmlMode: true });
+    const rels = cheerio.load(zip.readAsText('word/_rels/document.xml.rels'), { xmlMode: true });
+    for (const text of ['混合父标题', '【待填写：补充本节内容】', '【待填写：按招标文件格式补充本节内容】', '框外子标题', '纯AI父标题', 'AI正文', '工程附表说明']) {
+      assert.equal($('w\\:p').filter((_, node) => $(node).text().includes(text)).first().find('w\\:pBdr').length, 1);
+    }
+    const bodyHeading = $('w\\:p').filter((_, node) => $(node).text() === '正文内子标题').first();
+    assert.equal(bodyHeading.find('w\\:pBdr > w\\:top').length, 1);
+    assert.equal(bodyHeading.find('w\\:pBdr > w\\:left').length, 1);
+    assert.equal(bodyHeading.find('w\\:pBdr > w\\:right').length, 1);
+    assert.equal(bodyHeading.find('w\\:shd').attr('w:fill'), normalizeDocxColor(format.heading_border.level_cell_colors[1]));
+    assert.equal(bodyHeading.find('w\\:ind').attr('w:left'), String(CHAPTER_FRAME_PADDING_TWIPS));
+    assert.equal(bodyHeading.find('w\\:ind').attr('w:right'), String(CHAPTER_FRAME_PADDING_TWIPS));
+    const separators = $('w\\:p').filter((_, node) => $(node).text().startsWith('────')).toArray();
+    assert.equal(separators.length, 2);
+    for (const node of separators) {
+      const separator = $(node);
+      assert.equal(separator.find('w\\:pBdr > w\\:left').length, 1);
+      assert.equal(separator.find('w\\:pBdr > w\\:right').length, 1);
+      assert.equal(separator.find('w\\:pBdr > w\\:top').length, 0);
+      assert.equal(separator.find('w\\:ind').attr('w:left'), String(CHAPTER_FRAME_PADDING_TWIPS));
+      assert.equal(separator.find('w\\:ind').attr('w:right'), String(CHAPTER_FRAME_PADDING_TWIPS));
+      assert.equal(separator.find('w\\:jc').attr('w:val'), 'center');
+    }
+    const sectionNodes = $('w\\:sectPr').toArray();
+    assert.equal(sectionNodes.length, 1);
+    assert.deepEqual($('w\\:pgNumType').toArray().map((node) => $(node).attr('w:start')).filter(Boolean), ['7']);
+    const section = $(sectionNodes[0]);
+    assert.equal(section.children('w\\:type').attr('w:val'), 'nextPage');
+    assert.equal(section.children('w\\:pgSz').attr('w:orient'), 'landscape');
+    assert.equal(section.children('w\\:cols').attr('w:num'), '2');
+    const titlePage = section.children('w\\:titlePg').attr('w:val');
+    assert.equal(titlePage !== 'false' && titlePage !== '0', true);
+    for (const [part, text] of [['header', '范围页眉'], ['footer', '范围页脚']]) {
+      const id = section.children(`w\\:${part}Reference`).filter((_, ref) => $(ref).attr('w:type') === 'default').attr('r:id');
+      const target = rels('Relationship').filter((_, rel) => rels(rel).attr('Id') === id).attr('Target');
+      assert.equal(zip.readAsText(`word/${target}`).includes(text), true);
     }
     // 新开关覆盖目录标题和正文内标题；只去边框，底纹、缩进及正文页框保留。
     assert.equal(getChapterFrameConfig({ heading_border: { enabled: true } }).includeHeadings, true);
     format.heading_border.include_headings = false;
-    const unframedHeadingZip = new AdmZip(await buildDocxBuffer({ outline, export_format: format, export_template_scope: 'document' }));
+    const unframedHeadingZip = new AdmZip(await buildDocxBuffer({ outline, export_format: format }));
     const $unframed = cheerio.load(unframedHeadingZip.readAsText('word/document.xml'), { xmlMode: true });
     for (const text of ['混合父标题', '正文内子标题', '纯AI父标题']) {
       const p = $unframed('w\\:p').filter((_, node) => $unframed(node).text().includes(text)).first();

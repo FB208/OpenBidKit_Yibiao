@@ -1,4 +1,4 @@
-import type { ExportTemplateScope, OutlineContentMode, TechnicalPlanOutlineData as OutlineData, OutlineExpansionMode, OutlineMode, OutlineWordControlOptions } from '../../shared/types';
+import type { OutlineContentMode, TechnicalPlanOutlineData as OutlineData, OutlineExpansionMode, OutlineMode, OutlineWordControlOptions } from '../../shared/types';
 
 export type TechnicalPlanStep = 'document-analysis' | 'generation-settings' | 'bid-analysis' | 'outline-generation' | 'global-facts' | 'content-edit' | 'expand';
 export type BidAnalysisMode = 'key' | 'full' | 'custom';
@@ -65,7 +65,6 @@ export interface TechnicalPlanGenerationConfig {
   referenceKnowledgeDocumentIds: string[];
   globalFactsMode: GlobalFactsMode;
   exportTemplateId: string;
-  exportTemplateScope: ExportTemplateScope;
   unifyHeadingNumbering: boolean;
   contentGenerationOptions: ContentGenerationOptions;
 }
@@ -606,7 +605,6 @@ export interface TechnicalPlanState {
   /** 用户已确认启用投标文件 AI 调整：目录和正文只通过 AI 调整修改，重置正文阶段后恢复。 */
   documentAdjustmentEnabled?: boolean;
   exportTemplateId: string;
-  exportTemplateScope: ExportTemplateScope;
   unifyHeadingNumbering: boolean;
   contentGenerationOptions?: ContentGenerationOptions;
   contentGenerationSections: ContentGenerationSections;

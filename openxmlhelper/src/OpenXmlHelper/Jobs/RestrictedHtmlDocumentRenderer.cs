@@ -149,26 +149,9 @@ static class RestrictedHtmlDocumentRenderer
             if (fullPage.TryGetProperty(name, out var value)) plainPage[name] = value;
         }
         var level1PageBreak = format.Bool(format.Root, "heading_level1_page_break_before", false);
-        var basicHeadings = format.Root.TryGetProperty("headings", out var headingList) && headingList.ValueKind == JsonValueKind.Array
-            ? headingList.EnumerateArray()
-                .Select(heading => heading.ValueKind == JsonValueKind.Object
-                    ? heading.EnumerateObject()
-                        .Where(item => item.Name is "numbering_format" or "numbering_template")
-                        .ToDictionary(item => item.Name, item => item.Value)
-                    : [])
-                .ToList()
-            : [];
-        var basic = new FormatReader(JsonSerializer.SerializeToElement(new
-        {
-            page = fullPage.ValueKind == JsonValueKind.Object ? fullPage : JsonSerializer.SerializeToElement(new { }),
-            heading_level1_page_break_before = level1PageBreak,
-            headings = basicHeadings,
-        }));
         var coverPageFormat = new FormatReader(JsonSerializer.SerializeToElement(new { page = plainPage }));
         var portraitFormat = defaultLandscape ? FormatWithOrientation(format, false) : format;
         var landscapeFormat = defaultLandscape ? format : FormatWithOrientation(format, true);
-        var portraitBasic = defaultLandscape ? FormatWithOrientation(basic, false) : basic;
-        var landscapeBasic = defaultLandscape ? basic : FormatWithOrientation(basic, true);
         var portraitCoverFormat = defaultLandscape ? FormatWithOrientation(coverPageFormat, false) : coverPageFormat;
         var landscapeCoverFormat = defaultLandscape ? coverPageFormat : FormatWithOrientation(coverPageFormat, true);
         var portraitChrome = defaultLandscape ? (altChrome ?? chrome) : chrome;
@@ -176,8 +159,8 @@ static class RestrictedHtmlDocumentRenderer
         var ranges = ParseHtml(html).Body!.Children.ToList();
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
         using var document = WordprocessingDocument.Create(outputPath, WordprocessingDocumentType.Document);
-        // 默认样式保持基础值，骨架仅承载基础纸张边距，避免生成多余的孤立页眉页脚部件。
-        CreateSkeleton(document, coverPageFormat, ChromeAssets.Empty);
+        // 样式表按所选导出模板初始化，初始占位分节仅承载基础纸张边距，避免生成多余的孤立页眉页脚部件。
+        CreateSkeleton(document, format, ChromeAssets.Empty, sectionFormat: coverPageFormat);
         var mainPart = document.MainDocumentPart!;
         var body = mainPart.Document!.Body!;
         using var merger = businessTemplate is null ? null : BusinessTemplateMerger.Open(businessTemplate, mainPart);
@@ -210,19 +193,10 @@ static class RestrictedHtmlDocumentRenderer
             var businessPage = pageKind == BusinessPageTemplate;
             var externalPage = pageKind.StartsWith(ExternalPagePrefix, StringComparison.Ordinal);
             var externalId = externalPage ? pageKind[ExternalPagePrefix.Length..] : "";
-            var pageTemplate = businessPage || externalPage
-                ? ranges.Skip(index).TakeWhile((item, offset) =>
-                    (item.GetAttribute("data-yb-export-page-template") ?? "false") == pageKind
-                    && (item.GetAttribute("data-yb-cover-page") == "true") == coverPage
-                    && rangeOrientations[index + offset] == sectionLandscape)
-                    .Any(item => item.GetAttribute("data-yb-export-template") == "true")
-                : pageKind == "true";
             var activeFormat = sectionLandscape ? landscapeFormat : portraitFormat;
-            var activeBasic = sectionLandscape ? landscapeBasic : portraitBasic;
             var activeCoverFormat = sectionLandscape ? landscapeCoverFormat : portraitCoverFormat;
-            var pageFormat = pageTemplate ? activeFormat : activeBasic;
             // 封面分节不显示页眉、页脚与页码，仅统一纸张大小和页边距；其余分节全本统一页眉、页脚与连续页码，并按分节实际方向匹配装饰资产。
-            var sectionFormat = coverPage ? activeCoverFormat : pageFormat;
+            var sectionFormat = coverPage ? activeCoverFormat : activeFormat;
             var sectionChrome = coverPage ? ChromeAssets.Empty : (sectionLandscape ? landscapeChrome : portraitChrome);
             var firstPageDifferent = !coverPage && result.Count == 0 && format.Bool(fullPage, "first_page_different", false);
             var section = CreateSectionProperties(mainPart, sectionFormat, sectionChrome, firstPageDifferent: firstPageDifferent);
@@ -258,7 +232,7 @@ static class RestrictedHtmlDocumentRenderer
                     }
                     var level = int.TryParse(range.GetAttribute("data-yb-business-level"), out var parsedLevel) ? parsedLevel : 1;
                     var front = range.GetAttribute("data-yb-front-page") == "true";
-                    var useTemplate = range.GetAttribute("data-yb-export-template") == "true";
+                    var unifyHeading = range.GetAttribute("data-yb-export-template") == "true";
                     var outlineNumber = range.GetAttribute("data-yb-outline-number");
                     var unifyNumber = !front && !string.IsNullOrWhiteSpace(outlineNumber);
                     var movedStartPageNumber = false;
@@ -275,9 +249,7 @@ static class RestrictedHtmlDocumentRenderer
                         {
                             var internalFormat = coverPage
                                 ? (internalLandscape ? landscapeCoverFormat : portraitCoverFormat)
-                                : (pageTemplate
-                                    ? (internalLandscape ? landscapeFormat : portraitFormat)
-                                    : (internalLandscape ? landscapeBasic : portraitBasic));
+                                : (internalLandscape ? landscapeFormat : portraitFormat);
                             internalSect = CreateSectionProperties(mainPart, internalFormat, internalChrome, firstPageDifferent: firstPageDifferent && !movedStartPageNumber);
                             AddEmptyChromeReferences(mainPart, internalSect);
                             WordStructure.RemoveChildren<Wp.PageNumberType>(internalSect);
@@ -311,7 +283,7 @@ static class RestrictedHtmlDocumentRenderer
                             SplitAnchorIds(range.GetAttribute("data-yb-anchor-end")),
                             NextAnchorId),
                         OutlineNumberText(outlineNumber, format, level),
-                        !useTemplate || front ? null : title => ApplyHeadingLook(title, format, level, firstLineTwips: -1),
+                        !unifyHeading || front ? null : title => ApplyUnifiedHeading(title, activeFormat, level),
                         withTitle: !coverPage,
                         trimTrailingBlank: true,
                         removeHeadingNumbers: unifyNumber,
@@ -330,11 +302,10 @@ static class RestrictedHtmlDocumentRenderer
                     if (!businessPage && generated is null) throw new InvalidOperationException("商务模版章节必须位于 business 页面范围");
                     // 组首或父目录标题之后的章节去掉开头分页；同组内每份独立提取的商务表单（无论目录层级）均统一按段前分页独立起页。
                     // attach 另起一页，body 紧接所挂章节；所有导出章节统一去掉章末预留空段，避免填完内容后空行溢到下一页撑出空白页。
-                    // 标题段外观跟随模板样式范围（data-yb-export-template）；封面等前置页和无标题正文始终保持模版原样且不额外插标题。
-                    // 商务章节编号由 data-yb-outline-number 控制：非空时去掉原模板标题编号并按导出模板前插统一编号，为空时保留原模板标题编号。
+                    // 开启统一章节标题时（data-yb-export-template="true"）按所选导出模板统一标题样式与序号；封面等前置页和无标题正文始终保持模版原样。
                     var level = int.TryParse(range.GetAttribute("data-yb-business-level"), out var parsedLevel) ? parsedLevel : 1;
                     var front = range.GetAttribute("data-yb-front-page") == "true";
-                    var useTemplate = range.GetAttribute("data-yb-export-template") == "true";
+                    var unifyHeading = range.GetAttribute("data-yb-export-template") == "true";
                     var outlineNumber = range.GetAttribute("data-yb-outline-number");
                     var unifyNumber = !front && generated is null && !string.IsNullOrWhiteSpace(outlineNumber);
                     var startOnNewPage = generated switch
@@ -355,7 +326,7 @@ static class RestrictedHtmlDocumentRenderer
                             SplitAnchorIds(range.GetAttribute("data-yb-anchor-end")),
                             NextAnchorId),
                         OutlineNumberText(outlineNumber, format, level),
-                        !useTemplate || front || generated == "body" ? null : title => ApplyHeadingLook(title, format, level, firstLineTwips: -1),
+                        !unifyHeading || front || generated == "body" ? null : title => ApplyUnifiedHeading(title, activeFormat, level),
                         withTitle: generated != "body" && !coverPage,
                         trimTrailingBlank: true,
                         removeHeadingNumbers: unifyNumber));
@@ -368,7 +339,7 @@ static class RestrictedHtmlDocumentRenderer
                 afterChapter = false;
                 afterGenerated = false;
                 pendingPageBreak = false;
-                var rangeFormat = range.GetAttribute("data-yb-export-template") == "true" ? activeFormat : activeBasic;
+                var rangeFormat = activeFormat;
                 WordStructure.ClearContent(body);
                 body.AppendChild(section.CloneNode(true));
                 var prepared = PrepareHtml(range.InnerHtml, rangeFormat, outlineOnly: true);
@@ -400,7 +371,7 @@ static class RestrictedHtmlDocumentRenderer
             WordStructure.ClearContent(body);
             body.Append(pageElements);
             body.AppendChild(section);
-            if (!coverPage && !businessPage && !externalPage && !ChapterFrameEnabled(pageFormat)) ApplyTwoColumnHeadingSections(mainPart, body, pageFormat);
+            if (!coverPage && !businessPage && !externalPage && !ChapterFrameEnabled(activeFormat)) ApplyTwoColumnHeadingSections(mainPart, body, activeFormat);
             RemoveLeadingPageBreak(body);
             if (toc is { StartBlock: null } && ReferenceEquals(toc.Sdt.Parent, body)) PlaceTableOfContents(toc);
             // 同一页面范围内的父标题和正文连续；仅在模板页面切换时另起一页。
@@ -782,14 +753,14 @@ static class RestrictedHtmlDocumentRenderer
         return CellRole.Body;
     }
 
-    /// <summary>创建包含页面、样式、页眉页脚的空白文档。</summary>
-    static void CreateSkeleton(WordprocessingDocument document, FormatReader format, ChromeAssets chrome)
+    /// <summary>创建包含页面、样式、页眉页脚的空白文档；sectionFormat 可指定独立占位分节格式以避免产生孤立页眉页脚部件。</summary>
+    static void CreateSkeleton(WordprocessingDocument document, FormatReader format, ChromeAssets chrome, FormatReader? sectionFormat = null)
     {
         var mainPart = document.AddMainDocumentPart();
         AddStyles(mainPart, format);
         AddDocumentSettings(mainPart);
 
-        var section = CreateSectionProperties(mainPart, format, chrome);
+        var section = CreateSectionProperties(mainPart, sectionFormat ?? format, chrome);
         mainPart.Document = new Wp.Document(new Wp.Body(section));
         mainPart.Document.Save();
     }
@@ -1448,12 +1419,59 @@ static class RestrictedHtmlDocumentRenderer
     }
 
     /// <summary>
-    /// 标题外观：对齐、段前段后、行距，以及字体、字号、颜色、加粗。程序标题和商务模版章节标题段共用；
-    /// firstLineTwips 小于 0 时不改缩进（商务标题段保留模版原有缩进）。
+    /// 统一商务模版章节、附后证明材料章节与外部 Word 章节的标题段样式：
+    /// 切换为导出模板的 Heading1~6 样式并彻底清理原件遗留的段落缩进、制表位、段落标记格式与字符修饰，
+    /// 仅保留 ImportChapter 已计算好的段前分页、有效自动编号及分节属性；开启章节页框时同步标题底纹与闭合边线。
     /// </summary>
-    static void ApplyHeadingLook(Wp.Paragraph paragraph, FormatReader format, int level, int firstLineTwips)
+    static void ApplyUnifiedHeading(Wp.Paragraph paragraph, FormatReader format, int level)
+    {
+        var clampedLevel = Math.Clamp(level, 1, 6);
+        var heading = format.Heading(clampedLevel);
+        var halfPoints = FontHalfPoints(format.Text(heading, "size", clampedLevel == 1 ? "小二" : clampedLevel == 2 ? "四号" : "小四"));
+        var properties = EnsureParagraphProperties(paragraph);
+        var pageBreakBefore = properties.PageBreakBefore?.CloneNode(true) as Wp.PageBreakBefore;
+        var activeNumPr = properties.NumberingProperties is { } numPr && (numPr.NumberingId?.Val?.Value ?? 0) != 0
+            ? (Wp.NumberingProperties)numPr.CloneNode(true)
+            : null;
+        var sectPr = properties.SectionProperties?.CloneNode(true) as Wp.SectionProperties;
+
+        WordStructure.ClearContent(properties);
+        WordStructure.SetSingleChild(properties, new Wp.ParagraphStyleId { Val = $"Heading{clampedLevel}" });
+        WordStructure.SetSingleChild(properties, new Wp.KeepNext());
+        if (pageBreakBefore is not null) WordStructure.SetSingleChild(properties, pageBreakBefore);
+        if (activeNumPr is not null) WordStructure.SetSingleChild(properties, activeNumPr);
+        WordStructure.SetSingleChild(properties, new Wp.OutlineLevel { Val = clampedLevel - 1 });
+        if (sectPr is not null) WordStructure.SetSingleChild(properties, sectPr);
+
+        ApplyHeadingLook(paragraph, format, clampedLevel, CharsToTwips(format.Number(heading, "first_line_indent_chars", 0), halfPoints), resetRunDecorations: true);
+        if (!ChapterFrameEnabled(format)) return;
+
+        var border = format.Section("heading_border");
+        ApplyChapterFrameParagraph(
+            paragraph,
+            Color(format.Text(border, "border_color", "#cfd8ee"), "CFD8EE"),
+            Color(format.ArrayText(border, "level_cell_colors", clampedLevel - 1, "#ffffff"), "FFFFFF"),
+            topLine: true,
+            bottomLine: true,
+            topLineSpacePt: (uint)Math.Max(0, Math.Round(format.Number(border, "heading_top_border_space_pt", ChapterFrameLineSpacePt))),
+            bottomLineSpacePt: (uint)Math.Max(0, Math.Round(format.Number(border, "heading_bottom_border_space_pt", ChapterFrameLineSpacePt))));
+        if (!format.Bool(border, "include_headings", true))
+        {
+            WordStructure.RemoveChildren<Wp.ParagraphBorders>(properties);
+        }
+    }
+
+    /// <summary>
+    /// 标题外观：对齐、段前段后、行距、缩进，以及字体、字号、颜色、加粗。程序标题和统一后的商务/外部章节标题共用；
+    /// resetRunDecorations 为 true 时重建干净的标题文本块属性（仅保留上下标），清除原件残留字符样式、下划线与字距。
+    /// </summary>
+    static void ApplyHeadingLook(Wp.Paragraph paragraph, FormatReader format, int level, int firstLineTwips, bool resetRunDecorations = false)
     {
         var heading = format.Heading(level);
+        var font = format.Text(heading, "font", level <= 5 ? "黑体" : "宋体");
+        var halfPoints = FontHalfPoints(format.Text(heading, "size", level == 1 ? "小二" : level == 2 ? "四号" : "小四"));
+        var color = Color(format.Text(heading, "text_color", "#243048"), "243048");
+        var bold = format.Bool(heading, "bold", false);
         SetParagraphLayout(
             paragraph,
             Alignment(format.Text(heading, "alignment", level == 1 ? "居中对齐" : "两端对齐")),
@@ -1461,13 +1479,27 @@ static class RestrictedHtmlDocumentRenderer
             format.Number(heading, "spacing_after_pt", level <= 3 ? 10 : 5),
             format.Number(heading, "line_spacing", 1),
             firstLineTwips);
-        ApplyRuns(
-            paragraph,
-            format.Text(heading, "font", level <= 5 ? "黑体" : "宋体"),
-            FontHalfPoints(format.Text(heading, "size", level == 1 ? "小二" : level == 2 ? "四号" : "小四")),
-            Color(format.Text(heading, "text_color", "#243048"), "243048"),
-            format.Bool(heading, "bold", false),
-            null);
+        if (resetRunDecorations)
+        {
+            foreach (var run in paragraph.Descendants<Wp.Run>())
+            {
+                var vertAlign = run.RunProperties?.VerticalTextAlignment?.CloneNode(true) as Wp.VerticalTextAlignment;
+                var properties = run.RunProperties ?? run.PrependChild(new Wp.RunProperties());
+                WordStructure.ClearContent(properties);
+                properties.AppendChild(new Wp.RunFonts { Ascii = font, HighAnsi = font, EastAsia = font, ComplexScript = font });
+                if (bold)
+                {
+                    properties.Append(new Wp.Bold(), new Wp.BoldComplexScript());
+                }
+                properties.Append(
+                    new Wp.Color { Val = color },
+                    new Wp.FontSize { Val = halfPoints.ToString(CultureInfo.InvariantCulture) },
+                    new Wp.FontSizeComplexScript { Val = halfPoints.ToString(CultureInfo.InvariantCulture) });
+                if (vertAlign is not null) properties.AppendChild(vertAlign);
+            }
+            return;
+        }
+        ApplyRuns(paragraph, font, halfPoints, color, bold, null);
     }
 
     /// <summary>

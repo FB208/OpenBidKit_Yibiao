@@ -116,7 +116,6 @@ const initialState = {
   bidDocumentAdjustmentTask: undefined,
   documentAdjustmentEnabled: false,
   exportTemplateId: defaultExportTemplateId,
-  exportTemplateScope: 'ai-only',
   unifyHeadingNumbering: true,
   contentGenerationOptions: { ...defaultContentGenerationOptions },
   contentGenerationSections: {},
@@ -416,7 +415,6 @@ function createDefaultGenerationConfig(exportTemplateId = defaultExportTemplateI
     referenceKnowledgeDocumentIds: [],
     globalFactsMode: 'fabricate',
     exportTemplateId,
-    exportTemplateScope: 'ai-only',
     unifyHeadingNumbering: true,
     contentGenerationOptions: { ...defaultContentGenerationOptions },
   };
@@ -440,7 +438,6 @@ function normalizeGenerationConfig(config) {
     referenceKnowledgeDocumentIds: normalizeGenerationDocumentIds(source.referenceKnowledgeDocumentIds),
     globalFactsMode: normalizeGlobalFactsMode(source.globalFactsMode),
     exportTemplateId: String(source.exportTemplateId || '').trim(),
-    exportTemplateScope: source.exportTemplateScope ?? defaults.exportTemplateScope,
     unifyHeadingNumbering: source.unifyHeadingNumbering ?? defaults.unifyHeadingNumbering,
     contentGenerationOptions: normalizeContentGenerationOptions(source.contentGenerationOptions),
   };
@@ -804,13 +801,13 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     db.prepare(`
       INSERT INTO technical_plan_generation_config (
         id, bid_analysis_mode, bid_section_mode, bid_section_auto_enabled, outline_mode, outline_expansion_mode,
-        minimum_words, maximum_words, section_words, global_facts_mode, export_template_id, export_template_scope, unify_heading_numbering,
+        minimum_words, maximum_words, section_words, global_facts_mode, export_template_id, unify_heading_numbering,
         use_ai_images, use_html_images, table_requirement, image_quantity, coding_image_optimization, word_count_repair, layout_check,
         use_single_image_layout, use_image_text_layout, use_three_images_layout, use_four_images_layout,
         created_at, updated_at
       ) VALUES (
         1, @bid_analysis_mode, @bid_section_mode, @bid_section_auto_enabled, @outline_mode, @outline_expansion_mode,
-        @minimum_words, @maximum_words, @section_words, @global_facts_mode, @export_template_id, @export_template_scope, @unify_heading_numbering,
+        @minimum_words, @maximum_words, @section_words, @global_facts_mode, @export_template_id, @unify_heading_numbering,
         @use_ai_images, @use_html_images, @table_requirement, @image_quantity, @coding_image_optimization, @word_count_repair, @layout_check,
         @use_single_image_layout, @use_image_text_layout, @use_three_images_layout, @use_four_images_layout,
         @created_at, @updated_at
@@ -826,7 +823,6 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       section_words: defaults.outlineWordControlOptions.sectionWords,
       global_facts_mode: defaults.globalFactsMode,
       export_template_id: defaults.exportTemplateId,
-      export_template_scope: defaults.exportTemplateScope,
       unify_heading_numbering: toDbBool(defaults.unifyHeadingNumbering),
       use_ai_images: toDbBool(content.useAiImages),
       use_html_images: toDbBool(content.useHtmlImages),
@@ -877,7 +873,6 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       referenceKnowledgeDocumentIds: loadGenerationReferenceDocumentIds(),
       globalFactsMode: row.global_facts_mode,
       exportTemplateId: row.export_template_id,
-      exportTemplateScope: row.export_template_scope,
       unifyHeadingNumbering: fromDbBool(row.unify_heading_numbering),
       contentGenerationOptions: {
         useAiImages: fromDbBool(row.use_ai_images),
@@ -912,7 +907,6 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
         section_words = @section_words,
         global_facts_mode = @global_facts_mode,
         export_template_id = @export_template_id,
-        export_template_scope = @export_template_scope,
         unify_heading_numbering = @unify_heading_numbering,
         use_ai_images = @use_ai_images,
         use_html_images = @use_html_images,
@@ -938,7 +932,6 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       section_words: wordControl.sectionWords,
       global_facts_mode: normalized.globalFactsMode,
       export_template_id: normalized.exportTemplateId,
-      export_template_scope: normalized.exportTemplateScope,
       unify_heading_numbering: toDbBool(normalized.unifyHeadingNumbering),
       use_ai_images: toDbBool(content.useAiImages),
       use_html_images: toDbBool(content.useHtmlImages),
@@ -2327,7 +2320,6 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     if (hasOwn(partial, 'globalFactsMode')) generationConfigPatch.globalFactsMode = partial.globalFactsMode;
     if (hasOwn(partial, 'outlineWordControlOptions')) generationConfigPatch.outlineWordControlOptions = partial.outlineWordControlOptions;
     if (hasOwn(partial, 'referenceKnowledgeDocumentIds')) generationConfigPatch.referenceKnowledgeDocumentIds = partial.referenceKnowledgeDocumentIds;
-    if (hasOwn(partial, 'exportTemplateScope')) generationConfigPatch.exportTemplateScope = partial.exportTemplateScope;
     if (hasOwn(partial, 'unifyHeadingNumbering')) generationConfigPatch.unifyHeadingNumbering = partial.unifyHeadingNumbering;
     if (hasOwn(partial, 'contentGenerationOptions')) generationConfigPatch.contentGenerationOptions = partial.contentGenerationOptions;
     if (hasOwn(partial, 'outlineWordControlSnapshot')) {
@@ -2467,7 +2459,6 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       ...tasks,
       globalFacts: loadGlobalFacts(),
       exportTemplateId: generationConfig.exportTemplateId,
-      exportTemplateScope: generationConfig.exportTemplateScope,
       unifyHeadingNumbering: generationConfig.unifyHeadingNumbering,
       contentGenerationOptions: generationConfig.contentGenerationOptions,
       contentGenerationRuntime: safeJsonParse(meta.content_generation_runtime_json, undefined),

@@ -14,7 +14,7 @@ import { AppDialog, FloatingToolbar, ProgressBar, ToolbarArrowLeftIcon, ToolbarA
 import type { BackgroundTaskState, BidAnalysisTasks, BidTemplateInspection, BusinessFillReviewSubmission, ContentGenerationOptions, GlobalFactGroupState, GlobalFactsMode, SaveOutlineRequest, TechnicalPlanState, TechnicalPlanStep } from '../types';
 import { isEffectiveHtmlBodyContentLeaf } from '../../../shared/types';
 import type { TechnicalPlanOutlineData as OutlineData, TechnicalPlanOutlineItem as OutlineItem, OutlineMode, OutlineWordControlOptions, WordExportProgressEvent } from '../../../shared/types';
-import type { ExportTemplateRecord, ExportTemplateScope } from '../../../shared/types/exportFormat';
+import type { ExportTemplateRecord } from '../../../shared/types/exportFormat';
 import { ExportTemplateEditorDialog } from '../../export-format/pages/ExportFormatPage';
 
 interface TechnicalPlanHomeProps {
@@ -1040,13 +1040,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
     setState((prev) => ({ ...prev, exportTemplateId: saved.exportTemplateId }));
   };
 
-  // 独立保存模板样式范围，只合并本字段，避免覆盖同时保存的模板和任务状态。
-  const saveGenerationExportTemplateScope = async (exportTemplateScope: ExportTemplateScope) => {
-    const saved = await window.yibiao!.technicalPlan.saveGenerationConfig({ exportTemplateScope });
-    setState((prev) => ({ ...prev, exportTemplateScope: saved.exportTemplateScope }));
-  };
-
-  // 独立保存按模板统一标题序号开关，导出时实时生效。
+  // 独立保存按模板统一章节标题开关，导出时实时生效。
   const saveGenerationUnifyHeadingNumbering = async (unifyHeadingNumbering: boolean) => {
     const saved = await window.yibiao!.technicalPlan.saveGenerationConfig({ unifyHeadingNumbering });
     setState((prev) => ({ ...prev, unifyHeadingNumbering: saved.unifyHeadingNumbering }));
@@ -1335,7 +1329,6 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
           referenceKnowledgeDocumentIds={state.referenceKnowledgeDocumentIds}
           globalFactsMode={state.globalFactsMode || 'fabricate'}
           exportTemplateId={state.exportTemplateId}
-          exportTemplateScope={state.exportTemplateScope}
           unifyHeadingNumbering={state.unifyHeadingNumbering}
           exportTemplates={exportTemplates}
           exportTemplatesLoading={exportTemplatesLoading}
@@ -1352,7 +1345,6 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
           onReferenceKnowledgeDocumentIdsChange={saveGenerationReferenceKnowledge}
           onGlobalFactsModeChange={saveGenerationGlobalFactsMode}
           onExportTemplateIdChange={saveGenerationExportTemplate}
-          onExportTemplateScopeChange={saveGenerationExportTemplateScope}
           onUnifyHeadingNumberingChange={saveGenerationUnifyHeadingNumbering}
           onCreateExportTemplate={createExportTemplate}
           onContentGenerationOptionsChange={saveContentGenerationOptions}

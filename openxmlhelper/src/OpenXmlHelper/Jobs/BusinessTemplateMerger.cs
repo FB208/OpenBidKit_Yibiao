@@ -811,11 +811,12 @@ sealed class BusinessTemplateMerger : IDisposable
         @"^\s*(第[一二三四五六七八九十百零〇两\d]+[章节部分篇]|[一二三四五六七八九十百]+[、.．]|\d+(\.\d+)*[、.．\s]|[（(][一二三四五六七八九十\d]+[）)])",
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
-    /// <summary>整本导出给商务章节标题段加上统一的章节编号，沿用标题首个文字的格式；标题已有自动编号或开头已有编号时不加。</summary>
+    /// <summary>整本导出给商务章节标题段加上统一的章节编号，沿用标题首个文字的格式；标题已有有效自动编号或开头已有编号时不加。</summary>
     static void PrependNumber(Wp.Paragraph? title, string numberText)
     {
         if (title is null || numberText.Length == 0) return;
-        if (title.ParagraphProperties?.NumberingProperties is not null || LeadingNumberPattern.IsMatch(title.InnerText)) return;
+        var hasActiveAutoNumber = (title.ParagraphProperties?.NumberingProperties?.NumberingId?.Val?.Value ?? 0) != 0;
+        if (hasActiveAutoNumber || LeadingNumberPattern.IsMatch(title.InnerText)) return;
         var source = title.Elements<Wp.Run>().FirstOrDefault(run => run.Elements<Wp.Text>().Any(text => text.Text.Length > 0));
         var run = new Wp.Run();
         if (source?.RunProperties is not null) run.AppendChild((Wp.RunProperties)source.RunProperties.CloneNode(true));
