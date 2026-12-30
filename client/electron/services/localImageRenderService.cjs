@@ -882,6 +882,46 @@ function buildInfographicInitScript() {
     };
     lib.registerResourceLoader((resourceCfg) => lib.loadSVGResource(resolveOfflineSvg(resourceCfg?.data)));
 
+    // 加宽有向流程图默认层距与时序交互图节点宽度，避免横向连线文字贴箭头或 6 字以上节点孤字拆行。
+    for (const key of lib.getTemplates()) {
+      const isLr = key.startsWith('relation-dagre-flow-lr-');
+      const isTb = !isLr && key.startsWith('relation-dagre-flow-tb-');
+      if (isLr || isTb) {
+        const tpl = lib.getTemplate(key);
+        if (tpl && tpl.design && tpl.design.structure) {
+          lib.registerTemplate(key, {
+            ...tpl,
+            design: {
+              ...tpl.design,
+              structure: {
+                ...tpl.design.structure,
+                ranksep: isLr ? 130 : 84,
+                nodesep: 56,
+              },
+            },
+          });
+        }
+        continue;
+      }
+      if (key.startsWith('sequence-interaction-')) {
+        const tpl = lib.getTemplate(key);
+        if (tpl && tpl.design && tpl.design.item && !Array.isArray(tpl.design.item)) {
+          const isPill = tpl.design.item.type === 'rounded-rect-node';
+          lib.registerTemplate(key, {
+            ...tpl,
+            design: {
+              ...tpl.design,
+              item: {
+                ...tpl.design.item,
+                width: isPill ? 220 : Math.max(Number(tpl.design.item.width) || 0, 196),
+                ...(isPill ? { height: 54 } : {}),
+              },
+            },
+          });
+        }
+      }
+    }
+
     window.__yibiaoActiveInfographic = null;
     window.__yibiaoCleanupInfographic = () => {
       if (window.__yibiaoActiveInfographic) {
@@ -932,7 +972,12 @@ function buildInfographicInitScript() {
           height: cfg.height,
           padding: 28,
           theme: 'light',
-          themeConfig: {
+          themeConfig: cfg.monochrome ? {
+            colorBg: '#ffffff',
+            colorPrimary: '#222222',
+            palette: ['#111111', '#2b2b2b', '#444444', '#5e5e5e', '#777777', '#333333'],
+            base: { text: { 'font-family': cjkFont } },
+          } : {
             colorBg: '#ffffff',
             colorPrimary: '#1d4ed8',
             palette: ['#1d4ed8', '#0284c7', '#0f766e', '#2563eb', '#0d9488', '#334155'],
@@ -973,13 +1018,14 @@ function buildInfographicInitScript() {
   })()`;
 }
 
-// 生成在已初始化的 Infographic 壳页面中渲染单张 DSL 的轻量调用脚本。
-function buildInfographicInvokeScript(dsl, width, height) {
+// 生成在已初始化的 Infographic 壳页面中渲染单张 DSL 的轻量调用脚本（支持暗标纯黑白灰阶主题）。
+function buildInfographicInvokeScript(dsl, width, height, monochrome = false) {
   const payload = JSON.stringify({
     dsl: String(dsl || ''),
     width: Math.max(1, Math.round(width)),
     height: Math.max(1, Math.round(height)),
     waitMs: INFOGRAPHIC_RENDER_WAIT_MS,
+    monochrome: Boolean(monochrome),
   });
   return `window.__yibiaoRenderInfographic(${payload})`;
 }
@@ -1479,7 +1525,7 @@ function createLocalImageRenderService({ configStore, idleTtlMs = RENDER_WINDOW_
       await ensureInfographicEntry(entry, width, height, options);
       throwIfPaused(options, 'Infographic 转图已暂停');
       const rendered = await withTimeout(
-        entry.win.webContents.executeJavaScript(buildInfographicInvokeScript(dsl, width, height), true),
+        entry.win.webContents.executeJavaScript(buildInfographicInvokeScript(dsl, width, height, options.monochrome === true), true),
         INFOGRAPHIC_RENDER_WAIT_MS + 5000,
         'Infographic 渲染等待超时',
       );

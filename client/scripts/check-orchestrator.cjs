@@ -2566,6 +2566,50 @@ async function testJsonSkeletonsAndStrictValidators() {
       /body\.size_pt/,
       '全部为未知字段路径且无 manual 时应拦截提示使用标准字段路径',
     );
+
+    // 9j. SVG 配图路由优化回归：默认全开配置下彻底清零 svg:diagram，仅在关闭 HTML 时按预期降级；infographic 提示词含自动图与时序模板且无硬编码彩色色值。
+    const { buildImageTypeTable } = require('../electron/services/contentImageKinds.cjs');
+    const { buildImageSourceSystemPrompt } = require('../electron/services/contentGenerationImageTools.cjs');
+    const rawTypeTable = fs.readFileSync(
+      path.join(__dirname, '../electron/resources/content-generation/配图类型对照表.md'),
+      'utf8',
+    );
+    const allEnabledTable = buildImageTypeTable(rawTypeTable, ['ai', 'html', 'svg']);
+    assert.equal(/=svg:diagram\b/.test(allEnabledTable.content), false, '默认全开配图模式下对照表不应再包含 svg:diagram');
+    for (const expectedInfographic of ['流程图', '拓扑图', '实体关系图', '逻辑关系图', '时序图', '状态图', '进度网络图', '泳道图']) {
+      assert.equal(allEnabledTable.content.includes(`${expectedInfographic}=svg:infographic`), true, `${expectedInfographic} 应路由至 svg:infographic`);
+    }
+    for (const expectedHtml of ['雷达图', '桑基图', '韦恩图']) {
+      assert.equal(allEnabledTable.content.includes(`${expectedHtml}=html`), true, `${expectedHtml} 应归入 html`);
+    }
+    const htmlOffTable = buildImageTypeTable(rawTypeTable, ['ai', 'svg']);
+    assert.equal(htmlOffTable.demotedFromHtml, true);
+    assert.equal(htmlOffTable.content.includes('时间轴图=svg:infographic'), true);
+    for (const demotedDiagram of ['甘特图', '瀑布图', '雷达图', '桑基图', '韦恩图']) {
+      assert.equal(htmlOffTable.content.includes(`${demotedDiagram}=svg:diagram`), true, `关闭 HTML 时 ${demotedDiagram} 应降级为 svg:diagram`);
+    }
+
+    const infographicSysPrompt = buildImageSourceSystemPrompt('svg', 'infographic', '');
+    for (const tplName of [
+      'relation-dagre-flow-lr-badge-card',
+      'relation-dagre-flow-tb-badge-card',
+      'relation-dagre-flow-lr-compact-card',
+      'sequence-interaction-default-rounded-rect-node',
+      'sequence-interaction-default-badge-card',
+      'sequence-snake-steps-compact-card',
+    ]) {
+      assert.equal(infographicSysPrompt.includes(tplName), true, `svg:infographic 提示词须包含模板 ${tplName}`);
+    }
+    assert.equal(/#[0-9a-fA-F]{6}\b/.test(infographicSysPrompt), false, 'svg:infographic 提示词不应含硬编码彩色十六进制色值以免干扰暗标灰阶');
+
+    const appendixDefaultExec = orchestrator.getGuideExecutionRules({
+      ruleId: 'engineering-appendix',
+      projectContext: makeProjectContext({ useAiImages: true, useHtmlImages: true }),
+    });
+    assert.equal(appendixDefaultExec.stages[0].prompt.includes('svg_mode="infographic"'), true, '工程附表强制网络图应路由至 svg_mode="infographic"');
+    assert.equal(appendixDefaultExec.stages[0].prompt.includes('svg_mode="diagram"'), false, '默认开启 AI 与 HTML 时工程附表不应再出现 svg_mode="diagram"');
+    assert.equal(appendixDefaultExec.stages[0].prompt.includes('relation-dagre-flow-lr-compact-card'), false, '主 Agent 提示词不应包含内部 AntV 模板代码名');
+    assert.equal(appendixDefaultExec.stages[0].prompt.includes('紧前紧后连线关系'), true, '工程附表配图要求应写明紧前紧后连线关系传给下游子模型');
   } finally {
     fs.rmSync(tplCheckRoot, { recursive: true, force: true });
   }

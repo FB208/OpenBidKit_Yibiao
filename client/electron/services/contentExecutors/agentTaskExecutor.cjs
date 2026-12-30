@@ -491,6 +491,7 @@ async function executeAgentTask({
               imageKinds: allowedImageKinds,
               imagePromptAppendix: projectContext.isDarkBid ? '暗标纯黑白灰阶工程示意图，严禁出现任何彩色色值或企业名称徽标。' : '',
               aiImagePromptAppendix: projectContext.isDarkBid ? '纯黑白单色线条工程图，白底黑灰线条，严禁彩色与文字水印。' : '',
+              monochrome: Boolean(projectContext.isDarkBid),
             }),
             hasKnowledgeBase: catalog.has('knowledge.selected'),
             getSections: () => projectContext.targetNodes,

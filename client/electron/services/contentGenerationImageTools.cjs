@@ -112,9 +112,16 @@ function buildImageSourceSystemPrompt(kind, svgMode = 'diagram', imagePromptAppe
 1. 第一行必须为 "infographic <模板名>"，模板名严格从下方精选列表中任选一个最契合内容与画框比例的模板，严禁自造模板名。
 2. 统一使用 2 空格缩进，对象字段为 "键 值"，数组项以 "- " 开头；中文标签精炼（4～12 字），说明文字简短清晰（8～24 字），每个模块不超过 2 行要点，避免塞入大段文字。
 3. 严禁使用 ref:remote / ref:url / ref:search 等外网资源；icon 字段只从本地离线图标键中选择：${INFOGRAPHIC_ICON_LIST}。
-4. 默认已内置正式商务白底蓝青配色和中文字体，通常无需写 theme 块；如需微调可用 "theme light" + "palette #1d4ed8 #0284c7 #0f766e #334155"。
+4. 程序已内置正式配图主题、配色与中文字体，禁止在源码中编写 theme、palette 或任何颜色色值。
 
 精选可用模板与对应数据键（括号内为 data 下的主数据键与推荐画框）：
+- 多路拓扑/分支与回环流程/逻辑与实体关系/状态迁移/进度网络图（items + relations：items 每项必填唯一 id、label，可选 desc、icon、group，相同 group 自动同色；relations 每项必填 from、to，可选简短 label（≤6 字，分支条件、协议或时差直接写在连线 label 上）与 direction both）：
+  - relation-dagre-flow-lr-badge-card（横向有向拓扑/架构图，带图标，wide/panorama）
+  - relation-dagre-flow-tb-badge-card（纵向分支/回环流程图，带图标，square/tall/wide）
+  - relation-dagre-flow-lr-compact-card / relation-dagre-flow-tb-compact-card（紧凑卡片版，适合实体关系、状态图、进度网络图与逻辑关系图）
+- 跨角色时序图/泳道交互流转图（items + relations：items 顶层每项为一个角色/泳道，仅填 label 与可选 icon，顶层禁填 desc；children 每项必填唯一 id、label 与从 0 起算的整数行号 step，子动作节点不填 icon 即可居中单行显示；relations 每项填 from、to，可选简短 label、lineStyle dashed、direction both）：
+  - sequence-interaction-default-badge-card（首选，带角色图标头的时序与跨泳道交互图，wide/square/tall）
+  - sequence-interaction-default-rounded-rect-node（加宽胶囊框角色生命线时序图，wide/square/tall）
 - 思维导图：hierarchy-mindmap-branch-gradient-capsule-item（root，wide/panorama/square）、hierarchy-mindmap-level-gradient-rounded-rect（root，wide/square）
 - 层级/架构分层：hierarchy-structure（items：每项代表一层，含 label 与 children，wide/square/tall）、hierarchy-tree-tech-style-badge-card（root，自顶向下树，适合组织架构/系统层级，wide/panorama）
 - 鱼骨图/因果归因：hierarchy-tree-rl-tech-style-badge-card（root，右向汇总因果树，主结果在右、各原因分支在左，wide/panorama）、hierarchy-tree-lr-curved-line-rounded-rect-node（root，左向展开归因树，wide/panorama）
@@ -122,27 +129,77 @@ function buildImageSourceSystemPrompt(kind, svgMode = 'diagram', imagePromptAppe
 - 金字塔图：sequence-pyramid-simple（sequences，从顶层到底层递进，square/wide/tall）、list-pyramid-badge-card（lists，wide/square）
 - 多维协同关系：relation-circle-icon-badge（nodes，环形多维协同，square/wide）、list-sector-simple（lists，扇形辐射聚合，square/wide）
 - 对比/矩阵/四象限：compare-binary-horizontal-badge-card-vs（compares：2 项左右对比，各带 children，wide/panorama）、compare-quadrant-quarter-simple-card（compares：4 项四象限，每项 label 限 4～6 字，square/wide）、compare-swot（compares：4 项四维矩阵，各带 children，square/wide）
-- 时间轴/步骤/漏斗/卡片网格：sequence-timeline-simple（sequences，wide/panorama）、sequence-steps-badge-card（sequences，wide/panorama）、sequence-funnel-simple（sequences，square/tall/wide）、list-grid-badge-card（lists，wide/square/tall）
+- 时间轴/线性或蛇形步骤/漏斗/卡片网格：sequence-timeline-simple（sequences，wide/panorama）、sequence-steps-badge-card（sequences，wide/panorama）、sequence-snake-steps-compact-card（sequences，多步折返线性流程，wide/square）、sequence-funnel-simple（sequences，square/tall/wide）、list-grid-badge-card（lists，wide/square/tall）
 - 简洁数据图表（values：每项含 label 与纯数字 value）：chart-column-simple（柱状图/直方图）、chart-bar-plain-text（横向条形图）、chart-pie-donut-plain-text（饼图/环形图）、chart-line-plain-text（折线图/面积图，自带渐变面积填充）
 
-DSL 范例：
-infographic sequence-circular-simple
+DSL 范例 1（拓扑/分支流程/状态/进度网络）：
+infographic relation-dagre-flow-tb-badge-card
 data
-  title PDCA质量闭环管理
-  desc 围绕质量目标实现全过程持续改进
-  sequences
-    - label 计划制定
-      desc 明确质量控制标准与关键检查点
+  title 进场材料报验与处置流程
+  desc 全批次闭环核验与退场追溯
+  items
+    - id s1
+      label 材料到场报验
+      desc 核对合格证与质保书
       icon clipboard
-    - label 过程实施
-      desc 按工艺规范组织现场施工与交底
-      icon wrench
-    - label 检验核查
-      desc 分项验收并记录偏差问题清单
+      group 报验
+    - id s2
+      label 见证取样复试
+      desc 对照规范技术指标
       icon search
-    - label 整改闭环
-      desc 根因分析并固化预防改进措施
-      icon check`);
+      group 检验
+    - id s3
+      label 准予入库使用
+      desc 分区挂牌登记台账
+      icon check
+      group 合格
+    - id s4
+      label 隔离清退重采
+      desc 封存退场并追溯复检
+      icon alert
+      group 不合格
+  relations
+    - from s1
+      to s2
+    - from s2
+      to s3
+      label 检验合格
+    - from s2
+      to s4
+      label 检验不合格
+    - from s4
+      to s1
+      label 重新报验
+
+DSL 范例 2（时序/跨泳道流转）：
+infographic sequence-interaction-default-badge-card
+data
+  title 告警联动处置时序
+  desc 监测发现至复核销号交互
+  items
+    - label 监控平台
+      icon monitor
+      children
+        - id m1
+          label 触发越限告警
+          step 0
+        - id m2
+          label 归档闭环销号
+          step 2
+    - label 现场抢修组
+      icon wrench
+      children
+        - id f1
+          label 到场排障复测
+          step 1
+  relations
+    - from m1
+      to f1
+      label 下发工单
+    - from f1
+      to m2
+      label 回传复测回执
+      lineStyle dashed`);
     }
     if (svgMode === 'anatomy') {
       return withAppendix(`${common}
@@ -212,7 +269,7 @@ return kit.bidFigureSvg({
 5. 精炼文字排版：字体固定 font-family="Microsoft YaHei, PingFang SC, Noto Sans SC, sans-serif"，主标题 32～36px、节点正文 22px、副标与胶囊文字 20～22px；节点单行文案控制在 8～10 字以内（超出用 <tspan dy="30"> 换两行）并在预设框内居中排布，保证文字不顶破边框、不重叠、不越界。`);
   }
   return withAppendix(`${common}
-生成完整独立 HTML 文档，用于排版类与数据统计图表类配图（如甘特图、时间轴图、界面原型图、热力图、散点图、瀑布图、箱线图、仪表图等），可用 HTML/CSS 与内嵌图表图形，不受正文受限 HTML 标签限制；不使用脚本、外部资源或网络依赖。
+生成完整独立 HTML 文档，用于排版类与数据统计图表类配图（如甘特图、时间轴图、界面原型图、热力图、散点图、瀑布图、箱线图、仪表图、雷达图、桑基图、韦恩图等），可用 HTML/CSS 与内嵌图表图形，不受正文受限 HTML 标签限制；不使用脚本、外部资源或网络依赖。
 按用户消息指定的画布比例与固定设计尺寸（1240×H px）排版，以 body 为画布，宽高包含程序统一设置的四周40px内边距，内部可用区域为 1160×(H-80) px；程序按2倍像素输出。保持 body 的 Flex/Grid 布局，不额外包一层画布或重复添加外层边距。
 采用正式简洁的配色、清晰层次、统一字体和线条，正文及节点文字不小于24px。标题和主体共同利用可用空间，主体用 Flex/Grid 分配剩余高度，卡片、节点及图形均衡分布，不在底部留下大块空白。
 内容不得侵入边距或超出画布，不通过无意义文字、拉伸图形、仅含标题的空卡片或整体缩小内容填满版面，不用隐藏溢出来掩盖裁切。`);
@@ -249,8 +306,8 @@ function imageToolNames(kinds) {
 // registerImageKinds 控制会话启动时注册的工具集合；getImageConfig 支持在普通正文阶段与专项指南阶段之间动态切换生效的生成方式和源码附加规则。
 function createContentGenerationImageTools({
   aiService, signal, localImageRenderService, onActivity, activity = { pending: 0 }, allowAsyncBatch = false, codingImageOptimization = false,
-  imageKinds = [], registerImageKinds = imageKinds, imagePromptAppendix = '', aiImagePromptAppendix = '',
-  getImageConfig = () => ({ imageKinds, imagePromptAppendix, aiImagePromptAppendix }),
+  imageKinds = [], registerImageKinds = imageKinds, imagePromptAppendix = '', aiImagePromptAppendix = '', monochrome = false,
+  getImageConfig = () => ({ imageKinds, imagePromptAppendix, aiImagePromptAppendix, monochrome }),
   sections = [], getSections = () => sections, beforeApply = () => {}, failTask = () => {},
   taskDir = TASK_DIR, listDir = LIST_DIR, resourceWorkspaceDir, contentBodyDir,
 }, { Type, workspaceDir: taskWorkspaceDir }) {
@@ -278,6 +335,7 @@ function createContentGenerationImageTools({
       generations: allowedImageGenerations(kinds),
       promptAppendix: config.imagePromptAppendix ?? imagePromptAppendix,
       aiPromptAppendix: config.aiImagePromptAppendix ?? aiImagePromptAppendix,
+      monochrome: Boolean(config.monochrome ?? monochrome),
     };
   };
   // 记录图片产物与对应 Coding 源码文件的精确关联，供专项校验按实际引用图片定位源码。
@@ -384,7 +442,8 @@ function createContentGenerationImageTools({
     combinedSignal.throwIfAborted();
     const renderer = localImageRenderService || require('./localImageRenderService.cjs').getLocalImageRenderService();
     const pauseOptions = { isPauseRequested: () => combinedSignal.aborted, createPauseError: () => combinedSignal.reason };
-    const renderOptions = { ...pauseOptions, frameSize, checkLayout: codingImageOptimization };
+    const { monochrome: isMonochrome } = activeConfig();
+    const renderOptions = { ...pauseOptions, frameSize, checkLayout: codingImageOptimization, monochrome: isMonochrome };
     let rendered;
     if (kind === 'html') {
       rendered = await renderer.renderHtmlToPng(source, renderOptions);
@@ -848,4 +907,4 @@ function createContentGenerationImageTools({
   })) : tools;
 }
 
-module.exports = { IMAGE_SOURCE_MAP_FILE, createContentGenerationImageTools, validateContentImageReferences, imageToolNames };
+module.exports = { IMAGE_SOURCE_MAP_FILE, buildImageSourceSystemPrompt, createContentGenerationImageTools, validateContentImageReferences, imageToolNames };

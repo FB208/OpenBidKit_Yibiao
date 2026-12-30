@@ -85,6 +85,15 @@ async function runBidDocumentAdjustmentTask({ app, agentService, aiService, work
           aiService,
           signal: runSignal,
           imageKinds,
+          getImageConfig: () => {
+            const isDarkBid = workspaceStore.loadTechnicalPlan().darkBidMode === 'dark';
+            return {
+              imageKinds,
+              imagePromptAppendix: isDarkBid ? '暗标纯黑白灰阶工程示意图，严禁出现任何彩色色值或企业名称徽标。' : '',
+              aiImagePromptAppendix: isDarkBid ? '纯黑白单色线条工程图，白底黑灰线条，严禁彩色与文字水印。' : '',
+              monochrome: isDarkBid,
+            };
+          },
           onActivity: activity,
           contentBodyDir: context.bodyDir,
           codingImageOptimization: context.plan.contentGenerationOptions?.codingImageOptimization === true,

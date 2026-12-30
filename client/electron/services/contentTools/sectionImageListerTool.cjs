@@ -17,6 +17,7 @@ function ensureSharedImageToolset(sessionContext, piToolContext) {
       registerImageKinds: sessionContext.registerImageKinds || sessionContext.imageKinds || ['html', 'svg'],
       imagePromptAppendix: sessionContext.imagePromptAppendix || '',
       aiImagePromptAppendix: sessionContext.aiImagePromptAppendix || '',
+      monochrome: Boolean(sessionContext.monochrome),
       getImageConfig: sessionContext.getImageConfig,
       getSections: sessionContext.getSections,
       beforeApply: sessionContext.beforeImageApply,
