@@ -2101,7 +2101,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
   function assertOutlineMutationAllowed(reason) {
     const task = db.prepare("SELECT status FROM technical_plan_tasks WHERE type = 'content-generation'").get();
     if (['running', 'pausing', 'paused'].includes(task?.status)) {
-      throw new Error('正文生成任务正在运行或暂停中，请结束后再调整目录');
+      throw new Error('正文生成任务正在运行或暂停中，请结束后再尝试调整目录');
     }
     // 启用 AI 调整后只允许排序；整目录替换会清空正文并退出 AI 调整。
     if (!['sort', 'replace'].includes(reason) && isDocumentAdjustmentEnabled()) {
