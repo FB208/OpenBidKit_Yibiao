@@ -152,7 +152,7 @@ async function runContentGenerationTask({
   const reporter = createProgressReporter({
     aiService,
     progressMode,
-    initialProgress: continuing ? (existingTask?.progress || 0) : 0,
+    initialProgress: 0,
     initialLogs: continuing && Array.isArray(existingTask?.logs) ? existingTask.logs : [],
     initialStats: continuing && existingTask?.stats?.content ? existingTask.stats.content : {},
     wordControl: plan?.outlineWordControlSnapshot || { minimumWords: 0, maximumWords: 0, sectionWords: 0 },

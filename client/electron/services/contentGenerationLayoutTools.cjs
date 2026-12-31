@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { countReadableWords } = require('../utils/wordCount.cjs');
 const { extractAiSource } = require('../utils/aiSourceExtraction.cjs');
+const { isInsufficientBalanceError } = require('../utils/aiHttpError.cjs');
 const { AI_UPSTREAM_UNAVAILABLE } = require('../utils/aiBatchGuard.cjs');
 const { warmPromptPrefix, sharedPrefixMessages } = require('../utils/promptPrefixCache.cjs');
 const { runAiBatch, requestWithFollowUp, topLevelNodes, spliceHtml, writeHtml } = require('./contentGenerationAiBatch.cjs');
@@ -170,8 +171,8 @@ function createContentGenerationLayoutTools({ aiService, signal, onActivity, lay
         try {
           await supplementLayoutGaps({ aiService, workspaceDir, signal: AbortSignal.any([signal, toolSignal].filter(Boolean)), onActivity, state: layout });
         } catch (error) {
-          // 服务端连续失败时结束整个任务，避免交回 Agent 反复重试；继续任务后接着补写剩余位置。
-          if (error?.code === AI_UPSTREAM_UNAVAILABLE) failTask(error);
+          // 服务端连续失败或余额不足时结束整个任务，避免交回 Agent 反复重试；继续任务后接着补写剩余位置。
+          if (error?.code === AI_UPSTREAM_UNAVAILABLE || isInsufficientBalanceError(error)) failTask(error);
           throw error;
         }
       }

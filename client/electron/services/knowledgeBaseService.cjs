@@ -1239,12 +1239,15 @@ function createKnowledgeBaseService({ app, aiService, agentService, configStore,
     }
   }
 
+  // 处理单篇知识库文档导入与条目提取，绑定文档级队列作用域以支持 402 欠费排空熔断。
   async function prepareDocument(documentId, sourceFilePath, webContents) {
     if (activePreparations.has(documentId)) {
       debugLog(documentId, 'prepare:skip-active');
       return;
     }
     activePreparations.add(documentId);
+    const queueScopeId = `knowledge-base:${documentId}`;
+    const scopedAiService = aiService?.withQueueScope ? aiService.withQueueScope(queueScopeId) : aiService;
     debugLog(documentId, 'prepare:start', { source_file_path: sourceFilePath });
 
     try {
@@ -1364,7 +1367,7 @@ function createKnowledgeBaseService({ app, aiService, agentService, configStore,
         blockPrefixWarmed = true;
         debugLog(documentId, 'ai:prefix-warmup', { stage, segment_total: unifiedSegments.length });
         await Promise.all(unifiedSegments.map((segment) => warmPromptPrefix({
-          aiService,
+          aiService: scopedAiService,
           messages: [buildDocumentBlocksPrefixMessage(segment.text, segment)],
           logTitle: unifiedSegments.length > 1
             ? `知识库-公共前缀预热-${document.file_name}-第${segment.index}段`
@@ -1425,7 +1428,7 @@ function createKnowledgeBaseService({ app, aiService, agentService, configStore,
               suffix_chars: String(taskMessage?.content || '').length,
               prompt: getPromptSummary(firstMessages),
             });
-            const first = await aiService.collectJsonResponse({
+            const first = await scopedAiService.collectJsonResponse({
               messages: firstMessages,
               response_format: { type: 'json_object' },
               logTitle: segments.length > 1
@@ -1497,7 +1500,7 @@ function createKnowledgeBaseService({ app, aiService, agentService, configStore,
               suffix_chars: String(supplementMessages[1]?.content || '').length,
               prompt: getPromptSummary(supplementMessages),
             });
-            const supplement = await aiService.collectJsonResponse({
+            const supplement = await scopedAiService.collectJsonResponse({
               messages: supplementMessages,
               response_format: { type: 'json_object' },
               logTitle: segments.length > 1
@@ -1575,17 +1578,21 @@ function createKnowledgeBaseService({ app, aiService, agentService, configStore,
       });
       updateDocument(documentId, { status: 'error', progress: 100, message: error.message || '处理失败', error: error.message || '处理失败' }, webContents);
     } finally {
+      aiService?.resumeQueueScope?.(queueScopeId);
       activePreparations.delete(documentId);
       debugLog(documentId, 'prepare:finish');
     }
   }
 
+  // 分段将候选知识条目匹配到原文段落，复用文档级队列作用域以支持 402 欠费排空熔断。
   async function matchDocument(documentId, webContents, options = {}) {
     if (activeMatches.has(documentId)) {
       debugLog(documentId, 'match:skip-active');
       return;
     }
     activeMatches.add(documentId);
+    const queueScopeId = `knowledge-base:${documentId}`;
+    const scopedAiService = aiService?.withQueueScope ? aiService.withQueueScope(queueScopeId) : aiService;
     const force = Boolean(options.force);
     debugLog(documentId, 'match:start', { force });
 
@@ -1731,7 +1738,7 @@ function createKnowledgeBaseService({ app, aiService, agentService, configStore,
               suffix_chars: String(fullItemMessages[1]?.content || '').length,
               prompt: getPromptSummary(fullItemMessages),
             });
-            const parsed = await aiService.collectJsonResponse({
+            const parsed = await scopedAiService.collectJsonResponse({
               messages: fullItemMessages,
               response_format: { type: 'json_object' },
               logTitle: blockSegments.length > 1
@@ -1758,7 +1765,7 @@ function createKnowledgeBaseService({ app, aiService, agentService, configStore,
             // 各条目批次共用本段 L1 前缀，多批时先预热。
             if (itemSegments.length > 1) {
               await warmPromptPrefix({
-                aiService,
+                aiService: scopedAiService,
                 messages: [blockPrefixMessage],
                 logTitle: `知识库-公共前缀预热-${document.file_name}-匹配第${segmentIndex}段`,
                 label: '知识库文档内容',
@@ -1784,7 +1791,7 @@ function createKnowledgeBaseService({ app, aiService, agentService, configStore,
                 prefix_chars: String(blockPrefixMessage.content || '').length,
                 prompt: getPromptSummary(matchMessages),
               });
-              const parsed = await aiService.collectJsonResponse({
+              const parsed = await scopedAiService.collectJsonResponse({
                 messages: matchMessages,
                 response_format: { type: 'json_object' },
                 logTitle: `知识库段落匹配-${document.file_name}-第${segmentIndex}段-条目${itemSegment.index}`,
@@ -1921,7 +1928,7 @@ function createKnowledgeBaseService({ app, aiService, agentService, configStore,
                   prefix_chars: String(missingPrefixMessage.content || '').length,
                   prompt: getPromptSummary(fullMessages),
                 });
-                segmentParsed = await aiService.collectJsonResponse({
+                segmentParsed = await scopedAiService.collectJsonResponse({
                   messages: fullMessages,
                   response_format: { type: 'json_object' },
                   logTitle: missingSegments.length > 1
@@ -1948,7 +1955,7 @@ function createKnowledgeBaseService({ app, aiService, agentService, configStore,
                 // 各条目批次共用本段遗漏 block 前缀，多批时先预热。
                 if (itemSegments.length > 1) {
                   await warmPromptPrefix({
-                    aiService,
+                    aiService: scopedAiService,
                     messages: [missingPrefixMessage],
                     logTitle: `知识库-公共前缀预热-${document.file_name}-补漏第${attempt + 1}轮第${missingSegment.index}段`,
                     label: '知识库遗漏内容',
@@ -1973,7 +1980,7 @@ function createKnowledgeBaseService({ app, aiService, agentService, configStore,
                     prefix_chars: String(missingPrefixMessage.content || '').length,
                     prompt: getPromptSummary(recoveryMessages),
                   });
-                  const subParsed = await aiService.collectJsonResponse({
+                  const subParsed = await scopedAiService.collectJsonResponse({
                     messages: recoveryMessages,
                     response_format: { type: 'json_object' },
                     logTitle: `知识库遗漏补漏-${document.file_name}-第${attempt + 1}轮-第${missingSegment.index}段-条目${itemSegment.index}`,
@@ -2148,6 +2155,7 @@ function createKnowledgeBaseService({ app, aiService, agentService, configStore,
         error: error.message || '匹配失败',
       }, webContents);
     } finally {
+      aiService?.resumeQueueScope?.(queueScopeId);
       activeMatches.delete(documentId);
       debugLog(documentId, 'match:finish');
     }

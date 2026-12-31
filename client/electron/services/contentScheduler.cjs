@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const { isInsufficientBalanceError } = require('../utils/aiHttpError.cjs');
 const { AI_QUEUE_SCOPE_PAUSED } = require('../utils/aiRequestQueue.cjs');
 const contentRules = require('./contentRules/index.cjs');
 const { executeAgentTask, resumeWaitingReviewTask } = require('./contentExecutors/agentTaskExecutor.cjs');
@@ -89,14 +90,17 @@ function resolveCurrentDisplayPhase(tasks = [], mode = 'normal') {
   if (runningIds.has('flow:table-cleanup')) return 'table-cleaning';
   if (runningIds.has('flow:layout-check')) return 'layout-checking';
   if (runningIds.has('flow:word-convert')) return 'word-converting';
+  if (runningIds.has('flow:business-render')) return 'business-filling';
+
+  const bizRenderFlow = tasks.find(t => t.ruleId === 'flow:business-render');
+  if (bizRenderFlow?.status === 'waiting_review') return 'business-filling';
 
   const wordFlow = tasks.find(t => t.ruleId === 'flow:word-convert');
   if (wordFlow?.status === 'success' && (wordFlow.completedNodeIds?.length || 0) > 0) return 'word-completed';
-  if (runningIds.has('flow:business-render')) return 'business-filling';
   return 'generating';
 }
 
-// 按五种启动入口与暂停续跑协议统一构建零硬编码任务执行计划（PlannedTask[]）。
+// 按启动入口与统一断点续跑协议构建零硬编码任务执行计划（PlannedTask[]）。
 function buildExecutionPlan({
   mode = 'normal',
   payload = {},
@@ -107,17 +111,46 @@ function buildExecutionPlan({
 }) {
   const resume = Boolean(payload?.resume);
   const retryFailed = !resume && Boolean(payload?.retryFailedSections || payload?.retry_failed_sections);
-  const regenerate = mode === 'normal' && !resume && !retryFailed && Boolean(payload?.regenerate || payload?.developerRestart);
+  const continuing = resume || retryFailed;
+  const regenerate = mode === 'normal' && !continuing && Boolean(payload?.regenerate || payload?.developerRestart);
   const prevRuntime = regenerate ? {} : (plan?.contentGenerationRuntime || {});
   const { outline, leaves } = catalog.read('outline.tree');
   const contentBodyDir = catalog.getContentBodyDir();
 
-  // 1. 暂停恢复：原样复用既有 tasks 与 runtimeFacts，waiting_review 保持 waiting_review 绝不重跑阶段 1！
-  if (resume && Array.isArray(prevRuntime.tasks) && prevRuntime.tasks.length > 0) {
-    const resumedTasks = prevRuntime.tasks.map((t) => ({
-      ...t,
-      status: t.status === 'running' ? 'pending' : t.status,
-    }));
+  // 1. 统一断点继续（含暂停后继续与失败/欠费后续跑）：复用既有已成功结果与健康持久会话，联动传播下游重跑，保留 waiting_review 不重跑阶段 1。
+  if (mode !== 'rule-page-only' && continuing && Array.isArray(prevRuntime.tasks) && prevRuntime.tasks.length > 0) {
+    const prevTasks = prevRuntime.tasks.map(t => structuredClone(t));
+    for (const t of prevTasks) {
+      if (t.status === 'running') t.status = 'pending';
+    }
+    const rerunIds = new Set(
+      prevTasks
+        .filter(t => t.status !== 'success' && t.status !== 'waiting_review')
+        .map(t => t.taskId),
+    );
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const t of prevTasks) {
+        if (rerunIds.has(t.taskId)) continue;
+        if ((t.dependsOnTaskIds || []).some(depId => rerunIds.has(depId))) {
+          rerunIds.add(t.taskId);
+          changed = true;
+        }
+      }
+    }
+    const resumedTasks = prevTasks.map((t) => {
+      if (!rerunIds.has(t.taskId)) return t;
+      const hasRerunningUpstream = (t.dependsOnTaskIds || []).some(depId => rerunIds.has(depId));
+      return {
+        ...t,
+        status: 'pending',
+        sessionStarted: Boolean(t.sessionStarted && !hasRerunningUpstream),
+        completedNodeIds: [],
+        failedNodes: [],
+        error: null,
+      };
+    });
     return {
       resumed: true,
       mode: prevRuntime.mode || mode,
@@ -163,52 +196,6 @@ function buildExecutionPlan({
   if (mode === 'rule-page-only') {
     const ruleLeafIds = leaves.filter(({ item }) => item.content_mode === 'rule-page').map(({ item }) => item.id);
     for (const id of ruleLeafIds) addNodeToTask('rule-page', id, 'rule-table');
-  } else if (retryFailed && Array.isArray(prevRuntime.tasks) && prevRuntime.tasks.length > 0) {
-    // 基于上一轮持久化的任务依赖图做精确局部重试裁剪：已成功且无上游重跑影响的任务绝不重跑
-    const prevTasks = prevRuntime.tasks.map(t => structuredClone(t));
-    const rerunIds = new Set(prevTasks.filter(t => t.status !== 'success').map(t => t.taskId));
-
-    for (const t of prevTasks) {
-      if (!rerunIds.has(t.taskId)) continue;
-      if (t.kind === 'category' && t.outputKind === 'section-html') {
-        const failedIds = Array.isArray(t.failedNodes) && t.failedNodes.length > 0
-          ? t.failedNodes.map(f => f.nodeId).filter(Boolean)
-          : t.targetNodeIds;
-        t.targetNodeIds = failedIds.length > 0 ? failedIds : t.targetNodeIds;
-      }
-    }
-
-    // 沿依赖边向下游传播：任何依赖了重跑任务的后置固定流程自动联动重跑
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const t of prevTasks) {
-        if (rerunIds.has(t.taskId)) continue;
-        if ((t.dependsOnTaskIds || []).some(depId => rerunIds.has(depId))) {
-          rerunIds.add(t.taskId);
-          changed = true;
-        }
-      }
-    }
-
-    const retryTasks = prevTasks.map((t) => {
-      if (!rerunIds.has(t.taskId)) return t;
-      return {
-        ...t,
-        status: t.status === 'waiting_review' ? 'waiting_review' : 'pending',
-        sessionStarted: t.status === 'waiting_review' ? Boolean(t.sessionStarted) : false,
-        completedNodeIds: [],
-        failedNodes: [],
-        error: null,
-      };
-    });
-
-    return {
-      resumed: false,
-      mode: prevRuntime.mode || mode,
-      tasks: retryTasks,
-      runtimeFacts,
-    };
   } else if (mode === 'single-section') {
     const targetId = String(payload?.targetItemId || prevRuntime.target_item_id || '').trim();
     const matched = leaves.find(({ item }) => item.id === targetId);
@@ -529,16 +516,19 @@ async function runContentSchedule({
       };
     }
   }
-  if (!built.resumed) {
-    for (const targetId of scheduledHtmlIds) {
-      if (sections[targetId] && (mode === 'single-section' || sections[targetId].status === 'error')) {
-        sections[targetId] = {
-          ...sections[targetId],
-          status: 'idle',
-          error: undefined,
-          updated_at: nowIso(),
-        };
-      }
+  const pendingHtmlIds = [...new Set(
+    built.tasks
+      .filter(t => t.outputKind === 'section-html' && t.status === 'pending')
+      .flatMap(t => t.targetNodeIds),
+  )];
+  for (const targetId of pendingHtmlIds) {
+    if (sections[targetId] && (mode === 'single-section' || sections[targetId].status === 'error')) {
+      sections[targetId] = {
+        ...sections[targetId],
+        status: 'idle',
+        error: undefined,
+        updated_at: nowIso(),
+      };
     }
   }
 
@@ -567,20 +557,17 @@ async function runContentSchedule({
     updated_at: nowIso(),
   };
 
-  // 初始化商务模版填空与规则页码运行时状态（全文重生全量清理；单节或局部重试仅清理本次待跑商务分类切片，回填重试直接复用已确认值）
+  // 初始化商务模版填空与规则页码运行时状态（全文重生全量清理；未曾启动会话的待跑商务分类清理对应切片；恢复已有会话或回填重试直接复用已存进度）
   const pendingBizCatTasks = runtime.tasks.filter(
     t => t.kind === 'category' && t.outputKind === 'business-template' && t.status === 'pending',
   );
-  const hasBizFlowOrCat = runtime.tasks.some(
-    t => t.outputKind === 'business-template' || t.ruleId === 'flow:business-render',
+  const unstartedPendingBizCatTasks = pendingBizCatTasks.filter(t => !t.sessionStarted);
+  const hasActiveBizFlowOrCat = runtime.tasks.some(
+    t => (t.outputKind === 'business-template' || t.ruleId === 'flow:business-render')
+      && (t.status === 'pending' || t.status === 'waiting_review'),
   );
-  const hasRpTask = runtime.tasks.some(t => t.ruleId === 'rule-page');
-  const hasPendingRpTask = runtime.tasks.some(t => t.ruleId === 'rule-page' && t.status === 'pending');
-
-  const isBizRenderRetry = !regenerate
-    && pendingBizCatTasks.length === 0
-    && runtime.tasks.some(t => t.ruleId === 'flow:business-render' && t.status === 'pending')
-    && runtime.business_fill?.phase === 'rendering';
+  const pendingRpTasks = runtime.tasks.filter(t => t.ruleId === 'rule-page' && t.status === 'pending');
+  const hasUnstartedPendingRpTask = pendingRpTasks.some(t => !t.sessionStarted);
 
   if (regenerate && pendingBizCatTasks.length > 0 && !built.resumed) {
     workspaceStore.resetBusinessTemplateFill();
@@ -594,11 +581,11 @@ async function runContentSchedule({
       error: null,
       updated_at: nowIso(),
     };
-  } else if (!regenerate && pendingBizCatTasks.length > 0 && !built.resumed) {
-    const scopedResetChapterIds = [...new Set(pendingBizCatTasks.flatMap(t => t.targetNodeIds || []))];
+  } else if (!regenerate && unstartedPendingBizCatTasks.length > 0) {
+    const scopedResetChapterIds = [...new Set(unstartedPendingBizCatTasks.flatMap(t => t.targetNodeIds || []))];
     const scopedOwnerRuleIds = mode === 'single-section'
       ? []
-      : [...new Set(pendingBizCatTasks.map(t => t.ruleId).filter(Boolean))];
+      : [...new Set(unstartedPendingBizCatTasks.map(t => t.ruleId).filter(Boolean))];
     await resetScopedBusinessTemplateFill({
       workspaceStore,
       openXmlHelperService,
@@ -613,14 +600,19 @@ async function runContentSchedule({
       error: null,
       updated_at: nowIso(),
     };
-  } else if (hasBizFlowOrCat && (built.resumed || isBizRenderRetry) && runtime.business_fill && runtime.business_fill.phase !== 'completed') {
-    runtime.business_fill = { ...runtime.business_fill, status: 'running', error: null, updated_at: nowIso() };
+  } else if (hasActiveBizFlowOrCat && runtime.business_fill?.phase !== 'completed') {
+    runtime.business_fill = {
+      ...(runtime.business_fill || { phase: 'filling', field_count: 0, filled_count: 0, manual_count: 0, unresolved: [] }),
+      status: 'running',
+      error: null,
+      updated_at: nowIso(),
+    };
   }
 
-  if (hasPendingRpTask && !built.resumed) {
+  if (hasUnstartedPendingRpTask) {
     workspaceStore.resetRulePageTables();
     runtime.rule_page = initialRulePageState();
-  } else if (hasRpTask && built.resumed && runtime.rule_page && runtime.rule_page.phase !== 'completed') {
+  } else if (pendingRpTasks.length > 0 && runtime.rule_page && runtime.rule_page.phase !== 'completed') {
     runtime.rule_page = { ...runtime.rule_page, status: 'running', error: null };
   }
 
@@ -781,6 +773,7 @@ async function runContentSchedule({
   };
 
   const inFlightPromises = new Map();
+  let balanceHaltedError = null;
 
   // 处理任意任务产出的动态事实（如 bid_total_amount）并在事实变动时原子重代入刷新已确认的商务模版 Word！
   async function commitProducedFacts(newFacts = {}) {
@@ -842,26 +835,26 @@ async function runContentSchedule({
         activeAgentSlots += 1;
         task.sessionStarted = true;
       }
+    } else if (reporter.contentStats.workflow_progress?.phase === 'business-filling') {
+      reporter.contentStats.workflow_progress = undefined;
     }
-    reporter.setPhase(resolveCurrentDisplayPhase(runtime.tasks, mode), `${task.label}执行中`);
+    reporter.setPhase(
+      resolveCurrentDisplayPhase(runtime.tasks, mode),
+      fromWaitingReview ? undefined : `${task.label}执行中`,
+    );
     runtime = { ...runtime, updated_at: nowIso() };
     reporter.checkpoint({ status: 'running' }, { contentGenerationRuntime: runtime }, { contentRuntime: runtime });
 
     const promise = Promise.resolve().then(async () => {
       let holdingSlot = !fromWaitingReview && task.executorType === 'agent';
       try {
-        // HTML 后置固定流程自动过滤仅处理本轮实际已有非空 HTML 的成功小节（排除原方案还原与商务确认回填固定流程）
+        // HTML 后置固定流程自动过滤仅处理上游所属分类已完整成功且已有非空 HTML 的小节（防止半成品草稿流入后置审计或转 Word）
         let effectiveTargetIds = [...task.targetNodeIds];
         if (task.kind === 'fixed-flow' && task.ruleId !== 'flow:restore' && task.ruleId !== 'flow:business-render') {
           const blockedNodeIds = new Set();
           for (const catTask of runtime.tasks) {
             if (catTask.kind !== 'category' || catTask.outputKind !== 'section-html' || catTask.status === 'success') continue;
-            if (mode === 'single-section') {
-              for (const id of catTask.targetNodeIds || []) blockedNodeIds.add(id);
-            }
-            for (const failed of catTask.failedNodes || []) {
-              if (failed?.nodeId) blockedNodeIds.add(failed.nodeId);
-            }
+            for (const id of catTask.targetNodeIds || []) blockedNodeIds.add(id);
           }
           for (const id of task.targetNodeIds) {
             if (sections[id]?.status === 'error') blockedNodeIds.add(id);
@@ -1020,6 +1013,10 @@ async function runContentSchedule({
             onRulePageState: handleRulePageState,
             onEnterWaitingReview: async () => {
               task.status = 'waiting_review';
+              if (runtime.tasks.every(t => t.status !== 'running')) {
+                reporter.contentStats.workflow_progress = undefined;
+              }
+              reporter.setPhase(resolveCurrentDisplayPhase(runtime.tasks, mode));
               runtime = { ...runtime, updated_at: nowIso() };
               reporter.checkpoint({ status: 'running' }, { contentGenerationRuntime: runtime }, { contentRuntime: runtime });
             },
@@ -1165,6 +1162,10 @@ async function runContentSchedule({
                 holdingSlot = false;
                 releaseAgentSlot();
               }
+              if (runtime.tasks.every(t => t.status !== 'running')) {
+                reporter.contentStats.workflow_progress = undefined;
+              }
+              reporter.setPhase(resolveCurrentDisplayPhase(runtime.tasks, mode));
               runtime = { ...runtime, updated_at: nowIso() };
               reporter.checkpoint({ status: 'running' }, { contentGenerationRuntime: runtime }, { contentRuntime: runtime });
             },
@@ -1237,18 +1238,49 @@ async function runContentSchedule({
           }
           return;
         }
-        const errMsg = err?.message || String(err);
+        const currentBalanceError = isInsufficientBalanceError(err) ? err : aiService?.getScopeHaltedError?.();
+        if (currentBalanceError) {
+          if (!balanceHaltedError) {
+            balanceHaltedError = currentBalanceError;
+            taskControl?.releaseBusinessFillReview?.(balanceHaltedError);
+            agentService?.rejectPendingQuestions?.(balanceHaltedError);
+            ordinaryAgentService?.rejectPendingQuestions?.(balanceHaltedError);
+            notifyLoop();
+          }
+          if (task.status === 'waiting_review') {
+            if (runtime.business_fill) {
+              runtime.business_fill = { ...runtime.business_fill, status: 'paused' };
+            }
+            return;
+          }
+        }
+        const errMsg = (currentBalanceError || err)?.message || String(err);
         task.status = 'error';
         task.error = errMsg;
         if (task.outputKind === 'section-html') {
+          task.failedNodes = [];
           for (const nodeId of task.targetNodeIds) {
-            task.failedNodes.push({ nodeId, error: errMsg });
-            sections[nodeId] = {
-              ...(sections[nodeId] || { id: nodeId, content: '' }),
-              status: 'error',
-              error: errMsg,
-              updated_at: nowIso(),
-            };
+            const htmlFile = path.join(contentBodyDir, `正文/${encodeURIComponent(nodeId)}.html`);
+            const existingHtml = mode !== 'single-section' && fs.existsSync(htmlFile)
+              ? fs.readFileSync(htmlFile, 'utf8').trim()
+              : '';
+            if (existingHtml) {
+              runtime.section_words[nodeId] = countHtmlWords(existingHtml);
+              sections[nodeId] = {
+                ...(sections[nodeId] || { id: nodeId, content: '' }),
+                status: 'idle',
+                error: undefined,
+                updated_at: nowIso(),
+              };
+            } else {
+              task.failedNodes.push({ nodeId, error: errMsg });
+              sections[nodeId] = {
+                ...(sections[nodeId] || { id: nodeId, content: '' }),
+                status: 'error',
+                error: errMsg,
+                updated_at: nowIso(),
+              };
+            }
           }
         } else if (task.outputKind === 'business-template' || task.ruleId === 'flow:business-render') {
           runtime.business_fill = {
@@ -1299,9 +1331,13 @@ async function runContentSchedule({
       }
     }
 
-    // 主循环推进直至所有任务进入终态（或收到全局暂停信号）
+    // 主循环推进直至所有任务进入终态（或收到全局暂停/欠费熔断信号）
     while (true) {
       if (taskControl?.isPauseRequested?.() || scheduleController.signal.aborted) {
+        break;
+      }
+      if (balanceHaltedError || aiService?.getScopeHaltedError?.()) {
+        balanceHaltedError = balanceHaltedError || aiService.getScopeHaltedError();
         break;
       }
 
@@ -1411,6 +1447,26 @@ async function runContentSchedule({
 
     await Promise.allSettled([...inFlightPromises.values()]);
 
+    balanceHaltedError = balanceHaltedError || aiService?.getScopeHaltedError?.();
+    if (balanceHaltedError) {
+      const balanceMsg = balanceHaltedError.message || 'AI 服务商账户余额不足（HTTP 402），请充值或更换模型后点击继续。';
+      reporter.appendLog(`任务因余额不足已停止派发新任务，在途已完成内容均已保存：${balanceMsg}`);
+      runtime = { ...runtime, updated_at: nowIso() };
+      reporter.checkpoint(
+        { status: 'error', error: balanceMsg, pause_requested: false },
+        {
+          contentGenerationSections: sections,
+          contentGenerationPlans: storedContentPlans,
+          contentGenerationRuntime: runtime,
+        },
+        { contentRuntime: runtime },
+      );
+      const finalErr = new Error(balanceMsg);
+      finalErr.code = balanceHaltedError.code || 'AI_BALANCE_INSUFFICIENT';
+      finalErr.diagnosed = true;
+      throw finalErr;
+    }
+
     // 结算整轮任务终态：规则和页码失败不阻断正文成功（维持既有产品约定），其余任务失败或 skipped_missing_fact 记为 error 供局部重试
     const blockingFailedTasks = runtime.tasks.filter(
       t => (t.status === 'error' || t.status === 'skipped_missing_fact') && t.ruleId !== 'rule-page',
@@ -1461,6 +1517,7 @@ module.exports = {
   CONTENT_GENERATION_PAUSED,
   isPauseError,
   resolveMaxConcurrentAgents,
+  resolveCurrentDisplayPhase,
   buildExecutionPlan,
   runContentSchedule,
 };

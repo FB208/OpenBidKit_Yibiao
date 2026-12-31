@@ -4,6 +4,8 @@ const { NATIVE_AGENT_TOOLS } = require('./agent/agentToolEnvironment.cjs');
 const path = require('node:path');
 const { load } = require('cheerio');
 const { PREFIX_WARMUP_SETTLE_MS } = require('../utils/promptPrefixCache.cjs');
+const { AI_QUEUE_SCOPE_PAUSED } = require('../utils/aiRequestQueue.cjs');
+const { isInsufficientBalanceError } = require('../utils/aiHttpError.cjs');
 const { LIST_DIR, LIST_FILES, compactResults } = require('./contentGenerationTaskFiles.cjs');
 
 // 提交校验发现的小节问题由主 Agent 直接修改或经该工具并发修复。
@@ -167,6 +169,7 @@ async function editContentSections({ jobs, targets, workspaceDir, contentBodyDir
     ? '优先使用已提供的正文和规范直接修改，通常无需重复读取。需要核对最新内容、定位编辑位置或补充上下文时，可使用 grep、read 或 bash；修改后以最新文件为准。'
     : '阅读受限 HTML 规范，并根据本次任务读取目标正文；需要全文自查时分段覆盖，需要局部修改时先定位再读取相关上下文。优先使用 edit 保存修改，必要时可使用其他可用工具辅助处理。';
 
+  let balanceError = null;
   // 运行单个小节编辑子会话并在交付后检查结构与图片基线。
   const runSectionJob = async (job) => {
     const section = targets.get(job.section_id);
@@ -200,6 +203,7 @@ async function editContentSections({ jobs, targets, workspaceDir, contentBodyDir
       onResult(result);
       return result;
     } catch (error) {
+      if (isInsufficientBalanceError(error) && !balanceError) balanceError = error;
       report([{ id: section.id, status: combinedSignal.aborted ? 'cancelled' : 'error' }]);
       return { section_id: section.id, status: 'error', error: error.message };
     }
@@ -230,6 +234,9 @@ async function editContentSections({ jobs, targets, workspaceDir, contentBodyDir
         await delay(PREFIX_WARMUP_SETTLE_MS, undefined, { signal: combinedSignal });
       } catch (error) {
         combinedSignal.throwIfAborted();
+        if (error?.code === AI_QUEUE_SCOPE_PAUSED || isInsufficientBalanceError(error)) {
+          throw error;
+        }
         onActivity?.({ message: `${title}公共材料缓存预热失败，直接继续：${error.message}` });
       }
     }
@@ -245,7 +252,7 @@ async function editContentSections({ jobs, targets, workspaceDir, contentBodyDir
       restored.push(file);
     }
     if (restored.length) onActivity?.({ message: `${title}：已还原 ${restored.length} 个本批以外被改动的小节` });
-    return { results, restored };
+    return { results, restored, balanceError };
   } finally {
     activity.pending -= 1;
     for (const id of ids) activity.editing.delete(id);
@@ -265,7 +272,7 @@ function formatSectionIssues(issues) {
 // 按小节并发修复提交校验发现的问题；派发前按最新文件复查，已修好的小节跳过。
 // checkSection 返回小节当前问题，fixable=false 的问题（正文或图片文件缺失等）子任务无法处理，留给主 Agent。
 // preserveDataTables 指定本批的表格保留要求；子任务只检查产物可用性，质量目标由父阶段验收。
-function createSubmissionFixTool({ agentService, signal, activity, onActivity, inspectSection, readTargets, checkSection, expectedImages, structureRule, preserveDataTables = () => true, contentBodyDir, globalFactsRequirements }, { Type, workspaceDir }) {
+function createSubmissionFixTool({ agentService, aiService, signal, activity, onActivity, inspectSection, readTargets, checkSection, expectedImages, structureRule, preserveDataTables = () => true, contentBodyDir, globalFactsRequirements, failTask = () => {} }, { Type, workspaceDir }) {
   const bodyDir = contentBodyDir || workspaceDir;
   return {
     name: SUBMISSION_FIX_TOOL, label: '并发修复提交问题', executionMode: 'sequential',
@@ -286,10 +293,15 @@ function createSubmissionFixTool({ agentService, signal, activity, onActivity, i
         else if (manual.length) settled.set(id, { section_id: id, status: 'error', error: `子任务无法处理，请直接修复：${manual.map(item => item.message).join('；')}` });
         else jobs.push({ section_id: id, instructions: `修复程序提交校验发现的以下问题，只改与问题相关的内容：\n${formatSectionIssues(issues)}` });
       }
-      const { results: edited, restored } = jobs.length ? await editContentSections({ jobs, targets, workspaceDir, contentBodyDir: bodyDir, globalFactsRequirements, agentService, signal, toolSignal, activity, inspectSection, onActivity,
+      const { results: edited, restored, balanceError } = jobs.length ? await editContentSections({ jobs, targets, workspaceDir, contentBodyDir: bodyDir, globalFactsRequirements, agentService, signal, toolSignal, activity, inspectSection, onActivity,
         title: '提交问题修复', preloadInput: true, expectedImages, preserveDataTables: preserveDataTables(),
         instructions: `只修复本次列出的问题，不改写其他正文。${structureRule}`,
-      }) : { results: [], restored: [] };
+      }) : { results: [], restored: [], balanceError: null };
+      const finalBalanceError = balanceError || aiService?.getScopeHaltedError?.();
+      if (finalBalanceError) {
+        failTask(finalBalanceError);
+        throw finalBalanceError;
+      }
       const byId = new Map(edited.map(item => [item.section_id, item]));
       const results = ids.map(id => settled.get(id) || byId.get(id));
       return { content: [{ type: 'text', text: JSON.stringify(batchResponse(results, restored)) }], details: { results, restored } };

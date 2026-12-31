@@ -299,9 +299,11 @@ function createAgentService({ app, configStore, aiService, autoConfirmationServi
     emitStatus();
   }
 
-  function rejectPendingQuestions(error) {
+  function rejectPendingQuestions(error, scopeId = '') {
+    const normalizedScopeId = safeText(scopeId);
     const entries = [...pendingQuestions.values()];
     for (const entry of entries) {
+      if (normalizedScopeId && entry.queueScopeId !== normalizedScopeId) continue;
       clearPendingQuestion(entry);
       entry.reject(error);
     }
@@ -335,6 +337,7 @@ function createAgentService({ app, configStore, aiService, autoConfirmationServi
     return new Promise((resolve, reject) => {
       const entry = {
         question,
+        queueScopeId: safeText(request.queue_scope_id || request.queueScopeId),
         resolve,
         reject,
         signal,
@@ -802,6 +805,10 @@ function createAgentService({ app, configStore, aiService, autoConfirmationServi
         });
       },
       getStatus,
+      // 释放当前队列作用域下所有挂起等待用户点选的 Agent 提问（如兄弟分支触发 402 欠费排空时）。
+      rejectPendingQuestions: (error) => {
+        if (queueScopeId) rejectPendingQuestions(error, queueScopeId);
+      },
       hasPersistentTaskSession,
       loadPersistentTask,
       updatePersistentTask,

@@ -6,6 +6,7 @@ const cheerio = require('cheerio');
 const { SUBMISSION_FIX_TOOL, editContentSections, batchResponse } = require('./contentGenerationEditTools.cjs');
 const { TASK_FILE_WRITING, LIST_DIR, LIST_FILES, taskFilePath, readTaskFile, writeListFile, readListFile } = require('./contentGenerationTaskFiles.cjs');
 const { warmPromptPrefix, sharedPrefixMessages } = require('../utils/promptPrefixCache.cjs');
+const { isInsufficientBalanceError } = require('../utils/aiHttpError.cjs');
 const { AI_QUEUE_SCOPE_PAUSED } = require('../utils/aiRequestQueue.cjs');
 const { AI_UPSTREAM_UNAVAILABLE, createAiBatchGuard, isBatchCancelled } = require('../utils/aiBatchGuard.cjs');
 const { loadPiModules } = require('./pi/piSessionFactory.cjs');
@@ -470,6 +471,8 @@ async function checkLedgerSections({ aiService, workspaceDir, contentBodyDir = w
   }));
   signal.throwIfAborted();
   if (guard.error) throw guard.error;
+  const balanceFailed = results.find(item => item.status === 'rejected' && isInsufficientBalanceError(item.reason));
+  if (balanceFailed) throw balanceFailed.reason;
   const paused = results.find(item => item.status === 'rejected' && item.reason?.code === AI_QUEUE_SCOPE_PAUSED);
   if (paused) throw paused.reason;
 }
@@ -659,7 +662,7 @@ function createContentGenerationConsistencyTools({ agentService, aiService, sign
           await checkLedgerSections({ aiService, workspaceDir, contentBodyDir: bodyDir, ledger, pending, total: sections.length, signal: AbortSignal.any([signal, toolSignal].filter(Boolean)), onActivity });
         }
       } catch (error) {
-        if (error?.code === AI_UPSTREAM_UNAVAILABLE) failTask(error);
+        if (error?.code === AI_UPSTREAM_UNAVAILABLE || isInsufficientBalanceError(error)) failTask(error);
         throw error;
       } finally {
         await writeLedgerArtifacts(workspaceDir, sections, ledger, bodyDir);
@@ -707,7 +710,7 @@ function createContentGenerationConsistencyTools({ agentService, aiService, sign
       // 先登记待完成项，取消或中断恢复后仍需处理；并发批次只增删本批小节，基于最新状态更新。
       const registered = consistency.get();
       consistency.save({ ...registered, failed_sections: [...new Set([...(registered.failed_sections || []), ...ids])] });
-      const { results: edited, restored } = jobs.length ? await editContentSections({ jobs, targets, workspaceDir, contentBodyDir: bodyDir, agentService, signal, toolSignal, activity, inspectSection, expectedImages,
+      const { results: edited, restored, balanceError } = jobs.length ? await editContentSections({ jobs, targets, workspaceDir, contentBodyDir: bodyDir, agentService, signal, toolSignal, activity, inspectSection, expectedImages,
         onActivity: (event) => {
           // 保留原有业务进度和日志更新。
           onActivity?.(event);
@@ -727,7 +730,7 @@ function createContentGenerationConsistencyTools({ agentService, aiService, sign
           }
         },
         title: '一致性修复', preloadInput: true, instructions: `${REPAIR_INSTRUCTIONS}${rules ? `\n本批统一修复规则（适用于本批每个小节，按语义判断本节全文中的相关表述）：\n${rules}` : ''}`,
-      }) : { results: [], restored: [] };
+      }) : { results: [], restored: [], balanceError: null };
       // 子任务已完成、仅产物检查未通过的小节文字修改已写入，不计入一致性修复失败；图片块和结构问题由提交校验统一退回。
       const succeeded = new Set(edited.filter(item => item.status === 'success' || item.issues?.length).map(item => item.section_id));
       const latest = consistency.get();
@@ -739,6 +742,11 @@ function createContentGenerationConsistencyTools({ agentService, aiService, sign
       const results = order.map(id => byId.get(id) || { section_id: id, status: 'error', error: skipped.get(id) });
       // 改动对比随修复小节数增长，按小节累积写入程序清单；模型只接收本批统计和未成功项。
       const file = writeListFile(workspaceDir, 'repair', mergeRepairResults(readListFile(workspaceDir, 'repair'), results));
+      const finalBalanceError = balanceError || aiService?.getScopeHaltedError?.();
+      if (finalBalanceError) {
+        failTask(finalBalanceError);
+        throw finalBalanceError;
+      }
       return { content: [{ type: 'text', text: JSON.stringify(batchResponse(results, restored, { detail_file: file })) }], details: { results, restored } };
     },
   }, {

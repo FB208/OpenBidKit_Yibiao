@@ -22,10 +22,11 @@ function createAiRequestQueue(options = {}) {
   let activeCount = 0;
   const queue = [];
   const retryingJobs = new Set();
-  const pausedScopes = new Set();
+  const haltedScopes = new Map();
   const getLimit = typeof options.getLimit === 'function'
     ? options.getLimit
     : () => options.limit || 10;
+  const onJobError = typeof options.onJobError === 'function' ? options.onJobError : null;
   const fallbackLimit = normalizeLimit(options.defaultLimit, 10);
   let cachedLimit = 0;
   let cachedLimitAt = 0;
@@ -42,12 +43,14 @@ function createAiRequestQueue(options = {}) {
     return cachedLimit;
   }
 
+  // 若任务所属作用域已暂停或欠费熔断，直接以记录的原因拒绝未发出请求。
   function rejectIfPaused(job) {
-    if (!job.scopeId || !pausedScopes.has(job.scopeId)) {
+    const reasonError = job.scopeId ? haltedScopes.get(job.scopeId) : null;
+    if (!reasonError) {
       return false;
     }
 
-    settleJob(job, 'reject', createQueueScopePausedError());
+    settleJob(job, 'reject', reasonError);
     return true;
   }
 
@@ -143,6 +146,8 @@ function createAiRequestQueue(options = {}) {
         job.attempts += 1;
         scheduleRetry(job);
       } else {
+        // 在 finally 触发 pump() 出队下一批任务前同步通知错误钩子，确保 402 熔断能零延迟清退同作用域排队请求。
+        onJobError?.(job, error);
         settleJob(job, 'reject', error);
       }
     } finally {
@@ -184,13 +189,14 @@ function createAiRequestQueue(options = {}) {
     });
   }
 
-  function pauseScope(scopeId) {
+  // 锁定指定作用域：保持在途请求继续运行，立即清退排队中与等待重试的请求并拦截后续入队。
+  function haltScope(scopeId, reasonError = createQueueScopePausedError()) {
     const normalizedScopeId = String(scopeId || '').trim();
     if (!normalizedScopeId) {
       return 0;
     }
 
-    pausedScopes.add(normalizedScopeId);
+    haltedScopes.set(normalizedScopeId, reasonError);
     let discarded = 0;
     for (let index = queue.length - 1; index >= 0; index -= 1) {
       const job = queue[index];
@@ -199,7 +205,7 @@ function createAiRequestQueue(options = {}) {
       }
 
       queue.splice(index, 1);
-      settleJob(job, 'reject', createQueueScopePausedError());
+      settleJob(job, 'reject', reasonError);
       discarded += 1;
     }
 
@@ -213,17 +219,28 @@ function createAiRequestQueue(options = {}) {
         clearTimeout(job.retryTimer);
         job.retryTimer = null;
       }
-      settleJob(job, 'reject', createQueueScopePausedError());
+      settleJob(job, 'reject', reasonError);
       discarded += 1;
     }
 
     return discarded;
   }
 
+  // 以用户暂停原因锁定指定作用域。
+  function pauseScope(scopeId) {
+    return haltScope(scopeId, createQueueScopePausedError());
+  }
+
+  // 查询指定作用域当前的暂停或熔断错误。
+  function getScopeError(scopeId) {
+    const normalizedScopeId = String(scopeId || '').trim();
+    return normalizedScopeId ? (haltedScopes.get(normalizedScopeId) || null) : null;
+  }
+
   function resumeScope(scopeId) {
     const normalizedScopeId = String(scopeId || '').trim();
     if (normalizedScopeId) {
-      pausedScopes.delete(normalizedScopeId);
+      haltedScopes.delete(normalizedScopeId);
     }
   }
 
@@ -233,12 +250,14 @@ function createAiRequestQueue(options = {}) {
       queued: queue.length,
       retrying: retryingJobs.size,
       limit: currentLimit(),
-      pausedScopes: [...pausedScopes],
+      pausedScopes: [...haltedScopes.keys()],
     };
   }
 
   return {
     enqueue,
+    getScopeError,
+    haltScope,
     pauseScope,
     resumeScope,
     getStatus,

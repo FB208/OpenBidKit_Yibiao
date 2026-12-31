@@ -1907,11 +1907,15 @@ async function runRejectionCheckTask({ aiService, workspaceStore, updateTask, ch
 
   const results = await Promise.all(tasks);
   const failed = results.filter((item) => item.status === 'error');
+  const balanceError = aiService?.getScopeHaltedError?.();
+  const errorMessage = failed.length
+    ? (balanceError?.message || `${failed.length} 个检查任务失败`)
+    : undefined;
   updateCheckWorkspace(updateTask, checkpointTask, {
     status: failed.length ? 'error' : 'success',
     progress: 100,
-    logs: failed.length ? [`检查完成，${failed.length} 个任务失败。`] : ['检查完成。'],
-    error: failed.length ? `${failed.length} 个检查任务失败` : undefined,
+    logs: failed.length ? [balanceError?.message || `检查完成，${failed.length} 个任务失败。`] : ['检查完成。'],
+    error: errorMessage,
   }, {}, true);
   developerLogger.write('rejection.check.completed', {
     status: failed.length ? 'error' : 'success',

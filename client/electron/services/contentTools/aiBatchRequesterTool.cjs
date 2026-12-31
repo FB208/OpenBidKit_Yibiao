@@ -5,6 +5,7 @@ const { pathToFileURL } = require('node:url');
 const { extractAiSource } = require('../../utils/aiSourceExtraction.cjs');
 const { assertHtmlStructure, closeOpenTemplates } = require('../../utils/htmlStructure.cjs');
 const { warmPromptPrefix, sharedPrefixMessages } = require('../../utils/promptPrefixCache.cjs');
+const { isInsufficientBalanceError } = require('../../utils/aiHttpError.cjs');
 const { createAiBatchGuard, isBatchCancelled } = require('../../utils/aiBatchGuard.cjs');
 const { countReadableWords } = require('../../utils/wordCount.cjs');
 const { TASK_FILE_WRITING, taskFilePath, readTaskFile, compactResults } = require('../contentGenerationTaskFiles.cjs');
@@ -562,6 +563,7 @@ function createGenerateSectionsTool({
       const sharedInput = `项目概述：\n${overview}\n\n全局事实设定（完整内容）：\n${facts}\n\n受限 HTML 模板：\n${template}\n\n所选模板配置：\n${config}`;
 
       const guard = createAiBatchGuard({ signal: combinedSignal });
+      let balanceError = null;
       try {
         if (pending.length > 1) {
           await warmPromptPrefix({
@@ -605,6 +607,7 @@ function createGenerateSectionsTool({
             onUpdate?.({ content: [{ type: 'text', text: `已保存 ${section.file}（${savedIds.size}/${targets.size}）` }], details: result });
             return result;
           } catch (error) {
+            if (isInsufficientBalanceError(error) && !balanceError) balanceError = error;
             const cancelled = isBatchCancelled(error, guard.signal);
             if (!cancelled) guard.failure(error);
             onActivity?.({ progress: { step: 'writing', label: '正在生成小节正文', unit: '节', items: [{ id: section.id, status: cancelled ? 'cancelled' : 'error' }] } });
@@ -617,6 +620,11 @@ function createGenerateSectionsTool({
           }
         }))).map(result => [result.section_id, result]));
         combinedSignal.throwIfAborted();
+        const finalBalanceError = balanceError || aiService?.getScopeHaltedError?.();
+        if (finalBalanceError) {
+          failTask(finalBalanceError);
+          throw finalBalanceError;
+        }
         if (guard.error) {
           failTask(guard.error);
           throw guard.error;

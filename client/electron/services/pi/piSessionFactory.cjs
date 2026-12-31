@@ -23,6 +23,7 @@ const {
 } = require('./piSummaryControl.cjs');
 
 const { NATIVE_AGENT_TOOLS } = require('../agent/agentToolEnvironment.cjs');
+const { isInsufficientBalanceError } = require('../../utils/aiHttpError.cjs');
 const { createPiParallelSearchTools } = require('./piParallelSearchTools.cjs');
 const { shouldSkipDiagnosis } = require('./piStallDiagnosis.cjs');
 // 业务工具连续失败诊断阈值：相同报错连续 3 次判定卡死；每次报错不同时允许推进修复，累计 6 次仍未成功再介入诊断。
@@ -75,8 +76,8 @@ function wrapBusinessToolWithDiagnosis(tool, onBusinessToolFailure) {
         return result;
       } catch (error) {
         if (signal?.aborted) throw error;
-        // 本机环境占用（如文件被 Word/WPS 锁定）等短路错误无法靠重调解决，直接通知外层终止当前步骤。
-        if (error?.code === 'OPENXML_ENVIRONMENT' || error?.code === 'BID_TEMPLATE_IN_USE') {
+        // 本机环境占用（如文件被 Word/WPS 锁定）或 HTTP 402 余额不足等短路错误无法靠重调解决，直接通知外层终止当前步骤。
+        if (error?.code === 'OPENXML_ENVIRONMENT' || error?.code === 'BID_TEMPLATE_IN_USE' || isInsufficientBalanceError(error)) {
           await onBusinessToolFailure({
             toolName: tool.name,
             params,

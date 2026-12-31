@@ -40,10 +40,11 @@ function validateContentPreflight({
     }
   }
 
-  // 3. 暂停恢复状态校验
+  // 3. 断点续跑状态校验（支持从已暂停或失败中断状态继续未完成任务）
   if (resume) {
-    if (plan?.contentGenerationTask?.status !== 'paused' || !Array.isArray(runtime.tasks) || !runtime.tasks.length) {
-      throw new Error('没有可继续的已暂停正文生成任务');
+    const taskStatus = plan?.contentGenerationTask?.status;
+    if ((taskStatus !== 'paused' && taskStatus !== 'error') || !Array.isArray(runtime.tasks) || !runtime.tasks.length) {
+      throw new Error('没有可继续的正文生成任务');
     }
   }
 

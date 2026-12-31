@@ -18,6 +18,7 @@ const STRUCTURE_RULE = '除 img 等空元素外，每个元素都写出对应的
 function createAgentTools(sessionContext, piToolContext) {
   const {
     agentService,
+    aiService,
     signal,
     activity = { pending: 0 },
     onActivity,
@@ -28,11 +29,13 @@ function createAgentTools(sessionContext, piToolContext) {
     expectedImages,
     preserveDataTables = () => true,
     globalFactsRequirements,
+    failTask = () => {},
     recordInvocation,
   } = sessionContext;
 
   const rawTool = createSubmissionFixTool({
     agentService,
+    aiService,
     signal,
     activity,
     onActivity,
@@ -44,6 +47,7 @@ function createAgentTools(sessionContext, piToolContext) {
     expectedImages,
     structureRule: STRUCTURE_RULE,
     preserveDataTables,
+    failTask,
   }, piToolContext);
 
   return [{

@@ -519,6 +519,17 @@ function ContentEditPage({
   const businessOnly = !leaves.length && bidTemplateExists;
   const businessFillPending = bidTemplateExists && businessFill?.phase !== 'completed';
   const retryingBusinessFill = taskFailed && (businessFill?.status === 'error' || businessFill?.status === 'skipped_missing_fact');
+  const canContinueFailedTask = taskFailed && (
+    Boolean(contentGenerationRuntime?.tasks?.some((item) => item.status !== 'success'))
+    || retryingWordConversion
+    || retryingConsistency
+    || retryingSectionModification
+    || retryingBodyGeneration
+    || retryingTableCleanup
+    || retryingLayoutCheck
+    || retryingBusinessFill
+    || retryingPlannedTasks
+  );
   const businessCompleted = businessOnly && task?.status === 'success' && businessFill?.phase === 'completed';
   const businessFillSummary = businessFill?.phase === 'completed'
     ? `已填 ${businessFill.filled_count} 项，人工 ${businessFill.manual_count} 项，无法确定 ${businessFill.unresolved.length} 项`
@@ -697,6 +708,25 @@ function ContentEditPage({
     }
   };
 
+  // 确认模式下点击“稍后处理”时，立即按当前 AI 填写结果回填初版商务 Word 收尾，不挂起后台任务。
+  const deferBusinessReview = async () => {
+    if (businessReviewMode !== 'confirm') {
+      setBusinessReviewMode(null);
+      return;
+    }
+    if (!task?.task_id) return;
+    try {
+      setBusinessReviewSaving(true);
+      await window.yibiao.tasks.confirmBusinessFillReview({ taskId: task.task_id, values: null });
+      setBusinessReviewMode(null);
+      showToast('已先按当前结果回填商务模版，可随时点击“编辑提取结果”继续核对修改', 'info');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '确认商务模版字段值失败', 'error');
+    } finally {
+      setBusinessReviewSaving(false);
+    }
+  };
+
   // 用户修改字段值时停止当前弹窗的自动确认计时。
   const suppressBusinessReviewAutoConfirmation = () => {
     if (!task?.task_id) return;
@@ -710,21 +740,19 @@ function ContentEditPage({
       : paused
         ? '继续'
         : retryingSectionModification
-          ? '重试小节修改'
-        : retryingBodyGeneration
-          ? '重试正文生成'
+          ? '继续小节修改'
         : retryingConsistency
           ? '继续一致性审计'
         : retryingWordConversion
-          ? '重试 Word 转换'
+          ? '继续 Word 转换'
         : retryingTableCleanup
-          ? '重试去表格'
+          ? '继续去表格'
         : retryingLayoutCheck
-          ? '重试格式自检'
-        : retryingBusinessFill
-          ? '重试商务模版填写'
-        : retryingPlannedTasks
-          ? '重试失败任务'
+          ? '继续格式自检'
+        : retryingBusinessFill && businessOnly
+          ? '继续填写商务模版'
+        : canContinueFailedTask
+          ? (businessOnly ? '继续填写商务模版' : '继续生成')
         : businessOnly
           ? businessFill?.phase === 'completed' || documentAdjustmentEnabled ? '重新填写商务模版' : '填写商务模版'
           // 启用 AI 调整后只能全文重新生成（同时退出 AI 调整），小节补写和修改通过 AI 调整完成。
@@ -839,21 +867,21 @@ function ContentEditPage({
     }
   };
 
-  // 失败重试续接原正文会话及后处理阶段，转换失败则只续转 Word。
+  // 失败续跑统一续接未完成的正文会话及后处理阶段，已落盘产物与健康会话均保留。
   const retryFailedSections = async () => {
-    if (taskBlocksGeneration || (!retryingWordConversion && !retryingConsistency && !retryingSectionModification && !retryingBodyGeneration && !retryingTableCleanup && !retryingLayoutCheck && !retryingBusinessFill && !retryingPlannedTasks)) return;
+    if (taskBlocksGeneration || !canContinueFailedTask) return;
     try {
       await window.yibiao?.tasks.startContentGeneration({ retryFailedSections: true });
       trackConfigUsage({ content_generation_action: 'retry_failed_sections' });
       showToast(retryingBusinessFill && !retryingWordConversion && !retryingConsistency && !retryingSectionModification && !retryingBodyGeneration && !retryingTableCleanup && !retryingLayoutCheck
         ? '商务模版填写已从原会话继续'
-        : retryingLayoutCheck ? '格式自检已从原进度继续' : retryingTableCleanup ? '去表格已从原会话继续' : retryingSectionModification ? '小节修改已从原会话继续' : retryingBodyGeneration ? '正文生成已从原会话继续' : retryingConsistency ? '一致性审计已从原会话继续' : retryingWordConversion ? 'Word 转换重试已在后台启动' : '失败小节重试任务已在后台启动', 'success');
+        : retryingLayoutCheck ? '格式自检已从原进度继续' : retryingTableCleanup ? '去表格已从原会话继续' : retryingSectionModification ? '小节修改已从原会话继续' : retryingConsistency ? '一致性审计已从原会话继续' : retryingWordConversion ? 'Word 转换已在后台继续' : '正文生成已从断点继续', 'success');
     } catch (error) {
-      showToast(error instanceof Error ? error.message : '启动失败小节重试失败', 'error');
+      showToast(error instanceof Error ? error.message : '继续正文生成失败', 'error');
     }
   };
 
-  // 暂停继续与失败重试按当前阶段处理，避免修复失败误入重新生成。
+  // 暂停继续与失败续跑按当前阶段统一从断点恢复，避免中断后误入全量重新生成。
   const handleGenerationButtonClick = () => {
     if (running) {
       void pauseGeneration();
@@ -863,7 +891,7 @@ function ContentEditPage({
       void resumeGeneration();
       return;
     }
-    if (retryingWordConversion || retryingConsistency || retryingSectionModification || retryingBodyGeneration || retryingTableCleanup || retryingLayoutCheck || retryingBusinessFill || retryingPlannedTasks) {
+    if (canContinueFailedTask) {
       void retryFailedSections();
       return;
     }
@@ -1463,7 +1491,7 @@ function ContentEditPage({
         review={businessReview}
         autoAnswerAt={businessFill?.auto_answer_at}
         saving={businessReviewSaving}
-        onDismiss={() => setBusinessReviewMode(null)}
+        onDismiss={() => { void deferBusinessReview(); }}
         onInteraction={businessReviewMode === 'confirm' ? suppressBusinessReviewAutoConfirmation : undefined}
         onConfirm={(submission) => { void (businessReviewMode === 'edit' ? saveBusinessReviewEdit(submission) : confirmBusinessReview(submission)); }}
       />

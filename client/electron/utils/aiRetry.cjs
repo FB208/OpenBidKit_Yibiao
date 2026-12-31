@@ -96,6 +96,7 @@ function markAiRequestError(error, options = {}) {
   return target;
 }
 
+// 复制 AI 请求错误元数据与欠费错误状态标记。
 function copyAiRequestErrorMeta(source, target) {
   if (!source || !target) {
     return target;
@@ -109,6 +110,16 @@ function copyAiRequestErrorMeta(source, target) {
     target.aiRequestRetryable = Boolean(source.aiRequestRetryable);
   }
 
+  if (source.code === 'AI_BALANCE_INSUFFICIENT') {
+    target.code = source.code;
+  }
+
+  const status = getErrorStatus(source);
+  if (status && !target.status && !target.statusCode) {
+    target.status = status;
+    target.statusCode = status;
+  }
+
   if (source.cause && !target.cause) {
     target.cause = source.cause;
   }
@@ -116,8 +127,9 @@ function copyAiRequestErrorMeta(source, target) {
   return target;
 }
 
+// 判断 AI 请求错误是否允许自动重试；队列暂停与余额不足不重试。
 function isRetryableAiRequestError(error) {
-  if (!error || error?.code === 'AI_QUEUE_SCOPE_PAUSED') {
+  if (!error || error?.code === 'AI_QUEUE_SCOPE_PAUSED' || error?.code === 'AI_BALANCE_INSUFFICIENT') {
     return false;
   }
 
@@ -216,6 +228,7 @@ module.exports = {
   AI_REQUEST_MAX_ATTEMPTS,
   copyAiRequestErrorMeta,
   getAiRetryDelayMs,
+  getErrorStatus,
   isRetryableAiRequestError,
   isRetryableHttpStatus,
   markAiRequestError,

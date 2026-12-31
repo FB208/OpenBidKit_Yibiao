@@ -6,7 +6,7 @@ const { nativeImage } = require('electron');
 const { getGeneratedImagesDir } = require('../utils/paths.cjs');
 const { compressGeneratedImage } = require('../utils/imageCompression.cjs');
 const { createDeveloperLogger } = require('../utils/developerLog.cjs');
-const { createAiRequestQueue } = require('../utils/aiRequestQueue.cjs');
+const { AI_QUEUE_SCOPE_PAUSED, createAiRequestQueue } = require('../utils/aiRequestQueue.cjs');
 const { bindAiRequestActivity, notifyAiResponse, withAiResponseActivity } = require('../utils/aiRequestActivity.cjs');
 const { fetchWithRedirect } = require('../utils/fetchWithRedirect.cjs');
 const {
@@ -14,6 +14,7 @@ const {
   createAiHttpErrorFromResponse,
   emitAiHttpErrorToWindows,
   isAiHttpErrorHtmlPayload,
+  isInsufficientBalanceError,
 } = require('../utils/aiHttpError.cjs');
 const {
   copyAiRequestErrorMeta,
@@ -731,12 +732,16 @@ function saveGeneratedImage(app, image) {
   };
 }
 
+// 校验 HTTP 响应状态，失败时按服务商来源构造标准 AI HTTP 错误。
 async function ensureOk(response, fallbackMessage, options = {}) {
   if (response.ok) {
     return;
   }
 
-  throw await createAiHttpErrorFromResponse(response, fallbackMessage, { source: options.source || 'ai-service' });
+  throw await createAiHttpErrorFromResponse(response, fallbackMessage, {
+    source: options.source || 'ai-service',
+    official: options.official === true,
+  });
 }
 
 // 发送兼容接口生图请求，并标记官方 HTTP 错误以复用余额不足跳转。
@@ -770,7 +775,10 @@ async function fetchOpenAICompatibleImageResponse(baseUrl, apiKey, requestBody, 
     const retryBody = { ...requestBody };
     delete retryBody.response_format;
     const retryResponse = await sendRequest(retryBody);
-    await ensureOk(retryResponse, fallbackMessage, { source: options.source || 'openai-compatible-image-model' });
+    await ensureOk(retryResponse, fallbackMessage, {
+      source: options.source || 'openai-compatible-image-model',
+      official: options.provider === 'official',
+    });
     return retryResponse;
   }
 
@@ -1055,7 +1063,8 @@ async function repairJsonResponse(app, config, invalidContent, issues, responseF
   });
 }
 
-async function parseOrRepairJsonResponseWithConfig(app, config, request, content) {
+// 解析或修复已有 JSON 文本；若队列已暂停或欠费熔断则禁止发起修复请求并原样透传错误。
+async function parseOrRepairJsonResponseWithConfig(app, config, request, content, getScopeError) {
   const responseFormat = request.response_format || { type: 'json_object' };
   const progressLabel = request.progressLabel || 'JSON结果';
   const failureMessage = request.failureMessage || '模型返回的 JSON 数据格式无效';
@@ -1065,6 +1074,8 @@ async function parseOrRepairJsonResponseWithConfig(app, config, request, content
   try {
     return normalizeJsonPayload(request, parseJsonContent(content));
   } catch (error) {
+    const halted = getScopeError?.();
+    if (halted) throw halted;
     const issues = formatJsonIssues(error);
     try {
       const repairedContent = await repairJsonResponse(
@@ -1082,6 +1093,9 @@ async function parseOrRepairJsonResponseWithConfig(app, config, request, content
       );
       return normalizeJsonPayload(request, parseJsonContent(repairedContent));
     } catch (repairError) {
+      if (isInsufficientBalanceError(repairError) || repairError?.code === AI_QUEUE_SCOPE_PAUSED) {
+        throw repairError;
+      }
       throw jsonFailureError(failureMessage, repairError);
     }
   }
@@ -1093,7 +1107,8 @@ function jsonFailureError(failureMessage, cause) {
   return copyAiRequestErrorMeta(cause, new Error(reason ? `${failureMessage}：${reason}` : failureMessage));
 }
 
-async function collectJsonResponseWithConfig(app, config, request) {
+// 请求并自动修复 JSON 结果；遇到队列暂停或欠费熔断时立即停止内部重试并原样抛出。
+async function collectJsonResponseWithConfig(app, config, request, getScopeError) {
   const preparedMessages = await prepareMultimodalMessages(config, request.messages);
   const maxRetries = request.max_retries ?? 2;
   const totalAttempts = maxRetries + 1;
@@ -1105,6 +1120,10 @@ async function collectJsonResponseWithConfig(app, config, request) {
   let lastError = null;
 
   for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
+    if (attempt > 0) {
+      const halted = getScopeError?.();
+      if (halted) throw halted;
+    }
     const content = await chatWithConfig(app, config, {
       messages: preparedMessages,
       response_format: responseFormat,
@@ -1118,6 +1137,8 @@ async function collectJsonResponseWithConfig(app, config, request) {
       const parsed = parseJsonContent(content);
       return normalizeJsonPayload(request, parsed);
     } catch (error) {
+      const halted = getScopeError?.();
+      if (halted) throw halted;
       lastError = error;
       const issues = formatJsonIssues(error);
 
@@ -1138,6 +1159,9 @@ async function collectJsonResponseWithConfig(app, config, request) {
         const repairedParsed = parseJsonContent(repairedContent);
         return normalizeJsonPayload(request, repairedParsed);
       } catch (repairError) {
+        if (isInsufficientBalanceError(repairError) || repairError?.code === AI_QUEUE_SCOPE_PAUSED) {
+          throw repairError;
+        }
         lastError = repairError;
 
         if (attempt === maxRetries) {
@@ -1839,7 +1863,6 @@ async function chatWithConfig(app, config, request) {
     copyRawAiErrorResponse(error, wrappedError);
     copyAiRequestErrorMeta(error, wrappedError);
     markAiRequestError(wrappedError, { retryable: false });
-    emitAiHttpErrorToWindows(wrappedError);
     throw wrappedError;
   }
 }
@@ -2228,7 +2251,6 @@ async function generateOpenAICompatibleImage(app, config, request, provider) {
       created_at: new Date().toISOString(),
     });
     const finalError = markAiRequestError(error, { retryable: false });
-    emitAiHttpErrorToWindows(finalError);
     throw finalError;
   }
 }
@@ -2313,7 +2335,6 @@ async function generateGoogleImage(app, config, request) {
       created_at: new Date().toISOString(),
     });
     const finalError = markAiRequestError(error, { retryable: false });
-    emitAiHttpErrorToWindows(finalError);
     throw finalError;
   }
 }
@@ -2763,7 +2784,9 @@ async function runComfyUIImageGeneration(app, config, request, options = {}) {
       created_at: new Date().toISOString(),
     });
     const finalError = markAiRequestError(copyRawAiErrorResponse(error, new Error(errorMessage)), { retryable: false });
-    emitAiHttpErrorToWindows(finalError);
+    if (options.isTest) {
+      emitAiHttpErrorToWindows(finalError);
+    }
     throw finalError;
   }
 }
@@ -2816,17 +2839,32 @@ async function generateImageWithConfig(app, config, request) {
 }
 
 function createAiService({ app, configStore }) {
+  // 在出队 pump() 前同步处理在途请求最终失败：遇到 402 立即锁定文本与生图队列作用域并仅首次通知窗口。
+  function handleActiveJobError(job, error) {
+    if (job.scopeId && isInsufficientBalanceError(error)) {
+      const wasHalted = Boolean(service.getScopeHaltedError(job.scopeId));
+      service.haltQueueScope(job.scopeId, error);
+      if (!wasHalted) {
+        emitAiHttpErrorToWindows(error);
+      }
+      return;
+    }
+    emitAiHttpErrorToWindows(error);
+  }
+
   const textRequestQueue = createAiRequestQueue({
     defaultLimit: 10,
     getLimit() {
       return configStore.load()?.concurrency_limit;
     },
+    onJobError: handleActiveJobError,
   });
   const imageRequestQueue = createAiRequestQueue({
     defaultLimit: 2,
     getLimit() {
       return configStore.load()?.image_model?.concurrency_limit;
     },
+    onJobError: handleActiveJobError,
   });
 
   function getQueueScopeId(request) {
@@ -2846,6 +2884,11 @@ function createAiService({ app, configStore }) {
     };
   }
 
+  // 查询指定作用域当前的暂停或熔断错误。
+  function getAnyScopeError(scopeId) {
+    return textRequestQueue.getScopeError(scopeId) || imageRequestQueue.getScopeError(scopeId);
+  }
+
   function enqueueTextRequest(request, runner, options = {}) {
     return textRequestQueue.enqueue(bindAiRequestActivity(runner), {
       scopeId: getQueueScopeId(request),
@@ -2856,7 +2899,10 @@ function createAiService({ app, configStore }) {
   }
 
   function enqueueImageRequest(request, runner) {
-    return imageRequestQueue.enqueue(bindAiRequestActivity(runner), { scopeId: getQueueScopeId(request), signal: request?.signal });
+    return imageRequestQueue.enqueue(bindAiRequestActivity(runner), {
+      scopeId: getQueueScopeId(request),
+      signal: request?.signal,
+    });
   }
 
   const service = {
@@ -2884,9 +2930,10 @@ function createAiService({ app, configStore }) {
     },
 
     async requestJson(request) {
+      const scopeId = getQueueScopeId(request);
       return enqueueTextRequest(request, () => {
         const config = configStore.load();
-        return collectJsonResponseWithConfig(app, config, request);
+        return collectJsonResponseWithConfig(app, config, request, () => getAnyScopeError(scopeId));
       }, { signal: request?.signal });
     },
 
@@ -2919,17 +2966,30 @@ function createAiService({ app, configStore }) {
     },
 
     async collectJsonResponse(request) {
+      const scopeId = getQueueScopeId(request);
       return enqueueTextRequest(request, () => {
         const config = configStore.load();
-        return collectJsonResponseWithConfig(app, config, request);
+        return collectJsonResponseWithConfig(app, config, request, () => getAnyScopeError(scopeId));
       }, { signal: request?.signal });
     },
 
     async parseJsonResponseContent(request, content) {
+      const scopeId = getQueueScopeId(request);
       return enqueueTextRequest(request, () => {
         const config = configStore.load();
-        return parseOrRepairJsonResponseWithConfig(app, config, request, content);
+        return parseOrRepairJsonResponseWithConfig(app, config, request, content, () => getAnyScopeError(scopeId));
       }, { signal: request?.signal });
+    },
+
+    // 以指定错误（如 402 欠费）同时锁定文本与生图队列作用域，清退排队请求并保持在途请求继续收尾。
+    haltQueueScope(scopeId, error) {
+      return textRequestQueue.haltScope(scopeId, error) + imageRequestQueue.haltScope(scopeId, error);
+    },
+
+    // 查询指定队列作用域因 402 欠费触发的熔断错误；普通暂停返回 null。
+    getScopeHaltedError(scopeId) {
+      const err = getAnyScopeError(scopeId);
+      return isInsufficientBalanceError(err) ? err : null;
     },
 
     pauseQueueScope(scopeId) {
@@ -2964,6 +3024,12 @@ function createAiService({ app, configStore }) {
     withQueueScope(scopeId, signal) {
       return {
         ...service,
+        haltQueueScope(targetScopeId = scopeId, error) {
+          return service.haltQueueScope(targetScopeId, error);
+        },
+        getScopeHaltedError(targetScopeId = scopeId) {
+          return service.getScopeHaltedError(targetScopeId);
+        },
         chat(request) {
           return service.chat(withQueueScope(request, scopeId, signal));
         },
@@ -3065,7 +3131,9 @@ function createAiService({ app, configStore }) {
             throw markAiRequestError(error, { retryable: true });
           }
 
-          await ensureOk(response, '获取模型列表失败');
+          await ensureOk(response, '获取模型列表失败', {
+            official: config.text_model_provider === 'official',
+          });
           try {
             return await response.json();
           } catch (error) {

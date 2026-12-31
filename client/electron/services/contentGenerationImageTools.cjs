@@ -6,6 +6,7 @@ const { applyRangeEdits } = require('../utils/textEdit.cjs');
 const { extractAiSource } = require('../utils/aiSourceExtraction.cjs');
 const { AI_IMAGE_STYLES } = require('./aiImageStyles.cjs');
 const { TASK_DIR, LIST_DIR, TASK_FILE_WRITING, taskFilePath, readTaskFile, writeListFile, compactResults } = require('./contentGenerationTaskFiles.cjs');
+const { isInsufficientBalanceError } = require('../utils/aiHttpError.cjs');
 const { createAiBatchGuard, isBatchCancelled } = require('../utils/aiBatchGuard.cjs');
 const { compressGeneratedImage } = require('../utils/imageCompression.cjs');
 const { ORIGINAL_GENERATION, allowedImageGenerations, imageKindList } = require('./contentImageKinds.cjs');
@@ -614,6 +615,7 @@ function createContentGenerationImageTools({
       : { id: image.image_id, kind: image.kind, status: image.source_file ? 'rendering' : 'generating', source_ready: Boolean(image.source_file) }));
     let completed = 0;
     let batchFatalError = null;
+    let balanceError = null;
     const guard = createAiBatchGuard({ signal: combinedSignal });
     const results = await Promise.all(images.map(async image => {
       const result = { image_id: image.image_id, kind: image.kind,
@@ -637,6 +639,7 @@ function createContentGenerationImageTools({
           }
         }
       } catch (error) {
+        if (isInsufficientBalanceError(error) && !balanceError) balanceError = error;
         const cancelled = isBatchCancelled(error, guard.signal);
         if (!cancelled) guard.failure(error);
         Object.assign(result, { status: cancelled ? 'cancelled' : 'error', error: error.message });
@@ -645,10 +648,15 @@ function createContentGenerationImageTools({
       onUpdate?.(toolResult({ completed: ++completed, total: images.length, result }));
       return result;
     }));
-    // 与暂停一样先保留本批结果，再由所属任务以服务端错误或二次重绘耗尽错误结束。
-    if (guard.error) failTask(guard.error);
     const applied = results.filter(result => result.applied !== undefined);
     if (applied.length) report('image-apply', '正在回填图片地址', applied.map(result => ({ id: result.image_id, status: result.applied ? 'success' : 'error' })));
+    const finalBalanceError = balanceError || aiService?.getScopeHaltedError?.();
+    if (finalBalanceError) {
+      failTask(finalBalanceError);
+      throw finalBalanceError;
+    }
+    // 与暂停一样先保留本批结果，再由所属任务以服务端错误或二次重绘耗尽错误结束。
+    if (guard.error) failTask(guard.error);
     if (!guard.error && batchFatalError && !combinedSignal.aborted) {
       failTask(batchFatalError);
       throw batchFatalError;
@@ -676,6 +684,7 @@ function createContentGenerationImageTools({
         entries: new Map(),
         guard: createAiBatchGuard({ signal }),
         fatalError: null,
+        balanceError: null,
         pendingTracked: false,
         released: false,
       };
@@ -722,6 +731,7 @@ function createContentGenerationImageTools({
             }
           }
         } catch (error) {
+          if (isInsufficientBalanceError(error) && !session.balanceError) session.balanceError = error;
           const cancelled = isBatchCancelled(error, session.guard.signal);
           if (!cancelled) session.guard.failure(error);
           Object.assign(result, { status: cancelled ? 'cancelled' : 'error', error: error.message });
@@ -771,9 +781,14 @@ function createContentGenerationImageTools({
     }
 
     const results = [...session.entries.values()].map(entry => entry.result);
-    if (session.guard.error) failTask(session.guard.error);
     const applied = results.filter(result => result.applied !== undefined);
     if (applied.length) report('image-apply', '正在回填图片地址', applied.map(result => ({ id: result.image_id, status: result.applied ? 'success' : 'error' })));
+    const finalBalanceError = session.balanceError || aiService?.getScopeHaltedError?.();
+    if (finalBalanceError) {
+      failTask(finalBalanceError);
+      throw finalBalanceError;
+    }
+    if (session.guard.error) failTask(session.guard.error);
     if (!session.guard.error && session.fatalError && !callerSignal.aborted) {
       failTask(session.fatalError);
       throw session.fatalError;

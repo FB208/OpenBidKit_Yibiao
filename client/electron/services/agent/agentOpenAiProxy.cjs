@@ -8,9 +8,6 @@ const { getAiRequestActivity, runWithAiRequestActivity, notifyAiResponse } = req
 const {
   markAiRequestError,
 } = require('../../utils/aiRetry.cjs');
-const {
-  emitAiHttpErrorToWindows,
-} = require('../../utils/aiHttpError.cjs');
 const { normalizeTokenUsage } = require('../textTokenStatsStore.cjs');
 const { markPiRetryableErrorMessage } = require('../pi/piRetryErrorNormalizer.cjs');
 
@@ -1355,7 +1352,6 @@ function createAgentOpenAiProxy({
         },
       });
     } catch (error) {
-      emitAiHttpErrorToWindows(error);
       appendProxyDiagnostic(diagnostics, 'proxy.http.failed', {
         method: req.method || '',
         path: req.url || '',

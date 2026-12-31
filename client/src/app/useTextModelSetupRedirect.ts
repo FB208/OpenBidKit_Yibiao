@@ -4,14 +4,11 @@ import type { SectionId } from '../shared/types/navigation';
 import type { OfficialAccountState } from '../shared/types/officialAccount';
 import { useToast } from '../shared/ui';
 
-// 同一轮并发请求会集中返回余额不足，冷却期内只弹出一次。
-const BALANCE_PROMPT_COOLDOWN_MS = 5 * 60 * 1000;
-
 function parseAvailablePoint(state: OfficialAccountState) {
   return state.availablePoint === null ? Number.NaN : Number(state.availablePoint);
 }
 
-// 官方余额不足时在原页面显示引导，选择自行配置才跳到文本模型设置。
+// 官方启动 0 余额时显示模型引导，运行中遇到官方 API 402 余额不足时一步弹出扫码充值弹窗。
 export function useTextModelSetupRedirect(requestSectionChange: (section: SectionId) => Promise<boolean>) {
   const [settingsRequest, setSettingsRequest] = useState<SettingsPageRequest | null>(null);
   const [setupDialog, setSetupDialog] = useState<TextModelSetupReason | 'recharge' | null>(null);
@@ -30,30 +27,20 @@ export function useTextModelSetupRedirect(requestSectionChange: (section: Sectio
 
   useEffect(() => {
     let disposed = false;
-    let balanceRedirectAt = 0;
     let startupBalanceCheck = false;
     let accountEventReceived = false;
     let latestAccount: OfficialAccountState | null = null;
-    let lastAvailablePoint = Number.NaN;
-
-    const openForBalance = (reason: TextModelSetupReason) => {
-      if (disposed || Date.now() - balanceRedirectAt < BALANCE_PROMPT_COOLDOWN_MS) return;
-      balanceRedirectAt = Date.now();
-      setSetupDialog((current) => current ?? reason);
-    };
 
     // 启动余额只判断一次；未登录或余额未知时不跳转，由联网提示和账户页处理。
     const checkStartupBalance = () => {
       if (!startupBalanceCheck || !latestAccount || latestAccount.status === 'loading') return;
       startupBalanceCheck = false;
-      if (latestAccount.status === 'signed-in' && parseAvailablePoint(latestAccount) <= 0) openForBalance('startup');
+      if (latestAccount.status === 'signed-in' && parseAvailablePoint(latestAccount) <= 0) {
+        if (!disposed) setSetupDialog((current) => current ?? 'startup');
+      }
     };
 
     const handleAccountState = (state: OfficialAccountState) => {
-      const availablePoint = parseAvailablePoint(state);
-      // 充值或兑换到账后余额上升，允许下一次余额不足重新跳转。
-      if (availablePoint > lastAvailablePoint) balanceRedirectAt = 0;
-      if (Number.isFinite(availablePoint)) lastAvailablePoint = availablePoint;
       latestAccount = state;
       checkStartupBalance();
     };
@@ -65,8 +52,11 @@ export function useTextModelSetupRedirect(requestSectionChange: (section: Sectio
     void window.yibiao.officialAccount.getState().then((state) => {
       if (!disposed && !accountEventReceived) handleAccountState(state);
     }).catch(() => undefined);
+    // 同一轮任务的作用域并发去重已由 Main 侧队列统一保证，此处收到事件即一步打开扫码充值窗。
     const unsubscribeBalance = window.yibiao.ai.onBalanceInsufficient(() => {
-      if (latestAccount?.status !== 'signed-out') openForBalance('balance-insufficient');
+      if (!disposed && latestAccount?.status !== 'signed-out') {
+        setSetupDialog((current) => current ?? 'recharge');
+      }
     });
 
     void window.yibiao.config.load()

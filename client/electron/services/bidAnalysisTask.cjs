@@ -592,6 +592,12 @@ async function runBidAnalysisTask({ aiService, workspaceStore, updateTask, check
     runDarkBidDetectionSafely(),
   ]);
 
+  const balanceError = aiService?.getScopeHaltedError?.();
+  if (balanceError) {
+    checkpointTask({ status: 'error', progress: 100, error: balanceError.message, logs: [balanceError.message] });
+    return;
+  }
+
   if (darkBidDetectionError) {
     if (taskControl?.signal?.aborted) throw darkBidDetectionError;
     const message = `暗标识别失败：${darkBidDetectionError.message || '未知错误'}`;

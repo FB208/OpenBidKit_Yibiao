@@ -1,11 +1,12 @@
 const { AI_QUEUE_SCOPE_PAUSED } = require('./aiRequestQueue.cjs');
+const { isInsufficientBalanceError } = require('./aiHttpError.cjs');
 
 const AI_UPSTREAM_UNAVAILABLE = 'AI_UPSTREAM_UNAVAILABLE';
 const AI_UPSTREAM_FAILURE_LIMIT = 10;
 
-// 暂停时队列丢弃的请求与信号中止一样按已中断处理，不计为失败。
+// 暂停或欠费熔断时队列拦截的请求与信号中止一样按已中断处理，不触发批量强杀也不计入连续上游故障。
 function isBatchCancelled(error, signal) {
-  return Boolean(signal?.aborted) || error?.code === AI_QUEUE_SCOPE_PAUSED;
+  return Boolean(signal?.aborted) || error?.code === AI_QUEUE_SCOPE_PAUSED || isInsufficientBalanceError(error);
 }
 
 // 批量程序步骤中连续多项 AI 请求本身失败（未拿到可用回复）且期间无成功时，判定服务不可用并停止派发剩余项。

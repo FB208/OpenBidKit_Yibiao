@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const { load } = require('cheerio');
 const { extractAiSource } = require('../utils/aiSourceExtraction.cjs');
 const { findHtmlStructureIssues } = require('../utils/htmlStructure.cjs');
+const { isInsufficientBalanceError } = require('../utils/aiHttpError.cjs');
 const { AI_UPSTREAM_UNAVAILABLE } = require('../utils/aiBatchGuard.cjs');
 const { runAiBatch, requestWithFollowUp, topLevelNodes, spliceHtml, collectIds, uniqueId, writeHtml } = require('./contentGenerationAiBatch.cjs');
 const { sharedPrefixMessages } = require('../utils/promptPrefixCache.cjs');
@@ -207,8 +208,8 @@ function createContentGenerationTableTools({ aiService, signal, onActivity, tabl
         try {
           await removeDataTables({ aiService, workspaceDir, signal: AbortSignal.any([signal, toolSignal].filter(Boolean)), onActivity, state: tableCleanup });
         } catch (error) {
-          // 服务端连续失败时结束整个任务，避免交回 Agent 反复重试；继续任务后接着转换剩余表格。
-          if (error?.code === AI_UPSTREAM_UNAVAILABLE) failTask(error);
+          // 服务端连续失败或余额不足时结束整个任务，避免交回 Agent 反复重试；继续任务后接着转换剩余表格。
+          if (error?.code === AI_UPSTREAM_UNAVAILABLE || isInsufficientBalanceError(error)) failTask(error);
           throw error;
         }
       }

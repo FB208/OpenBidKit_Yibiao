@@ -3,6 +3,7 @@ const path = require('node:path');
 const { load } = require('cheerio');
 const { countReadableWords } = require('../utils/wordCount.cjs');
 const { extractAiSource } = require('../utils/aiSourceExtraction.cjs');
+const { isInsufficientBalanceError } = require('../utils/aiHttpError.cjs');
 const { AI_UPSTREAM_UNAVAILABLE } = require('../utils/aiBatchGuard.cjs');
 const { createContentImageProtection, imageStructure } = require('./contentGenerationEditTools.cjs');
 const { warmPromptPrefix, sharedPrefixMessages } = require('../utils/promptPrefixCache.cjs');
@@ -333,8 +334,8 @@ function createContentGenerationWordTools({ aiService, signal, activity, inspect
         try {
           await adjustContentWordCount({ aiService, workspaceDir, contentBodyDir: bodyDir, signal: AbortSignal.any([signal, toolSignal].filter(Boolean)), onActivity, state: wordAdjust, validateHtml });
         } catch (error) {
-          // 服务端连续失败时结束整个任务，避免交回 Agent 反复重试；继续任务后从已保存的进度接着改写。
-          if (error?.code === AI_UPSTREAM_UNAVAILABLE) failTask(error);
+          // 服务端连续失败或余额不足时结束整个任务，避免交回 Agent 反复重试；继续任务后从已保存的进度接着改写。
+          if (error?.code === AI_UPSTREAM_UNAVAILABLE || isInsufficientBalanceError(error)) failTask(error);
           throw error;
         }
       }

@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const { load } = require('cheerio');
 const { AI_QUEUE_SCOPE_PAUSED } = require('../utils/aiRequestQueue.cjs');
+const { isInsufficientBalanceError } = require('../utils/aiHttpError.cjs');
 const { createAiBatchGuard, isBatchCancelled } = require('../utils/aiBatchGuard.cjs');
 
 // 程序逐项调用模型的批处理：并发由 AI 队列控制，单项失败交给 onError 记录后继续；
@@ -21,6 +22,8 @@ async function runAiBatch({ items, signal, run, onError = () => {} }) {
   }));
   signal.throwIfAborted();
   if (guard.error) throw guard.error;
+  const balanceFailed = settled.find(item => item.status === 'rejected' && isInsufficientBalanceError(item.reason));
+  if (balanceFailed) throw balanceFailed.reason;
   const paused = settled.find(item => item.status === 'rejected' && item.reason?.code === AI_QUEUE_SCOPE_PAUSED);
   if (paused) throw paused.reason;
 }

@@ -2,6 +2,8 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { getDeveloperLogsDir } = require('../../utils/paths.cjs');
+const { AI_QUEUE_SCOPE_PAUSED } = require('../../utils/aiRequestQueue.cjs');
+const { AI_BALANCE_INSUFFICIENT, isInsufficientBalanceError } = require('../../utils/aiHttpError.cjs');
 const { getAiRequestActivity, runWithAiRequestActivity, notifyAiResponse } = require('../../utils/aiRequestActivity.cjs');
 const { createAgentOpenAiProxy } = require('../agent/agentOpenAiProxy.cjs');
 const { isExpectedAgentInterruption, resolveAgentAbortReason } = require('../agent/agentInterruption.cjs');
@@ -653,6 +655,7 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
         task_id: activeTask.task_id,
         session_id: activeTask.session_id || '',
         task_title: activeTask.title,
+        queue_scope_id: activeTask.queue_scope_id || '',
       }, signal);
       if (recordAnswer && activeTask?.task_token === taskToken) {
         activeTask.user_question_answers.push({
@@ -1056,6 +1059,26 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
         waitForUser: (waiter, waitMessage, waitState) => waitForExternalUser(waiter, waitMessage, taskToken, waitState),
       });
 
+      // 将队列作用域已记录的欠费熔断或 Pi 返回的 402 错误归一为带标准错误码的友好欠费异常。
+      const resolveBalanceInsufficientError = (error) => {
+        const scopeError = activeTask?.queue_scope_id ? aiService?.getScopeHaltedError?.(activeTask.queue_scope_id) : null;
+        if (scopeError) return scopeError;
+        if (isInsufficientBalanceError(error)) {
+          error.code = AI_BALANCE_INSUFFICIENT;
+          return error;
+        }
+        const rawMsg = String(error?.message || '').trim();
+        if (/^402\b/.test(rawMsg)) {
+          const cleanMsg = rawMsg.replace(/^402[:\s]+/, '').trim() || 'AI 服务商账户余额不足（HTTP 402），请充值或更换模型后点击继续。';
+          const balanceErr = new Error(cleanMsg);
+          balanceErr.code = AI_BALANCE_INSUFFICIENT;
+          balanceErr.status = 402;
+          balanceErr.statusCode = 402;
+          return balanceErr;
+        }
+        return null;
+      };
+
       // 阶段交接压缩：开始前登记待补压缩，成功或无需压缩时清除；可选压缩失败或被中断时保留，续跑在该阶段要求发出前补做。
       let pendingCompactionStage = persistentTask?.state.compaction_pending?.stage || '';
       const runStageCompaction = async (targetStage, options = {}) => {
@@ -1099,6 +1122,9 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
           });
         } catch (error) {
           if (activeController.signal.aborted) throw activeController.signal.reason;
+          const balanceError = resolveBalanceInsufficientError(error);
+          if (balanceError) throw balanceError;
+          if (error?.code === AI_QUEUE_SCOPE_PAUSED) throw error;
           const noop = isCompactionNoopError(error);
           // 可选压缩只用于缩减上下文，失败时保留原上下文继续下一阶段。
           if (!noop && !pending.compaction_optional) throw error;
@@ -1248,6 +1274,14 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
             ({ candidate, report, restored } = await checkSubmission(submission.attempts + 1));
           } catch (error) {
             if (activeController.signal.aborted) throw activeController.signal.reason || error;
+            const balanceError = resolveBalanceInsufficientError(error);
+            if (balanceError) {
+              if (pendingRepairBackups) {
+                pendingRepairBackups.restore();
+                pendingRepairBackups = null;
+              }
+              throw balanceError;
+            }
             if (executionRetries >= maxRetries) {
               if (pendingRepairBackups) {
                 pendingRepairBackups.restore();

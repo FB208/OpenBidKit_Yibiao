@@ -187,7 +187,12 @@ function BusinessFillReviewDialog({
     }}>
       <Dialog.Portal>
         <Dialog.Overlay className="content-regenerate-modal" />
-        <Dialog.Content className="outline-selection-dialog business-fill-review-dialog" aria-describedby={undefined}>
+        <Dialog.Content
+          className="outline-selection-dialog business-fill-review-dialog"
+          aria-describedby={undefined}
+          onEscapeKeyDown={(event) => event.preventDefault()}
+          onPointerDownOutside={(event) => event.preventDefault()}
+        >
           <header className="outline-selection-head">
             <Dialog.Title>{editing ? '编辑商务模版字段值' : '确认商务模版字段值'}</Dialog.Title>
             <span aria-live="polite">已填 {filledCount} / {countedUnits.length}</span>

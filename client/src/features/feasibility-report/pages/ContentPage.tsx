@@ -153,11 +153,13 @@ function ContentPage({
       ? '暂停'
       : paused
         ? '继续'
-        : generatedCount === leaves.length && leaves.length
-          ? '重新生成正文'
-          : generatedCount > 0
-            ? '继续生成正文'
-            : '生成正文';
+        : failed && inReviewPhase
+          ? '继续审校'
+          : generatedCount === leaves.length && leaves.length
+            ? '重新生成正文'
+            : generatedCount > 0
+              ? '继续生成正文'
+              : '生成正文';
   const exportFormatPreviewStyle = useMemo<CSSProperties>(() => buildExportFormatCssVars(exportFormat), [exportFormat]);
   const outlineMeta = useMemo(
     () => buildOutlineMeta(outlineData?.outline || [], { running, failed, activeLeafTitle }),
@@ -213,12 +215,13 @@ function ContentPage({
     }
   };
 
+  // 点击右上角按钮暂停、断点继续或开始可研正文与自然化审校任务。
   const handleGenerationButtonClick = () => {
     if (running) {
       void pauseContentGeneration();
       return;
     }
-    if (paused) {
+    if (paused || (failed && inReviewPhase)) {
       void startContentGeneration({ resume: true, onlyMissing: true });
       return;
     }
