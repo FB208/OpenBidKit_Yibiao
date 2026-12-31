@@ -2,7 +2,7 @@
 
 ## 默认位置
 
-- 优先把包含 `client/开发说明.md` 的当前仓库作为项目根目录。
+- 优先把包含 `AGENTS.md` 和 `client/package.json` 的当前仓库作为项目根目录。
 - 当前机器的已知项目位置为 `D:\CodeSpace\SelfSpace\yibiao-simple`，仅在当前工作目录无法定位仓库时使用。
 - 当前机器的已知发行版位置为 `C:\Users\Administrator\AppData\Local\Programs\yibiao-client\易标投标工具箱.exe`。
 - 使用已知发行版前检查文件存在并确认 `VersionInfo.ProductName` 等于“易标投标工具箱”。路径失效或无法确定时询问用户，不搜索并猜测其他 EXE，也不启动开发版。
@@ -12,7 +12,7 @@
 
 按以下顺序核对功能：
 
-1. 仓库及上级 `AGENTS.md` 与 `client/开发说明.md`。
+1. 仓库及上级 `AGENTS.md`。
 2. `client/src/app/menuConfig.ts`、`AppRouter.tsx` 和目标 `client/src/features/<feature>/` 页面。
 3. 当前发行版真实界面和已有数据。
 

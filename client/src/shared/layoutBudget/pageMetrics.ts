@@ -257,8 +257,7 @@ export function charsForHeightCm(metrics: PageMetrics, heightCm: number) {
 
 /**
  * 列表块高度：每项按独立段落算，列表缩进吃掉的字数一并折进去。
- * 段前段后也逐项计入——Word 里每个 li 都是独立段落，各自套一份正文间距
- * （见 client/开发说明.md「普通正文与列表逐段应用」），整块只加一次会低估高度。
+ * 段前段后也逐项计入——Word 里每个 li 都是独立段落，各自套一份正文间距，整块只加一次会低估高度。
  */
 export function listHeightCm(metrics: PageMetrics, items: number, charsPerItem: number) {
   const indent = metrics.firstLineIndentChars + 2;

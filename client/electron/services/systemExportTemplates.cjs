@@ -12,7 +12,7 @@ const { cloneDefaultExportFormat } = require('./exportFormatDefaults.cjs');
  * 取值参考 src/features/export-format/exportFormatPresets.ts 的版面预设与主题预设，
  * 那两份常量是同一批字段的成熟配比；这里把版面与配色合成完整模板落库。
  *
- * 配色约定（client/开发说明.md）：色带页脚整条铺 chrome_accent_color，页脚文字用 footer_color
+ * 配色约定：色带页脚整条铺 chrome_accent_color，页脚文字用 footer_color
  * 且渲染侧不会替我们改，两者必须成对维护；frame 页脚是白底加强调色边框，深色字即可。
  */
 

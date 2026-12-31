@@ -2,12 +2,12 @@
 
 ## 范围
 - `client/`：Electron 桌面客户端（主产品代码）。
-- `openxmlhelper/`：.NET 10 Word / Open XML 助手（受限 HTML 渲染、商务模板提取/合并、暗标合规检查）；改动前先阅读 `openxmlhelper/开发说明.md`。
+- `openxmlhelper/`：.NET 10 Word / Open XML 助手（受限 HTML 渲染、商务模板提取/合并、暗标合规检查）；改动前先阅读 `doc/开发指南/OpenXmlHelper开发说明.md`。
 - `client/vendor/orchestrator/orchestrator.wasm`：专项指南与编排器（外部 Rust 仓库产物）；修改 `CONTENT_MODES`、编排协议或 Agent 工具入参/出参时须同步检查两端。
 - `analytics/`：独立 Cloudflare Worker API 与 Dashboard，除埋点采集与聚合外，还承载公告、更新日志、资源、插件、按需依赖、模型信息和许可证等在线服务；改协议时同步检查两端。
 
 ## Client
-- 开发 `client/` 前及初次对话时，必须先完整阅读 `client/开发说明.md`，保持框架风格一致。
+- 开发 `client/` 前及初次对话时，必须先完整阅读 `doc/开发指南/客户端开发说明.md`，保持框架风格一致。
 - 无根目录 `package.json`，客户端命令均先 `cd client`。
 - 构建验证：`npm ci` 后 `npm run build`（等价 `tsc --noEmit && vite build`）；无统一 lint/test，但 `client/scripts/` 有一批定向回归脚本。
 - 开发启动：`npm run dev`（`predev` 自动准备 `mutool` 并校验 `orchestrator.wasm`，固定 Vite `127.0.0.1:5173 --strictPort` 后启动 Electron）。
@@ -39,7 +39,7 @@
 - 改 Main/preload：先 `node --check` 对应 `.cjs` 文件再 `npm run build`；涉及窗口/IPC 须 `npm run dev` 手动打开验证。
 - 改 `openxmlhelper/`：`dotnet build openxmlhelper\src\OpenXmlHelper\OpenXmlHelper.csproj`（若运行中客户端占用 exe，`-o` 输出到临时目录并设 `YIBIAO_OPENXML_HELPER_DIR` 跑回归验证）。
 - 改 SQLite Store、migration 或 native 模块：增跑 `npm run smoke:electron-native`。
-- 改编排器协议或核心生成/导出/暗标模块：按 `client/开发说明.md` 验证清单跑对应 `npm run verify-orchestrator` 或 `client/scripts/check-*.cjs` 回归脚本。
+- 改编排器协议或核心生成/导出/暗标模块：按 `doc/开发指南/客户端开发说明.md` 验证清单跑对应 `npm run verify-orchestrator` 或 `client/scripts/check-*.cjs` 回归脚本。
 - 改依赖：`cd client; npm audit`。
 
 ## 发布

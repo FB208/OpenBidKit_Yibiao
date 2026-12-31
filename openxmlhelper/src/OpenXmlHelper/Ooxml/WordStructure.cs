@@ -15,7 +15,7 @@ enum StructureResult
 /// 结构操作层：助手里删除、清空、替换、移动 Open XML 元素的唯一入口（直接调用 SDK 删除 API 会被 BannedSymbols.txt 拦下）。
 /// 按 Word 实测的规则表自动处理，规则只作用于本次操作影响到的位置，不修复原件已有的不规范写法：
 /// R1 单元格以段落结尾（WordStructureRules）；R2 行有单元格、表格有行；R3 引用指向存在的目标（ReferenceIntegrity）；
-/// R4 书签、域、批注不只剩一半（PairedMarkers）。规则细则见 openxmlhelper/开发说明.md「结构规则与结构操作层」。
+/// R4 书签、域、批注不只剩一半（PairedMarkers）。
 /// 活文档与脱离文档的克隆树一样适用；改动其他部件（批注条目等）时立即保存该部件，调用方只负责保存自己编辑的部件。
 /// </summary>
 static class WordStructure

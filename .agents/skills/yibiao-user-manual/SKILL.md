@@ -31,7 +31,7 @@ description: 为易标投标工具箱按用户指定范围创建或更新 Markdo
 
 ## 三、使用说明任务
 
-1. 完整阅读 [project-contract.md](references/project-contract.md) 和 `client/开发说明.md`；需要截图标注时再阅读 [annotation-format.md](references/annotation-format.md)。
+1. 完整阅读 [project-contract.md](references/project-contract.md)；需要截图标注时再阅读 [annotation-format.md](references/annotation-format.md)。
 2. 只检查目标功能的代码、发行版界面和已有业务数据。以发行版中用户实际可见行为为准，不写“正在开发中”、禁用或仅开发者可见的功能。
 3. 流程页没有可用业务结果时停止，告诉用户需要先在发行版中完成哪些步骤；不得自行运行生成、解析、检查或其他耗时任务。
 4. 使用简单中文说明入口、操作、等待结果和完成标志。局部任务只修改目标章节。
