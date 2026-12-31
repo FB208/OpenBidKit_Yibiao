@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { ALLOWED_EVENTS, DATASET } from '../worker/src/constants.js';
 import { queryAnalytics } from '../worker/src/services/analyticsQuery.js';
 import { backfillClientActivityWindow, rebuildRetentionSnapshot, rollupStatsDay } from '../worker/src/services/analyticsStatsStore.js';
-import { addBusinessDateDays, businessDateSqlExpression, getBusinessToday, sqlString } from '../worker/src/utils.js';
+import { addBusinessDateDays, businessDateBeforeCondition, businessDateSqlExpression, getBusinessToday, sqlString } from '../worker/src/utils.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const envPath = resolve(__dirname, '.env');
@@ -222,6 +222,7 @@ class RemoteD1Database {
   }
 }
 
+// 查询昨日及之前所有存在有效事件的业务日期（要求精确结果）。
 async function queryBackfillDates(env) {
   const today = getBusinessToday();
   const sql = `
@@ -229,12 +230,12 @@ async function queryBackfillDates(env) {
     FROM ${DATASET}
     WHERE blob1 = ${sqlString(projectName)}
       AND blob2 IN (${Array.from(ALLOWED_EVENTS).map((event) => sqlString(event)).join(', ')})
-      AND ${businessDateSqlExpression()} < ${sqlString(today)}
+      AND ${businessDateBeforeCondition(today)}
     GROUP BY activityDate
     ORDER BY activityDate ASC
     LIMIT 100000
   `;
-  const result = await queryAnalytics(env, sql);
+  const result = await queryAnalytics(env, sql, { requireExact: true });
   return (result.data || [])
     .map((row) => String(row.activityDate || '').slice(0, 10))
     .filter((date) => /^\d{4}-\d{2}-\d{2}$/.test(date));

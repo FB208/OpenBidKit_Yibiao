@@ -3,7 +3,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DATASET } from '../worker/src/constants.js';
 import { queryAnalytics } from '../worker/src/services/analyticsQuery.js';
-import { addBusinessDateDays, businessDateSqlExpression, formatBusinessDateTime, getBusinessToday, normalizeText, sqlString } from '../worker/src/utils.js';
+import { addBusinessDateDays, businessDateBeforeCondition, businessDateCondition, businessDateSqlExpression, formatBusinessDateTime, getBusinessToday, normalizeText, sqlString } from '../worker/src/utils.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const envPath = resolve(__dirname, '.env');
@@ -287,12 +287,12 @@ async function ensureSchema(db) {
   }
 }
 
-// 与 Worker models stage 同一口径：按天、请求类型、服务商、域名、模型聚合 ai_request。
+// 与 Worker models stage 同一口径：按天、请求类型、服务商、域名、模型聚合 ai_request（要求精确结果）。
 async function queryModelDailyRows(env, backfillDate) {
   const today = getBusinessToday();
   const dateCondition = backfillDate
-    ? `${businessDateSqlExpression()} = ${sqlString(backfillDate)}`
-    : `${businessDateSqlExpression()} < ${sqlString(today)}`;
+    ? businessDateCondition(backfillDate)
+    : businessDateBeforeCondition(today);
   const result = await queryAnalytics(env, `
     SELECT
       ${businessDateSqlExpression()} AS activityDate,
@@ -311,7 +311,7 @@ async function queryModelDailyRows(env, backfillDate) {
     GROUP BY activityDate, requestType, provider, endpointHost, model
     ORDER BY activityDate ASC, requestType ASC, provider ASC, endpointHost ASC, model ASC
     LIMIT 100000
-  `);
+  `, { requireExact: true });
 
   // 达到上限说明结果被截断：尾部日期不完整，不能继续写哨兵标记为已覆盖，改按 BACKFILL_DATE 单日回填。
   if ((result.data || []).length >= 100000) {

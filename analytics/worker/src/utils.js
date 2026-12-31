@@ -139,9 +139,22 @@ export function businessDateTimeSqlExpression(value = 'timestamp') {
   return `formatDateTime(${value}, '%Y-%m-%d %H:%M:%S', '${BUSINESS_TIME_ZONE}')`;
 }
 
+// 将上海时区业务日期区间（闭区间）转为原生 UTC timestamp 条件，便于 AE 按时间分区裁剪。
 export function businessDateRangeCondition(startDate, endDate = getBusinessToday()) {
-  const dateExpr = businessDateSqlExpression();
-  return `${dateExpr} >= ${sqlString(startDate)} AND ${dateExpr} <= ${sqlString(endDate)}`;
+  const startUtc = `${addBusinessDateDays(startDate, -1)} 16:00:00`;
+  const endUtc = `${datePart(endDate)} 16:00:00`;
+  return `timestamp >= toDateTime(${sqlString(startUtc)}) AND timestamp < toDateTime(${sqlString(endUtc)})`;
+}
+
+// 生成单个上海时区业务日期的原生 UTC timestamp 过滤条件。
+export function businessDateCondition(activityDate) {
+  return businessDateRangeCondition(activityDate, activityDate);
+}
+
+// 生成早于指定上海时区业务日期（不含当天）的原生 UTC timestamp 过滤条件。
+export function businessDateBeforeCondition(endDateExclusive) {
+  const endUtc = `${addBusinessDateDays(endDateExclusive, -1)} 16:00:00`;
+  return `timestamp < toDateTime(${sqlString(endUtc)})`;
 }
 
 export function logQueryError(scope, error) {

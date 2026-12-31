@@ -3,14 +3,13 @@ import {
   AGENT_RUNTIME_MAX_RETRY_COUNT,
   AGENT_RUNTIME_STATUSES,
   ALLOWED_EVENTS,
-  ANALYTICS_DATA_FILTER,
   CONFIG_USAGE_FIELDS,
   DATASET,
   MODEL_USAGE_FIELDS,
-  RAW_DATASET,
 } from '../constants.js';
 import {
   addBusinessDateDays,
+  businessDateCondition,
   businessDateRangeCondition,
   businessDateSqlExpression,
   businessDateTimeSqlExpression,
@@ -181,10 +180,6 @@ function parseAgentRuntimeMetricKey(value) {
     endpointHost: decodeAgentRuntimeMetricPart(parts[4 + offset], 120),
     model: decodeAgentRuntimeMetricPart(parts.slice(5 + offset).join('|'), 160),
   };
-}
-
-function businessDateCondition(activityDate) {
-  return `${businessDateSqlExpression()} = ${sqlString(activityDate)}`;
 }
 
 function aeRangeCondition(range) {
@@ -548,9 +543,8 @@ function dailyClientIpsSql(projectName, activityDate) {
       blob7 AS clientId,
       argMax(blob13, timestamp) AS ip,
       argMax(blob8, timestamp) AS clientCreatedDate
-    FROM ${RAW_DATASET}
-    WHERE ${ANALYTICS_DATA_FILTER}
-      AND blob1 = ${sqlString(projectName)}
+    FROM ${DATASET}
+    WHERE blob1 = ${sqlString(projectName)}
       AND blob2 IN ${allowedEventsSql()}
       AND blob7 != ''
       AND blob13 != ''
@@ -636,9 +630,8 @@ export async function queryStatsIpStats(env, projectName, activityDate, page, pa
         blob9 AS provider,
         blob10 AS endpointHost,
         SUM(double4 * _sample_interval) AS totalTokens
-      FROM ${RAW_DATASET}
-      WHERE ${ANALYTICS_DATA_FILTER}
-        AND blob1 = ${sqlString(projectName)}
+      FROM ${DATASET}
+      WHERE blob1 = ${sqlString(projectName)}
         AND blob2 = 'ai_request'
         AND blob13 IN (${items.map((item) => sqlString(item.ip)).join(', ')})
         AND ${businessDateCondition(activityDate)}
@@ -681,7 +674,7 @@ export async function blockIpAndDeleteStatsClients(env, projectName, blockedIp, 
       WHERE ip = ${sqlString(blockedIp)}
       ORDER BY clientId ASC
       LIMIT ${MAX_ANALYTICS_ROWS}
-    `);
+    `, { requireExact: true });
     clientIds = (result.data || []).map((row) => normalizeText(row.clientId, 120)).filter(Boolean);
   }
 
@@ -765,9 +758,8 @@ export async function blockIpAndDeleteStatsClients(env, projectName, blockedIp, 
 function dailyClientIdsByVersionSql(projectName, version, activityDate) {
   return `
     SELECT blob7 AS clientId
-    FROM ${RAW_DATASET}
-    WHERE ${ANALYTICS_DATA_FILTER}
-      AND blob1 = ${sqlString(projectName)}
+    FROM ${DATASET}
+    WHERE blob1 = ${sqlString(projectName)}
       AND blob2 IN ${allowedEventsSql()}
       AND blob7 != ''
       AND blob4 = ${sqlString(version)}
@@ -799,7 +791,7 @@ export async function blockVersionAndDeleteStatsClients(env, projectName, versio
     SELECT clientId
     FROM (${dailyClientIdsByVersionSql(normalizedProjectName, normalizedVersionValue, businessDate)})
     LIMIT ${MAX_ANALYTICS_ROWS}
-  `);
+  `, { requireExact: true });
   const clientIds = Array.from(new Set((result.data || []).map((row) => normalizeText(row.clientId, 120)).filter(Boolean)));
 
   const statements = [];
@@ -1790,6 +1782,7 @@ async function batchRun(db, statements) {
   return results;
 }
 
+// 查询指定业务日存在有效埋点事件的项目列表（要求精确结果）。
 async function queryRollupProjects(env, activityDate) {
   const result = await queryAnalytics(env, `
     SELECT blob1 AS projectName
@@ -1800,7 +1793,7 @@ async function queryRollupProjects(env, activityDate) {
     GROUP BY projectName
     ORDER BY projectName ASC
     LIMIT ${MAX_ANALYTICS_ROWS}
-  `);
+  `, { requireExact: true });
   return uniqueProjectNames((result.data || []).map((row) => row.projectName));
 }
 
@@ -1999,6 +1992,7 @@ async function executeProjectStageChunks(db, completedByProject, projectName, ac
   return { projectName, skipped: false, chunks: completedChunks };
 }
 
+// 按项目聚合指定业务日的活跃客户端与各类事件总量（要求精确结果）。
 async function queryRollupDailyRows(env, activityDate, projectNames) {
   const dateWhere = businessDateCondition(activityDate);
   const projectWhere = projectsSql(projectNames);
@@ -2017,7 +2011,7 @@ async function queryRollupDailyRows(env, activityDate, projectNames) {
       GROUP BY projectName
       ORDER BY projectName ASC
       LIMIT ${MAX_ANALYTICS_ROWS}
-    `),
+    `, { requireExact: true }),
     queryAnalytics(env, `
       SELECT blob1 AS projectName, COUNT(DISTINCT blob7) AS activeClients
       FROM ${DATASET}
@@ -2028,7 +2022,7 @@ async function queryRollupDailyRows(env, activityDate, projectNames) {
       GROUP BY projectName
       ORDER BY projectName ASC
       LIMIT ${MAX_ANALYTICS_ROWS}
-    `),
+    `, { requireExact: true }),
   ]);
 
   const activeByProject = new Map((activeClients.data || []).map((row) => [normalizeProjectName(row.projectName), number(row.activeClients)]));
@@ -2124,6 +2118,7 @@ async function runDailyStage(env, activityDate, projectNames, completedByProject
   return results;
 }
 
+// 按客户端聚合指定业务日的最近版本、出口 IP、环境及授权快照（要求精确结果）。
 async function queryRollupClientRows(env, activityDate, projectNames) {
   const versionExpr = `if(blob4 = '', ${sqlString(UNKNOWN_VERSION)}, blob4)`;
   const result = await queryAnalytics(env, `
@@ -2148,7 +2143,7 @@ async function queryRollupClientRows(env, activityDate, projectNames) {
     GROUP BY projectName, clientId
     ORDER BY projectName ASC, clientId ASC
     LIMIT ${MAX_ANALYTICS_ROWS}
-  `);
+  `, { requireExact: true });
   return (result.data || []).map((row) => ({
     projectName: normalizeProjectName(row.projectName),
     clientId: normalizeText(row.clientId, 120),
@@ -2167,6 +2162,7 @@ async function queryRollupClientRows(env, activityDate, projectNames) {
   })).filter((row) => row.projectName && row.clientId);
 }
 
+// 查询指定日期范围内每日 app_open 客户端明细用于留存计算（要求精确结果）。
 async function queryRollupClientActivityRows(env, startDate, endDate, projectNames) {
   const dateWhere = startDate === endDate
     ? businessDateCondition(endDate)
@@ -2186,7 +2182,7 @@ async function queryRollupClientActivityRows(env, startDate, endDate, projectNam
     GROUP BY projectName, activityDate, clientId
     ORDER BY projectName ASC, activityDate ASC, clientId ASC
     LIMIT ${MAX_ANALYTICS_ROWS}
-  `);
+  `, { requireExact: true });
   return (result.data || []).map((row) => ({
     projectName: normalizeProjectName(row.projectName),
     activityDate: normalizeText(row.activityDate, 10),
@@ -2360,6 +2356,7 @@ async function runClientsStage(env, activityDate, projectNames, completedByProje
   return results;
 }
 
+// 按页面聚合指定业务日的页面访问量（要求精确结果）。
 async function queryRollupPageRows(env, activityDate, projectNames) {
   const result = await queryAnalytics(env, `
     SELECT blob1 AS projectName, blob3 AS page, SUM(_sample_interval) AS count
@@ -2371,7 +2368,7 @@ async function queryRollupPageRows(env, activityDate, projectNames) {
     GROUP BY projectName, page
     ORDER BY projectName ASC, page ASC
     LIMIT ${MAX_ANALYTICS_ROWS}
-  `);
+  `, { requireExact: true });
   return (result.data || []).map((row) => ({
     projectName: normalizeProjectName(row.projectName),
     page: normalizeText(row.page, 120),
@@ -2409,6 +2406,7 @@ async function runPagesStage(env, activityDate, projectNames, completedByProject
   return results;
 }
 
+// 按版本号聚合指定业务日的事件量（要求精确结果）。
 async function queryRollupVersionRows(env, activityDate, projectNames) {
   const versionExpr = `if(blob4 = '', ${sqlString(UNKNOWN_VERSION)}, blob4)`;
   const result = await queryAnalytics(env, `
@@ -2420,7 +2418,7 @@ async function queryRollupVersionRows(env, activityDate, projectNames) {
     GROUP BY projectName, version
     ORDER BY projectName ASC, version ASC
     LIMIT ${MAX_ANALYTICS_ROWS}
-  `);
+  `, { requireExact: true });
   return (result.data || []).map((row) => ({
     projectName: normalizeProjectName(row.projectName),
     version: normalizedVersion(row.version),
@@ -2511,6 +2509,7 @@ async function runVersionsStage(env, activityDate, projectNames, completedByProj
   return results;
 }
 
+// 按配置项与取值聚合指定业务日的配置上报次数（要求精确结果）。
 async function queryRollupConfigRows(env, activityDate, projectNames) {
   const result = await queryAnalytics(env, `
     SELECT blob1 AS projectName, blob9 AS fieldKey, blob10 AS value, SUM(_sample_interval) AS events
@@ -2523,7 +2522,7 @@ async function queryRollupConfigRows(env, activityDate, projectNames) {
     GROUP BY projectName, fieldKey, value
     ORDER BY projectName ASC, fieldKey ASC, value ASC
     LIMIT ${MAX_ANALYTICS_ROWS}
-  `);
+  `, { requireExact: true });
   return (result.data || []).map((row) => ({
     projectName: normalizeProjectName(row.projectName),
     fieldKey: normalizeText(row.fieldKey, 80),
@@ -2563,6 +2562,7 @@ async function runConfigsStage(env, activityDate, projectNames, completedByProje
   return results;
 }
 
+// 按请求类型、服务商、域名与模型聚合指定业务日的 AI 用量（要求精确结果）。
 async function queryRollupModelRows(env, activityDate, projectNames) {
   const result = await queryAnalytics(env, `
     SELECT
@@ -2582,7 +2582,7 @@ async function queryRollupModelRows(env, activityDate, projectNames) {
     GROUP BY projectName, requestType, provider, endpointHost, model
     ORDER BY projectName ASC, requestType ASC, provider ASC, endpointHost ASC, model ASC
     LIMIT ${MAX_ANALYTICS_ROWS}
-  `);
+  `, { requireExact: true });
   return (result.data || []).map((row) => ({
     projectName: normalizeProjectName(row.projectName),
     requestType: normalizeText(row.requestType, 20),
@@ -2703,6 +2703,7 @@ async function runModelsStage(env, activityDate, projectNames, completedByProjec
   return results;
 }
 
+// 聚合指定业务日的 Agent 执行与重试指标（要求精确结果）。
 async function queryRollupAgentRuntimeRows(env, activityDate, projectNames) {
   const result = await queryAnalytics(env, `
     SELECT
@@ -2717,7 +2718,7 @@ async function queryRollupAgentRuntimeRows(env, activityDate, projectNames) {
     GROUP BY projectName, metricKey
     ORDER BY projectName ASC, metricKey ASC
     LIMIT ${MAX_ANALYTICS_ROWS}
-  `);
+  `, { requireExact: true });
   const grouped = new Map();
   for (const row of result.data || []) {
     const projectName = normalizeProjectName(row.projectName);
@@ -2894,7 +2895,7 @@ export async function backfillClientActivityWindow(env, projectName, startDate, 
   return { projectName: normalizeProjectName(projectName), startDate, endDate, rows: rows.length };
 }
 
-// 只取昨日增量：AE 原始事件三个月过期，窗口总量绝对覆盖会让早期点击持续缩水。
+// 只取昨日增量：AE 原始事件三个月过期，窗口总量绝对覆盖会让早期点击持续缩水（要求精确结果）。
 async function queryDailyResourceClickRows(env, activityDate, projectNames) {
   const result = await queryAnalytics(env, `
     SELECT blob9 AS resourceKey, SUM(_sample_interval) AS clickCount
@@ -2906,13 +2907,14 @@ async function queryDailyResourceClickRows(env, activityDate, projectNames) {
     GROUP BY resourceKey
     ORDER BY resourceKey ASC
     LIMIT ${MAX_ANALYTICS_ROWS}
-  `);
+  `, { requireExact: true });
   return (result.data || []).map((row) => ({
     resourceKey: normalizeText(row.resourceKey, 80),
     clickCount: number(row.clickCount),
   })).filter((row) => row.resourceKey);
 }
 
+// 聚合指定业务日的广告点击增量（要求精确结果）。
 async function queryDailyAdClickRows(env, activityDate, projectNames) {
   const result = await queryAnalytics(env, `
     SELECT blob9 AS adKey, SUM(_sample_interval) AS clickCount
@@ -2924,7 +2926,7 @@ async function queryDailyAdClickRows(env, activityDate, projectNames) {
     GROUP BY adKey
     ORDER BY adKey ASC
     LIMIT ${MAX_ANALYTICS_ROWS}
-  `);
+  `, { requireExact: true });
   return (result.data || []).map((row) => ({
     adKey: normalizeText(row.adKey, 120),
     clickCount: number(row.clickCount),
