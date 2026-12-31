@@ -4881,3 +4881,63 @@ test('封面拉宽空格标题识别与防多插标题、二级商务表单独�
   assert.match(exactOutXml, /目标正文内容/, '精确标题 AB12 必须优先于前文带空格的 AB 12 被抽出');
   assert.doesNotMatch(exactOutXml, /错章正文内容/, '不得因去空格同分误抽前文 AB 12 章节');
 });
+
+test('受限 HTML 顶层段落 <br> 自动拆分为独立段落且开启软回车不拉伸（表格单元格与列表项内保留 <br>）', async () => {
+  const html = [
+    '<section data-yb-export-template="true" data-yb-export-page-template="true">',
+    '  <h1 data-yb-outline-number="3">开标一览表</h1>',
+    '  <p>YIBIAOLAYOUT:yb_layout_0</p>',
+    '  <p id="s_3_p001">项目名称：天津港消防物联网运维项目<br>项目编号：ZXGP-2024-F-107<br><strong>包号：/<br>单位：元</strong></p>',
+    '  <ul id="s_3_ul001"><li>第一项承诺<br>续行说明</li></ul>',
+    '  <table id="s_3_tbl001" data-yb-preset="headerRow">',
+    '    <caption>开标一览表</caption>',
+    '    <thead><tr><th scope="col">序号</th><th scope="col">备注</th></tr></thead>',
+    '    <tbody><tr><td>1</td><td>服务期：365日历天<br>质保按合同执行</td></tr></tbody>',
+    '  </table>',
+    '</section>',
+  ].join('\n');
+
+  const format = {
+    ...defaultExportFormat,
+    body_text: {
+      ...defaultExportFormat.body_text,
+      alignment: '两端对齐',
+      first_line_indent_chars: 2,
+    },
+  };
+
+  const exported = await service.createRestrictedHtmlDocx(html, format, { wholeDocument: true });
+  const zip = new AdmZip(Buffer.from(exported.bytes));
+  const settingsXml = zip.readAsText('word/settings.xml');
+  assert.match(settingsXml, /<w:doNotExpandShiftReturn\s*\/>/, 'settings.xml 须开启 doNotExpandShiftReturn 防止两端对齐拉宽软回车短行');
+
+  const docXml = zip.readAsText('word/document.xml');
+  const topLevelParagraphs = [];
+  // 截取表格之前的所有顶层段落
+  const beforeTableXml = docXml.split('<w:tbl>')[0];
+  for (const match of beforeTableXml.matchAll(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/g)) {
+    topLevelParagraphs.push(match[0]);
+  }
+  const pText = (pXml) => [...pXml.matchAll(/<w:t\b[^>]*>([\s\S]*?)<\/w:t>/g)].map(m => m[1]).join('');
+  const findTopP = (expected) => topLevelParagraphs.find(p => pText(p) === expected);
+
+  const line1 = findTopP('项目名称：天津港消防物联网运维项目');
+  const line2 = findTopP('项目编号：ZXGP-2024-F-107');
+  const line3 = findTopP('包号：/');
+  const line4 = findTopP('单位：元');
+  assert.ok(line1 && line2 && line3 && line4, '顶层段落中的 <br> 必须拆分为 4 个独立 Word 段落');
+  assert.match(line1, /yb_layout_0/, '自检布局书签仍应绑定在拆分后的首段上');
+  for (const [idx, pXml] of [line1, line2, line3, line4].entries()) {
+    assert.doesNotMatch(pXml, /<w:br\b/, `拆分后第 ${idx + 1} 段不应残留软回车 <w:br/>`);
+    assert.match(pXml, /w:firstLine="480"/, `拆分后第 ${idx + 1} 段均应具备一致的首行缩进`);
+    assert.match(pXml, /w:jc w:val="both"/, `拆分后第 ${idx + 1} 段应正常应用正文两端对齐`);
+  }
+  assert.match(line3, /<w:b\s*\/>/, '跨 <br> 的 <strong> 行内加粗在拆分后的前半段应完整保留');
+  assert.match(line4, /<w:b\s*\/>/, '跨 <br> 的 <strong> 行内加粗在拆分后的后半段应完整保留');
+
+  const listP = topLevelParagraphs.find(p => pText(p).includes('第一项承诺'));
+  assert.ok(listP && /<w:br\b/.test(listP), '列表项 <li> 内的 <br> 应继续保留为段内软换行');
+
+  const afterTableXml = docXml.slice(docXml.indexOf('<w:tbl>'));
+  assert.match(afterTableXml, /服务期：365日历天[\s\S]*?<w:br\s*\/>[\s\S]*?质保按合同执行/, '表格单元格内的 <br> 应继续保留为软换行');
+});

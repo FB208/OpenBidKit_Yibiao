@@ -677,10 +677,11 @@ static class RestrictedHtmlDocumentRenderer
         return (IDocument)_parsedHtml.Clone(true);
     }
 
-    /// <summary>给标题、列表和图表标题加入临时标记，供 Word 后处理精确识别。</summary>
+    /// <summary>给标题、列表和图表标题加入临时标记，供 Word 后处理精确识别；顶层普通段落中的 &lt;br&gt; 先拆分为独立段落。</summary>
     static PreparedHtml PrepareHtml(string html, FormatReader format, bool outlineOnly = false)
     {
         var document = ParseHtml(html);
+        SplitTopLevelParagraphBreaks(document);
         var counters = new int[6];
         foreach (var heading in document.QuerySelectorAll("h1,h2,h3,h4,h5,h6"))
         {
@@ -721,6 +722,82 @@ static class RestrictedHtmlDocumentRenderer
         }
 
         return new PreparedHtml(document, tables);
+    }
+
+    /// <summary>判断元素是否位于表格单元格、列表项或配图内部（此类容器内的 &lt;br&gt; 保持原样）。</summary>
+    static bool IsInsideCompoundContainer(IElement element)
+    {
+        for (var parent = element.ParentElement; parent is not null; parent = parent.ParentElement)
+        {
+            if (parent.LocalName is "td" or "th" or "li" or "figure") return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 将正文顶层普通段落中的 &lt;br&gt; 拆分为多个独立 &lt;p&gt; 段落，
+    /// 避免两端对齐拉伸软回车短行及同段仅首行缩进导致的左边缘错位。
+    /// </summary>
+    static void SplitTopLevelParagraphBreaks(IDocument document)
+    {
+        var targets = document.QuerySelectorAll("p")
+            .Where(paragraph => paragraph.QuerySelector("br") is not null && !IsInsideCompoundContainer(paragraph))
+            .ToList();
+        foreach (var paragraph in targets)
+        {
+            var parent = paragraph.ParentElement;
+            if (parent is null) continue;
+            var lines = SplitInlineNodesByBreak(paragraph)
+                .Where(nodes => nodes.Any(node => !string.IsNullOrWhiteSpace(node.TextContent)))
+                .ToList();
+            if (lines.Count == 0) continue;
+            var originalId = paragraph.Id;
+            for (var lineIndex = 0; lineIndex < lines.Count; lineIndex += 1)
+            {
+                var nextParagraph = document.CreateElement("p");
+                if (lineIndex == 0 && !string.IsNullOrEmpty(originalId))
+                {
+                    nextParagraph.Id = originalId;
+                }
+                foreach (var node in lines[lineIndex])
+                {
+                    nextParagraph.AppendChild(node);
+                }
+                parent.InsertBefore(nextParagraph, paragraph);
+            }
+            paragraph.Remove();
+        }
+    }
+
+    /// <summary>按 &lt;br&gt; 递归切分行内 DOM 子树，保持跨行行内格式标签闭合。</summary>
+    static List<List<INode>> SplitInlineNodesByBreak(INode container)
+    {
+        var lines = new List<List<INode>> { new() };
+        foreach (var child in container.ChildNodes)
+        {
+            if (child is IElement { LocalName: "br" })
+            {
+                lines.Add(new List<INode>());
+                continue;
+            }
+            if (child is IElement element && element.QuerySelector("br") is not null)
+            {
+                var subLines = SplitInlineNodesByBreak(element);
+                for (var index = 0; index < subLines.Count; index += 1)
+                {
+                    if (index > 0) lines.Add(new List<INode>());
+                    if (subLines[index].Count > 0)
+                    {
+                        var wrapper = (IElement)element.Clone(false);
+                        foreach (var subNode in subLines[index]) wrapper.AppendChild(subNode);
+                        lines[^1].Add(wrapper);
+                    }
+                }
+                continue;
+            }
+            lines[^1].Add(child.Clone(true));
+        }
+        return lines;
     }
 
     /// <summary>记录每张源表格的行列角色，转换后据此设置单元格样式。</summary>
@@ -816,21 +893,24 @@ static class RestrictedHtmlDocumentRenderer
     }
 
     /// <summary>
-    /// 声明 Word 2013 及以上的兼容模式 15。
+    /// 声明 Word 2013 及以上的兼容模式 15 与软回车不拉伸（doNotExpandShiftReturn）。
     /// 不写兼容模式时 Word 按 2007 规则排版：百分比宽度的表格会把单元格左右边距加在栏宽之外，
     /// 满宽表格和章节页框只能写死绝对宽度，用户在 Word 里改页边距后就与标题段落边框错开。
+    /// 开启软回车不拉伸后，两端对齐的表格单元格或列表项内使用 &lt;br&gt; 换行时短行不会被强制拉满整宽。
     /// 不写打开时更新域：Word 打开时的更新在排版完成前执行，目录页码会被算成 1，导出提示用户打开后手动更新。
     /// </summary>
     static void AddDocumentSettings(MainDocumentPart mainPart)
     {
         var settingsPart = mainPart.AddNewPart<DocumentSettingsPart>();
-        settingsPart.Settings = new Wp.Settings(
-            new Wp.Compatibility(new Wp.CompatibilitySetting
-            {
-                Name = Wp.CompatSettingNameValues.CompatibilityMode,
-                Uri = "http://schemas.microsoft.com/office/word",
-                Val = "15",
-            }));
+        var compatibility = new Wp.Compatibility();
+        compatibility.AddChild(new Wp.DoNotExpandShiftReturn(), throwOnError: true);
+        compatibility.AddChild(new Wp.CompatibilitySetting
+        {
+            Name = Wp.CompatSettingNameValues.CompatibilityMode,
+            Uri = "http://schemas.microsoft.com/office/word",
+            Val = "15",
+        }, throwOnError: true);
+        settingsPart.Settings = new Wp.Settings(compatibility);
         settingsPart.Settings.Save();
     }
 

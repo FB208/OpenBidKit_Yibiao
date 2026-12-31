@@ -2301,6 +2301,45 @@ async function testJsonSkeletonsAndStrictValidators() {
     assert.equal(htmlBuildRes.tables_summary[0].body_rows, 2);
     assert.equal(htmlBuildRes.tables_summary[0].columns, 4);
 
+    // 验证 restricted-html-builder 顶层 paragraph 含 \n 或 <br>（含跨行 strong）时自动拆分为独立 <p> 块，表格单元格内换行保留 <br />
+    const multiLineBuildRes = executeRestrictedHtmlBuild({
+      section_id: 'n_multiline_summary',
+      mode: 'write_full',
+      blocks: [
+        {
+          type: 'paragraph',
+          id: 's_3_p001',
+          inline_html: '项目名称：天津港运维项目<br>项目编号：ZXGP-2024-F-107<br><strong>包号：/<br>单位：元</strong>',
+        },
+        {
+          type: 'table',
+          id: 's_3_tbl001',
+          preset: 'headerRow',
+          header_rows: [['序号', '备注']],
+          body_rows: [['1', '服务期一年\n含值守服务']],
+        },
+      ],
+    }, { contentBodyDir: smallPricingDir, sessionWorkspaceDir: smallPricingDir });
+    assert.equal(multiLineBuildRes.structure_valid, true);
+    assert.equal(multiLineBuildRes.block_count, 5, '4 行段落 + 1 张表应拆出 5 个顶层块');
+    assert.equal(multiLineBuildRes.block_ids[0], 's_3_p001');
+    const multiLineHtml = fs.readFileSync(path.join(smallPricingDir, '正文/n_multiline_summary.html'), 'utf8');
+    assert.doesNotMatch(multiLineHtml.split('<table')[0], /<br\b/i, '顶层 <p> 内不得残留 <br>');
+    assert.match(multiLineHtml, /<p id="s_3_p001">项目名称：天津港运维项目<\/p>/);
+    assert.match(multiLineHtml, /<strong>包号：\/<\/strong><\/p>/);
+    assert.match(multiLineHtml, /<strong>单位：元<\/strong><\/p>/);
+    assert.match(multiLineHtml.slice(multiLineHtml.indexOf('<table')), /服务期一年<br \/>含值守服务/, '单元格内换行仍保留 <br />');
+
+    const replacedMultiRes = executeRestrictedHtmlBuild({
+      section_id: 'n_multiline_summary',
+      mode: 'replace_blocks',
+      blocks: [
+        { type: 'paragraph', target_id: 's_3_p001', text: '项目名称：替换后项目\n项目联系人：王工' },
+      ],
+    }, { contentBodyDir: smallPricingDir, sessionWorkspaceDir: smallPricingDir });
+    assert.equal(replacedMultiRes.structure_valid, true);
+    assert.equal(replacedMultiRes.block_count, 2, 'replace_blocks 多行段落也应拆分为 2 个独立 <p> 块');
+
     // 9h) 核验规则页码第 1 步空 tables: [] 探针直返 rule_spec（大表自动折叠 + 阶段验收仍严格拦截）与通用正文知识库动态裁剪/移除死产物清单
     const { RULE_PAGE_OUTPUT_FILE } = require('../electron/services/contentTools/businessAndRuleValidatorTool.cjs');
     const buildRuleSandboxHelper = (extraRowCount = 1) => ({

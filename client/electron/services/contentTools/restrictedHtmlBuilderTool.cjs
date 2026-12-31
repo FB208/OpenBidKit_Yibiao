@@ -100,7 +100,45 @@ function verifyTableGrid(headerRows, bodyRows, tableLabel) {
   return expectedCols || 0;
 }
 
-// 将单个结构化 block 对象构建为带 <!-- yibiao:block --> 标记的受限 HTML 顶层块。
+// 按 <br> 递归切分行内 HTML 为多行独立片段，保留跨行行内标签闭合结构并剔除空行。
+function splitInlineHtmlByBr(inlineHtml) {
+  const $ = load(`<div>${inlineHtml}</div>`, null, false);
+  function splitContainer(container) {
+    const lines = [[]];
+    for (const child of container.children || []) {
+      if (child.type === 'tag' && child.name === 'br') {
+        lines.push([]);
+        continue;
+      }
+      if (child.type === 'tag' && $(child).find('br').length > 0) {
+        const subLines = splitContainer(child);
+        const tag = child.name;
+        const attrs = Object.entries(child.attribs || {})
+          .map(([k, v]) => ` ${k}="${escapeHtml(v)}"`)
+          .join('');
+        subLines.forEach((seg, idx) => {
+          if (idx > 0) lines.push([]);
+          if (seg.length > 0) {
+            lines[lines.length - 1].push(`<${tag}${attrs}>${seg.join('')}</${tag}>`);
+          }
+        });
+        continue;
+      }
+      lines[lines.length - 1].push($.html(child));
+    }
+    return lines;
+  }
+  const root = $('div')[0];
+  return splitContainer(root)
+    .map(parts => parts.join('').trim())
+    .filter((segment) => {
+      if (!segment) return false;
+      const probe = load(`<div>${segment}</div>`, null, false);
+      return probe('div').text().trim().length > 0;
+    });
+}
+
+// 将单个结构化 block 对象构建为带 <!-- yibiao:block --> 标记的受限 HTML 顶层块（多行段落自动拆为多个独立 <p> 块）。
 function renderStructuredBlock(block, index, sectionPrefix, usedIds) {
   const type = String(block?.type || '').trim();
   const id = makeBlockId(block?.id, `${sectionPrefix}_${type || 'blk'}`, index, usedIds);
@@ -109,8 +147,15 @@ function renderStructuredBlock(block, index, sectionPrefix, usedIds) {
     const inner = block.inline_html !== undefined
       ? sanitizeOrVerifyInlineHtml(block.inline_html)
       : escapeHtml(block.text ?? '').replace(/\r?\n/g, '<br />');
-    if (!inner.trim()) throw new Error(`第 ${index + 1} 个块（paragraph）内容不能为空`);
-    return { id, html: `<!-- yibiao:block -->\n<p id="${escapeHtml(id)}">${inner}</p>` };
+    const segments = splitInlineHtmlByBr(inner);
+    if (!segments.length) throw new Error(`第 ${index + 1} 个块（paragraph）内容不能为空`);
+    const ids = segments.map((_seg, segIdx) => (segIdx === 0
+      ? id
+      : makeBlockId(block?.id ? `${id}_${segIdx + 1}` : '', `${sectionPrefix}_paragraph`, index + segIdx, usedIds)));
+    const html = segments
+      .map((seg, segIdx) => `<!-- yibiao:block -->\n<p id="${escapeHtml(ids[segIdx])}">${seg}</p>`)
+      .join('\n\n');
+    return { id: ids[0], ids, html };
   }
 
   if (type === 'list') {
@@ -232,7 +277,7 @@ function executeRestrictedHtmlBuild(params = {}, { contentBodyDir, sessionWorksp
     const usedIds = new Set();
     const rendered = blocks.map((block, idx) => {
       const built = renderStructuredBlock(block, idx, sectionPrefix, usedIds);
-      writtenBlockIds.push(built.id);
+      writtenBlockIds.push(...(built.ids || [built.id]));
       if (built.tableSummary) tablesSummary.push(built.tableSummary);
       return built.html;
     });
@@ -263,7 +308,7 @@ function executeRestrictedHtmlBuild(params = {}, { contentBodyDir, sessionWorksp
       const start = prevMarker ? prevMarker.start : elem.start;
       const end = elem.end;
       const built = renderStructuredBlock({ ...block, id: block.id || targetId }, idx, sectionPrefix, usedIds);
-      writtenBlockIds.push(built.id);
+      writtenBlockIds.push(...(built.ids || [built.id]));
       if (built.tableSummary) tablesSummary.push(built.tableSummary);
       edits.push({ start, end, text: built.html });
     });
