@@ -293,7 +293,7 @@ const imageProviderDefaults: ImageModelProfiles = {
     image_size: '1024x1024',
     request_mode: 'stream',
     concurrency_limit: 50,
-    status: 'untested',
+    status: 'unavailable',
     tested_at: '',
     last_error: '',
   },
@@ -437,15 +437,17 @@ function createDefaultImageModelProfiles(): ImageModelProfiles {
   }), {} as ImageModelProfiles);
 }
 
-// 固定官方生图运行参数，并保留档案中的测试结果。
-function normalizeImageModelProfile(provider: ImageModelProvider, profile?: Partial<ImageModelConfig>): ImageModelConfig {
+// 固定官方生图运行参数，其可用状态随官方账户密钥同步（无需测试）；其余服务商保留档案中的测试结果。
+function normalizeImageModelProfile(
+  provider: ImageModelProvider,
+  profile?: Partial<ImageModelConfig>,
+  officialApiKey = '',
+): ImageModelConfig {
   const defaults = imageProviderDefaults[provider];
   if (provider === 'official') {
     return {
       ...defaults,
-      status: profile?.status ?? defaults.status,
-      tested_at: profile?.tested_at ?? defaults.tested_at,
-      last_error: profile?.last_error ?? defaults.last_error,
+      status: officialApiKey.trim() ? 'available' : 'unavailable',
     };
   }
   const useProviderDefaultImageModel = provider === 'jinlong' && !String(profile?.model_name ?? '').trim();
@@ -524,21 +526,17 @@ function componentsFromState(components: SettingsPageState['components']): Compo
   };
 }
 
-function normalizeImageModelProfiles(profiles?: Partial<ImageModelProfiles>): ImageModelProfiles {
+function normalizeImageModelProfiles(profiles?: Partial<ImageModelProfiles>, officialApiKey = ''): ImageModelProfiles {
   return imageProviders.reduce((nextProfiles, provider) => ({
     ...nextProfiles,
-    [provider.value]: normalizeImageModelProfile(provider.value, profiles?.[provider.value]),
+    [provider.value]: normalizeImageModelProfile(provider.value, profiles?.[provider.value], officialApiKey),
   }), {} as ImageModelProfiles);
 }
 
-// 从设置草稿生成待保存档案，官方服务使用固定配置。
-function imageProfileFromState(imageModel: SettingsPageState['imageModel']): ImageModelConfig {
+// 从设置草稿生成待保存档案，官方服务使用固定配置和随密钥同步的可用状态。
+function imageProfileFromState(imageModel: SettingsPageState['imageModel'], officialApiKey = ''): ImageModelConfig {
   if (imageModel.provider === 'official') {
-    return normalizeImageModelProfile('official', {
-      status: imageModel.status,
-      tested_at: imageModel.tested_at,
-      last_error: imageModel.last_error,
-    });
+    return normalizeImageModelProfile('official', undefined, officialApiKey);
   }
   return {
     provider: imageModel.provider,
@@ -653,7 +651,7 @@ const initialState: SettingsPageState = {
   textModelProfiles: createDefaultTextModelProfiles(),
   officialApiModelType: 'cost-effective',
   imageModel: {
-    ...imageProviderDefaults.jinlong,
+    ...imageProviderDefaults.official,
   },
   imageModelProfiles: createDefaultImageModelProfiles(),
   components: normalizeComponentsState(),
@@ -781,12 +779,18 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
         const config = await window.yibiao.config.load();
         if (disposed || currentRevision !== revision) return;
         const apiKey = config.text_model_profiles.official.api_key;
+        const officialImageProfile = normalizeImageModelProfile('official', undefined, apiKey);
         setState((prev) => ({
           ...prev,
           textModel: prev.textModel.provider === 'official' ? { ...prev.textModel, api_key: apiKey } : prev.textModel,
           textModelProfiles: {
             ...prev.textModelProfiles,
             official: { ...prev.textModelProfiles.official, api_key: apiKey },
+          },
+          imageModel: prev.imageModel.provider === 'official' ? officialImageProfile : prev.imageModel,
+          imageModelProfiles: {
+            ...prev.imageModelProfiles,
+            official: officialImageProfile,
           },
         }));
         setSavedConfig((prev) => prev ? {
@@ -795,6 +799,11 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
           text_model_profiles: {
             ...prev.text_model_profiles,
             official: { ...prev.text_model_profiles.official, api_key: apiKey },
+          },
+          ...(prev.image_model.provider === 'official' ? { image_model: officialImageProfile } : {}),
+          image_model_profiles: {
+            ...prev.image_model_profiles,
+            official: officialImageProfile,
           },
         } : prev);
       } catch (error) {
@@ -841,8 +850,9 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
 
       const textModelProfiles = normalizeTextModelProfiles(config.text_model_profiles);
       const activeTextProfile = normalizeTextModelProfile(config.text_model_provider, textModelProfiles[config.text_model_provider]);
-      const imageModelProfiles = normalizeImageModelProfiles(config.image_model_profiles);
-      const activeImageProfile = normalizeImageModelProfile(config.image_model.provider, config.image_model);
+      const officialApiKey = textModelProfiles.official.api_key;
+      const imageModelProfiles = normalizeImageModelProfiles(config.image_model_profiles, officialApiKey);
+      const activeImageProfile = normalizeImageModelProfile(config.image_model.provider, config.image_model, officialApiKey);
       imageModelProfiles[activeImageProfile.provider] = activeImageProfile;
 
       setState((prev) => ({
@@ -879,10 +889,14 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
     [state.textModel.provider]: textProfileFromState(state.textModel),
   });
 
-  const getCurrentImageModelProfiles = (): ImageModelProfiles => ({
-    ...state.imageModelProfiles,
-    [state.imageModel.provider]: imageProfileFromState(state.imageModel),
-  });
+  const getCurrentImageModelProfiles = (): ImageModelProfiles => {
+    const officialApiKey = getCurrentTextModelProfiles().official.api_key;
+    return {
+      ...state.imageModelProfiles,
+      official: normalizeImageModelProfile('official', undefined, officialApiKey),
+      [state.imageModel.provider]: imageProfileFromState(state.imageModel, officialApiKey),
+    };
+  };
 
   const createClientConfig = (options: { includeAgentAutoAnswer?: boolean } = {}): ClientConfig => {
     const textModelProfiles = getCurrentTextModelProfiles();
@@ -1001,14 +1015,19 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
   const updateImageModelProvider = (provider: ImageModelProvider) => {
     setImageModels([]);
     setImageTestPreview(null);
-    setState((prev) => ({
-      ...prev,
-      imageModelProfiles: {
-        ...prev.imageModelProfiles,
-        [prev.imageModel.provider]: imageProfileFromState(prev.imageModel),
-      },
-      imageModel: normalizeImageModelProfile(provider, prev.imageModelProfiles[provider]),
-    }));
+    setState((prev) => {
+      const officialApiKey = prev.textModel.provider === 'official'
+        ? prev.textModel.api_key
+        : prev.textModelProfiles.official.api_key;
+      return {
+        ...prev,
+        imageModelProfiles: {
+          ...prev.imageModelProfiles,
+          [prev.imageModel.provider]: imageProfileFromState(prev.imageModel, officialApiKey),
+        },
+        imageModel: normalizeImageModelProfile(provider, prev.imageModelProfiles[provider], officialApiKey),
+      };
+    });
   };
 
   const saveClientConfig = async (config: ClientConfig) => {
@@ -1590,7 +1609,7 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
         profiles: getCurrentImageModelProfiles(),
       }) !== JSON.stringify({
         provider: savedConfig.image_model.provider,
-        profiles: normalizeImageModelProfiles(savedConfig.image_model_profiles),
+        profiles: normalizeImageModelProfiles(savedConfig.image_model_profiles, savedConfig.text_model_profiles.official.api_key),
       });
     }
 
@@ -2141,15 +2160,17 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
 
       {activeTab === 'image-model' && (
         <section className={`settings-page-section${state.imageModel.provider === 'official' ? ' settings-official-api' : ''}`}>
-          <div className={`image-model-status is-${imageModelStatus}`}>
-            <div>
-              <strong>接口状态：{currentImageStatus.label}</strong>
-              <span>{currentImageStatus.description}</span>
-              {imageTestTime && <small>最近测试：{imageTestTime}</small>}
-              {imageModelStatus === 'unavailable' && state.imageModel.last_error && <small>失败原因：{state.imageModel.last_error}</small>}
+          {state.imageModel.provider !== 'official' && (
+            <div className={`image-model-status is-${imageModelStatus}`}>
+              <div>
+                <strong>接口状态：{currentImageStatus.label}</strong>
+                <span>{currentImageStatus.description}</span>
+                {imageTestTime && <small>最近测试：{imageTestTime}</small>}
+                {imageModelStatus === 'unavailable' && state.imageModel.last_error && <small>失败原因：{state.imageModel.last_error}</small>}
+              </div>
+              <em>{currentImageStatus.label}</em>
             </div>
-            <em>{currentImageStatus.label}</em>
-          </div>
+          )}
           <div className="settings-group-title">服务商配置</div>
           <div className="settings-list">
             <div className="settings-row">
@@ -2258,13 +2279,7 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
               modelControls={(
                 <div className="settings-row">
                   <div className="settings-row-copy"><strong>模型类型</strong></div>
-                  <div className="settings-control-with-action">
-                    <span>性价比优先</span>
-                    <button type="button" className="inline-action" onClick={testImageConfig} disabled={testingImageModel}>
-                      {testingImageModel && <InlineSpinner />}
-                      {testingImageModel ? '测试中' : '测试'}
-                    </button>
-                  </div>
+                  <span>性价比优先</span>
                 </div>
               )}
             />

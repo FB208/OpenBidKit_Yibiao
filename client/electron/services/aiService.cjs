@@ -580,10 +580,10 @@ function getEffectiveImageModelConfig(config) {
   };
 }
 
-// 按已保存的测试状态和实际请求配置判断生图是否可用。
+// 按已保存的测试状态和实际请求配置判断生图是否可用；官方生图无需测试，直接校验官方账户密钥。
 function getImageModelAvailability(config) {
   const imageConfig = getEffectiveImageModelConfig(config);
-  if (imageConfig.status !== 'available') {
+  if (imageConfig.provider !== 'official' && imageConfig.status !== 'available') {
     return { available: false, status: imageConfig.status || 'untested', message: '生图模型未测试可用' };
   }
 

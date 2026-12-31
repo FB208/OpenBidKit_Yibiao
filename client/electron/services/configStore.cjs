@@ -123,7 +123,7 @@ const defaultImageModelProfiles = {
     image_size: '1024x1024',
     request_mode: 'stream',
     concurrency_limit: 50,
-    status: 'untested',
+    status: 'unavailable',
     tested_at: '',
     last_error: '',
   },
@@ -210,7 +210,7 @@ const defaultConfig = {
   text_model_profiles: defaultTextModelProfiles,
   ...defaultTextModelProfiles.official,
   image_model: {
-    ...defaultImageModelProfiles.jinlong,
+    ...defaultImageModelProfiles.official,
   },
   image_model_profiles: defaultImageModelProfiles,
   components: {
@@ -448,16 +448,14 @@ function normalizeImageRatio(value) {
   return agnesImageRatios.includes(value) ? value : '1:1';
 }
 
-// 固定官方生图运行参数，并保存各服务商的测试结果。
-function normalizeImageModelProfile(provider, profile) {
+// 固定官方生图运行参数，其可用状态随官方账户密钥同步（无需测试）；其余服务商保留各自测试结果。
+function normalizeImageModelProfile(provider, profile, officialApiKey = '') {
   const defaults = defaultImageModelProfiles[provider];
   const source = profile || {};
   if (provider === 'official') {
     return {
       ...defaults,
-      status: source.status ?? defaults.status,
-      tested_at: source.tested_at ?? defaults.tested_at,
-      last_error: source.last_error ?? defaults.last_error,
+      status: String(officialApiKey || '').trim() ? 'available' : 'unavailable',
     };
   }
   const useProviderDefaultImageModel = provider === 'jinlong' && !String(source.model_name ?? '').trim();
@@ -480,12 +478,13 @@ function normalizeImageModelProfile(provider, profile) {
   };
 }
 
-function normalizeImageModelProfiles(sourceProfiles) {
+function normalizeImageModelProfiles(sourceProfiles, officialApiKey = '') {
   const profiles = {};
   imageModelProviders.forEach((provider) => {
     profiles[provider] = normalizeImageModelProfile(
       provider,
       sourceProfiles && typeof sourceProfiles === 'object' ? sourceProfiles[provider] : null,
+      officialApiKey,
     );
   });
   return profiles;
@@ -514,10 +513,11 @@ function normalizeConfig(config) {
     request_mode: 'stream',
   };
   const activeTextProfile = textModelProfiles[textModelProvider];
+  const officialApiKey = textModelProfiles.official.api_key;
   const sourceImageModel = source.image_model && typeof source.image_model === 'object' ? source.image_model : {};
   const imageModelProvider = isImageModelProvider(sourceImageModel.provider) ? sourceImageModel.provider : defaultConfig.image_model.provider;
-  const imageModelProfiles = normalizeImageModelProfiles(source.image_model_profiles);
-  imageModelProfiles[imageModelProvider] = normalizeImageModelProfile(imageModelProvider, sourceImageModel);
+  const imageModelProfiles = normalizeImageModelProfiles(source.image_model_profiles, officialApiKey);
+  imageModelProfiles[imageModelProvider] = normalizeImageModelProfile(imageModelProvider, sourceImageModel, officialApiKey);
   const activeImageProfile = imageModelProfiles[imageModelProvider];
   const hasGpuHardwareAccelerationEnabled = typeof source.gpu_hardware_acceleration_enabled === 'boolean';
   const hasGpuHardwareAccelerationConfigured = typeof source.gpu_hardware_acceleration_configured === 'boolean';

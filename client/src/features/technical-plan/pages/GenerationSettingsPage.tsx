@@ -350,15 +350,25 @@ function GenerationSettingsPage({
     setDraftKnowledgeDocumentIds(referenceKnowledgeDocumentIds);
   }, [referenceKnowledgeDocumentIds]);
 
+  // 读取生图状态与默认模板，并在官方账户登录/退出同步密钥后即时刷新生图可用状态。
   useEffect(() => {
     let cancelled = false;
-    window.yibiao?.config.load().then((config) => {
-      if (!cancelled) {
-        setImageModelStatus(config.image_model?.status || 'untested');
-        setDefaultExportTemplateId(config.technical_plan_default_export_template_id);
-      }
-    }).catch((error) => console.warn('读取用户配置失败', error));
-    return () => { cancelled = true; };
+    let revision = 0;
+    const syncConfig = () => {
+      const currentRevision = ++revision;
+      window.yibiao?.config.load().then((config) => {
+        if (!cancelled && currentRevision === revision) {
+          setImageModelStatus(config.image_model?.status || 'untested');
+          setDefaultExportTemplateId(config.technical_plan_default_export_template_id);
+        }
+      }).catch((error) => console.warn('读取用户配置失败', error));
+    };
+    const unsubscribe = window.yibiao?.officialAccount?.onStateChanged(() => { syncConfig(); });
+    syncConfig();
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
   }, []);
 
   useEffect(() => {
