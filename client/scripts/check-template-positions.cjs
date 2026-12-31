@@ -4941,3 +4941,127 @@ test('受限 HTML 顶层段落 <br> 自动拆分为独立段落且开启软回�
   const afterTableXml = docXml.slice(docXml.indexOf('<w:tbl>'));
   assert.match(afterTableXml, /服务期：365日历天[\s\S]*?<w:br\s*\/>[\s\S]*?质保按合同执行/, '表格单元格内的 <br> 应继续保留为软换行');
 });
+
+test('受限 HTML 满宽表格与章节页框表格均写入完整网格列宽与跨列/跨行单元格宽度（兼容 macOS WPS）', async () => {
+  const html = [
+    '<section data-yb-export-template="true" data-yb-export-page-template="true">',
+    '  <h1 data-yb-outline-number="4">开标分项一览表</h1>',
+    '  <p id="s_4_p001">单位：元</p>',
+    '  <table id="s_4_tbl001" data-yb-preset="headerRow">',
+    '    <caption>开标分项一览表</caption>',
+    '    <thead>',
+    '      <tr><th scope="col">项号</th><th scope="col">服务名称</th><th scope="col">总价</th><th scope="col">数量</th><th scope="col">备注</th></tr>',
+    '    </thead>',
+    '    <tbody>',
+    '      <tr><td>1</td><td>消防物联网远程监控系统运维服务</td><td>1563860.00</td><td>1 项</td><td>总价与开标一览表一致</td></tr>',
+    '      <tr><td colspan="5"><strong>其中</strong></td></tr>',
+    '      <tr><td colspan="2">分项名称</td><td>价格</td><td>数量</td><td>备注</td></tr>',
+    '      <tr><td rowspan="2" colspan="2">一、监控中心与 IDC 机房场地</td><td>132000.00</td><td>1 项</td><td>监控中心场地</td></tr>',
+    '      <tr><td>78000.00</td><td>1 项</td><td>IDC 机房机柜租赁</td></tr>',
+    '    </tbody>',
+    '  </table>',
+    '</section>',
+  ].join('\n');
+
+  const verifyTableGridAndCells = (docXml, modeLabel) => {
+    const sectMatch = docXml.match(/<w:sectPr\b[\s\S]*?<\/w:sectPr>/);
+    assert.ok(sectMatch, `${modeLabel}：应包含分节属性 sectPr`);
+    const pgSzMatch = sectMatch[0].match(/<w:pgSz\b[^>]*\bw:w="(\d+)"/);
+    const pgMarLeftMatch = sectMatch[0].match(/<w:pgMar\b[^>]*\bw:left="(\d+)"/);
+    const pgMarRightMatch = sectMatch[0].match(/<w:pgMar\b[^>]*\bw:right="(\d+)"/);
+    assert.ok(pgSzMatch && pgMarLeftMatch && pgMarRightMatch, `${modeLabel}：应包含纸张宽度与左右页边距`);
+    const expectedContentWidth = Number(pgSzMatch[1]) - Number(pgMarLeftMatch[1]) - Number(pgMarRightMatch[1]);
+
+    const tables = [...docXml.matchAll(/<w:tbl>[\s\S]*?<\/w:tbl>/g)].map((m) => m[0]);
+    assert.equal(tables.length, 1, `${modeLabel}：应生成 1 张顶层表格`);
+    const tblXml = tables[0];
+
+    const tblPrMatch = tblXml.match(/<w:tblPr>[\s\S]*?<\/w:tblPr>/);
+    assert.ok(tblPrMatch, `${modeLabel}：应包含 tblPr`);
+    assert.match(tblPrMatch[0], /<w:tblW\b(?=[^>]*\bw:type="pct")(?=[^>]*\bw:w="5000")[^>]*\/>/, `${modeLabel}：tblW 必须保持 pct 5000`);
+    assert.match(tblPrMatch[0], /<w:tblLayout\b[^>]*\bw:type="fixed"/, `${modeLabel}：满宽表格必须保持 fixed 固定布局`);
+
+    const gridMatch = tblXml.match(/<w:tblGrid>[\s\S]*?<\/w:tblGrid>/);
+    assert.ok(gridMatch, `${modeLabel}：应包含 tblGrid`);
+    const gridColTags = [...gridMatch[0].matchAll(/<w:gridCol\b[^>]*\/>/g)].map((m) => m[0]);
+    assert.equal(gridColTags.length, 5, `${modeLabel}：tblGrid 应包含 5 列`);
+    const gridWidths = gridColTags.map((tag, colIdx) => {
+      const widthMatch = tag.match(/\bw:w="(\d+)"/);
+      assert.ok(widthMatch && Number(widthMatch[1]) > 0, `${modeLabel}：第 ${colIdx + 1} 列 gridCol 必须包含正整数 w:w`);
+      return Number(widthMatch[1]);
+    });
+    const gridSum = gridWidths.reduce((sum, w) => sum + w, 0);
+    assert.equal(gridSum, expectedContentWidth, `${modeLabel}：gridCol 宽度总和应严格等于分节正文栏宽`);
+
+    const rows = [...tblXml.matchAll(/<w:tr\b[^>]*>[\s\S]*?<\/w:tr>/g)].map((m) => m[0]);
+    assert.ok(rows.length >= 6, `${modeLabel}：表格行数应完整`);
+    let sawFullSpan5 = false;
+    let sawPartialSpan2 = false;
+    let sawVMergeContinueSpan2 = false;
+
+    rows.forEach((rowXml, rowIdx) => {
+      const cells = [...rowXml.matchAll(/<w:tc\b[^>]*>[\s\S]*?<\/w:tc>/g)].map((m) => m[0]);
+      let colCursor = 0;
+      let rowWidthSum = 0;
+      cells.forEach((cellXml, cellIdx) => {
+        const tcPrMatch = cellXml.match(/<w:tcPr>([\s\S]*?)<\/w:tcPr>/);
+        assert.ok(tcPrMatch, `${modeLabel}：第 ${rowIdx + 1} 行第 ${cellIdx + 1} 格必须包含 tcPr`);
+        const tcPrInner = tcPrMatch[1];
+        const tcWMatch = tcPrInner.match(/<w:tcW\b(?=[^>]*\bw:type="dxa")(?=[^>]*\bw:w="(\d+)")[^>]*\/>/);
+        assert.ok(tcWMatch, `${modeLabel}：第 ${rowIdx + 1} 行第 ${cellIdx + 1} 格必须包含 dxa 类型的 tcW`);
+        const actualWidth = Number(tcWMatch[1]);
+        const spanMatch = tcPrInner.match(/<w:gridSpan\b[^>]*\bw:val="(\d+)"/);
+        const span = spanMatch ? Number(spanMatch[1]) : 1;
+        const expectedCellWidth = gridWidths.slice(colCursor, colCursor + span).reduce((sum, w) => sum + w, 0);
+        assert.equal(
+          actualWidth,
+          expectedCellWidth,
+          `${modeLabel}：第 ${rowIdx + 1} 行第 ${cellIdx + 1} 格（跨 ${span} 列）tcW=${actualWidth} 应等于所跨 gridCol 之和 ${expectedCellWidth}`,
+        );
+        // 校验 CT_TcPr 子元素顺序：tcW 必须位于 gridSpan / vMerge / tcBorders / shd / tcMar 之前
+        const tcWPos = tcPrInner.indexOf('<w:tcW');
+        for (const afterTag of ['<w:gridSpan', '<w:vMerge', '<w:tcBorders', '<w:shd', '<w:tcMar', '<w:vAlign']) {
+          const afterPos = tcPrInner.indexOf(afterTag);
+          if (afterPos >= 0) {
+            assert.ok(tcWPos < afterPos, `${modeLabel}：tcPr 中 <w:tcW> 必须排在 ${afterTag} 之前`);
+          }
+        }
+        if (span === 5) sawFullSpan5 = true;
+        if (span === 2) sawPartialSpan2 = true;
+        if (span === 2 && /<w:vMerge\b[^>]*\bw:val="continue"|<w:vMerge\s*\/>/.test(tcPrInner)) {
+          sawVMergeContinueSpan2 = true;
+        }
+        colCursor += span;
+        rowWidthSum += actualWidth;
+      });
+      assert.equal(colCursor, 5, `${modeLabel}：第 ${rowIdx + 1} 行所有单元格跨列之和应覆盖全部 5 列`);
+      assert.equal(rowWidthSum, expectedContentWidth, `${modeLabel}：第 ${rowIdx + 1} 行所有单元格 tcW 之和应等于正文栏宽`);
+    });
+
+    assert.ok(sawFullSpan5, `${modeLabel}：应覆盖 colspan=5 整行合并单元格`);
+    assert.ok(sawPartialSpan2, `${modeLabel}：应覆盖 colspan=2 局部合并单元格`);
+    assert.ok(sawVMergeContinueSpan2, `${modeLabel}：应覆盖 rowspan+colspan 的 vMerge 续格且零宽残留已被覆盖为真实跨列宽度`);
+  };
+
+  // 1. 关闭章节页框（普通满宽受限 HTML 表格）
+  const plainExported = await service.createRestrictedHtmlDocx(
+    html,
+    {
+      ...defaultExportFormat,
+      heading_border: { ...(defaultExportFormat.heading_border || {}), enabled: false },
+    },
+    { wholeDocument: true },
+  );
+  verifyTableGridAndCells(new AdmZip(Buffer.from(plainExported.bytes)).readAsText('word/document.xml'), '关闭章节页框');
+
+  // 2. 开启章节页框（正文段与业务表融合为同一张平面网格表）
+  const framedExported = await service.createRestrictedHtmlDocx(
+    html,
+    {
+      ...defaultExportFormat,
+      heading_border: { ...(defaultExportFormat.heading_border || {}), enabled: true, border_color: '#cfd8ee' },
+    },
+    { wholeDocument: true },
+  );
+  verifyTableGridAndCells(new AdmZip(Buffer.from(framedExported.bytes)).readAsText('word/document.xml'), '开启章节页框');
+});

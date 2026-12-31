@@ -1638,7 +1638,7 @@ static class RestrictedHtmlDocumentRenderer
         {
             var table = tables[tableIndex];
             var spec = tableIndex < tableSpecs.Count ? tableSpecs[tableIndex] : null;
-            ApplyTableProperties(table, format);
+            var columnWidths = ApplyTableProperties(table, format);
             var rows = table.Elements<Wp.TableRow>().ToList();
             for (var rowIndex = 0; rowIndex < rows.Count; rowIndex += 1)
             {
@@ -1654,6 +1654,7 @@ static class RestrictedHtmlDocumentRenderer
                     rowProperties.Append(new Wp.CantSplit(), new Wp.TableHeader());
                 }
                 var cells = rows[rowIndex].Elements<Wp.TableCell>().ToList();
+                var column = 0;
                 for (var cellIndex = 0; cellIndex < cells.Count; cellIndex += 1)
                 {
                     var role = spec is not null
@@ -1661,7 +1662,7 @@ static class RestrictedHtmlDocumentRenderer
                         && cellIndex < spec.Rows[rowIndex].Cells.Count
                             ? spec.Rows[rowIndex].Cells[cellIndex]
                             : CellRole.Body;
-                    ApplyTableCell(cells[cellIndex], format, role);
+                    column = ApplyTableCell(cells[cellIndex], format, role, columnWidths, column);
                 }
             }
         }
@@ -1679,13 +1680,29 @@ static class RestrictedHtmlDocumentRenderer
         return Math.Max(gridCols, rowCols);
     }
 
-    /// <summary>覆盖 HTML 转换器的默认表格轮廓，使用模板配置；逻辑列数 ≥ 8 列的宽表自动将单元格左右内边距收窄为 2pt（不改变字号）。</summary>
-    static void ApplyTableProperties(Wp.Table table, FormatReader format)
+    /// <summary>按总栏宽均分逻辑列宽（单位 twips），余数补在末列，保证各列均为正整数且总和与栏宽一致。</summary>
+    static int[] BuildUniformColumnWidths(int totalWidth, int columnCount)
+    {
+        var count = Math.Max(1, columnCount);
+        var safeTotal = Math.Max(count, totalWidth);
+        var baseWidth = safeTotal / count;
+        var widths = new int[count];
+        for (var index = 0; index < count - 1; index += 1)
+        {
+            widths[index] = baseWidth;
+        }
+        widths[count - 1] = safeTotal - baseWidth * (count - 1);
+        return widths;
+    }
+
+    /// <summary>覆盖 HTML 转换器的默认表格轮廓，使用模板配置；逻辑列数 ≥ 8 列的宽表自动将单元格左右内边距收窄为 2pt（不改变字号），满宽顶层表同步写入列网格宽度。</summary>
+    static int[]? ApplyTableProperties(Wp.Table table, FormatReader format)
     {
         var style = format.Section("table");
         var properties = table.GetFirstChild<Wp.TableProperties>() ?? table.PrependChild(new Wp.TableProperties());
         WordStructure.ClearContent(properties);
         var fullWidth = format.Bool(style, "full_width", true);
+        var columnCount = Math.Max(1, GetTableLogicalColumnCount(table));
         // 满宽表格按栏宽 100%，用户在 Word 里改页边距或分栏后随之调整；嵌套表格相对父单元格。
         // 依赖 AddDocumentSettings 的兼容模式 15：外沿正好落在页边距上，不再外扩单元格边距。
         properties.AppendChild(new Wp.TableWidth
@@ -1709,7 +1726,7 @@ static class RestrictedHtmlDocumentRenderer
         });
 
         var padding = Math.Max(0, (int)Math.Round(format.Number(style, "cell_padding_pt", 6) * 20));
-        var horizontalPadding = GetTableLogicalColumnCount(table) >= 8
+        var horizontalPadding = columnCount >= 8
             ? Math.Min(padding, (int)Math.Round(2 * 20.0))
             : padding;
         properties.AppendChild(new Wp.TableCellMarginDefault(
@@ -1717,10 +1734,22 @@ static class RestrictedHtmlDocumentRenderer
             new Wp.TableCellLeftMargin { Width = (short)Math.Min(short.MaxValue, horizontalPadding), Type = Wp.TableWidthValues.Dxa },
             new Wp.BottomMargin { Width = padding.ToString(CultureInfo.InvariantCulture), Type = Wp.TableWidthUnitValues.Dxa },
             new Wp.TableCellRightMargin { Width = (short)Math.Min(short.MaxValue, horizontalPadding), Type = Wp.TableWidthValues.Dxa }));
+
+        if (!fullWidth || table.Parent is not Wp.Body) return null;
+        var columnWidths = BuildUniformColumnWidths(ContentWidthTwips(format), columnCount);
+        var grid = new Wp.TableGrid(columnWidths.Select(width =>
+            new Wp.GridColumn { Width = width.ToString(CultureInfo.InvariantCulture) }));
+        WordStructure.SetSingleChild(table, grid);
+        return columnWidths;
     }
 
-    /// <summary>应用表头、首列或普通单元格的独立样式。</summary>
-    static void ApplyTableCell(Wp.TableCell cell, FormatReader format, CellRole role)
+    /// <summary>应用表头、首列或普通单元格的独立样式，并按所跨网格列写入单元格宽度。</summary>
+    static int ApplyTableCell(
+        Wp.TableCell cell,
+        FormatReader format,
+        CellRole role,
+        int[]? columnWidths,
+        int column)
     {
         var table = format.Section("table");
         var style = format.Child(table, role switch
@@ -1730,6 +1759,26 @@ static class RestrictedHtmlDocumentRenderer
             _ => "body_cell",
         });
         var properties = cell.GetFirstChild<Wp.TableCellProperties>() ?? cell.PrependChild(new Wp.TableCellProperties());
+        var span = Math.Max(1, properties.GridSpan?.Val?.Value ?? 1);
+        var endColumn = column + span;
+        if (columnWidths is not null)
+        {
+            var spannedWidth = 0;
+            for (var colIndex = column; colIndex < endColumn; colIndex += 1)
+            {
+                spannedWidth += columnWidths[Math.Min(colIndex, columnWidths.Length - 1)];
+            }
+            WordStructure.SetSingleChild(properties, new Wp.TableCellWidth
+            {
+                Type = Wp.TableWidthUnitValues.Dxa,
+                Width = Math.Max(1, spannedWidth).ToString(CultureInfo.InvariantCulture),
+            });
+        }
+        else
+        {
+            WordStructure.RemoveChildren<Wp.TableCellWidth>(properties);
+        }
+
         WordStructure.SetSingleChild(properties, new Wp.Shading
         {
             Val = Wp.ShadingPatternValues.Clear,
@@ -1774,6 +1823,7 @@ static class RestrictedHtmlDocumentRenderer
                 role == CellRole.Header ? true : null,
                 null);
         }
+        return endColumn;
     }
 
     /// <summary>将转换器生成的列表编号统一改成模板选择的项目符号和序号。</summary>
@@ -2196,7 +2246,7 @@ static class RestrictedHtmlDocumentRenderer
         foreach (var element in content)
         {
             if (element is Wp.Paragraph paragraph)
-                result.AppendChild(CreateChapterBodyRow(paragraph, grid.Length - 1, color, captions.Contains(paragraph)));
+                result.AppendChild(CreateChapterBodyRow(paragraph, grid.Length - 1, width, color, captions.Contains(paragraph)));
             else if (element is Wp.Table table)
                 AppendChapterTableRows(result, table, tableBoundaries[table], grid, color);
         }
@@ -2210,13 +2260,18 @@ static class RestrictedHtmlDocumentRenderer
     }
 
     /// <summary>正文留白改由单元格承担，保留首行缩进、列表编号、图片与原有同页关联。</summary>
-    static Wp.TableRow CreateChapterBodyRow(Wp.Paragraph source, int columns, string color, bool caption)
+    static Wp.TableRow CreateChapterBodyRow(Wp.Paragraph source, int columns, int width, string color, bool caption)
     {
         var paragraph = WordStructure.Detach(source);
         var properties = EnsureParagraphProperties(paragraph);
         WordStructure.RemoveChildren<Wp.ParagraphBorders>(properties);
         if (caption) properties.GetFirstChild<Wp.SpacingBetweenLines>()!.After = "0";
         var cellProperties = new Wp.TableCellProperties(
+            new Wp.TableCellWidth
+            {
+                Type = Wp.TableWidthUnitValues.Dxa,
+                Width = width.ToString(CultureInfo.InvariantCulture),
+            },
             new Wp.GridSpan { Val = columns },
             new Wp.TableCellBorders(
                 CreateTableBorder<Wp.TopBorder>(color, caption ? 6U : 0U), CreateTableBorder<Wp.LeftBorder>(color, 6),
@@ -2245,10 +2300,14 @@ static class RestrictedHtmlDocumentRenderer
             foreach (var cell in row.Elements<Wp.TableCell>())
             {
                 var properties = cell.TableCellProperties ?? cell.PrependChild(new Wp.TableCellProperties());
-                var span = properties.GridSpan?.Val?.Value ?? 1;
-                var endColumn = column + span;
+                var span = Math.Max(1, properties.GridSpan?.Val?.Value ?? 1);
+                var endColumn = Math.Min(sourceGrid.Length - 1, column + span);
                 WordStructure.SetSingleChild(properties, new Wp.GridSpan { Val = Array.BinarySearch(grid, sourceGrid[endColumn]) - Array.BinarySearch(grid, sourceGrid[column]) });
-                WordStructure.RemoveChildren<Wp.TableCellWidth>(properties);
+                WordStructure.SetSingleChild(properties, new Wp.TableCellWidth
+                {
+                    Type = Wp.TableWidthUnitValues.Dxa,
+                    Width = Math.Max(1, sourceGrid[endColumn] - sourceGrid[column]).ToString(CultureInfo.InvariantCulture),
+                });
                 var borders = properties.GetFirstChild<Wp.TableCellBorders>() ?? AddChild(properties, new Wp.TableCellBorders());
                 WordStructure.SetSingleChild(borders, CopyChapterCellBorder<Wp.TopBorder>(borders.GetFirstChild<Wp.TopBorder>() ?? (rowIndex == 0 ? tableBorders.GetFirstChild<Wp.TopBorder>() : (Wp.BorderType?)tableBorders.GetFirstChild<Wp.InsideHorizontalBorder>())));
                 WordStructure.SetSingleChild(borders, column == 0 ? CreateTableBorder<Wp.LeftBorder>(color, 6) : CopyChapterCellBorder<Wp.LeftBorder>(borders.GetFirstChild<Wp.LeftBorder>() ?? (Wp.BorderType?)tableBorders.GetFirstChild<Wp.InsideVerticalBorder>()));
@@ -2376,21 +2435,13 @@ static class RestrictedHtmlDocumentRenderer
         });
         WordStructure.SetSingleChild(properties, new Wp.TableLayout { Type = Wp.TableLayoutValues.Fixed });
 
-        // 与 exportService.cjs 的 tableColumnWidths 一致：均分逻辑列，余量补在末列。
-        var columnCount = table.Elements<Wp.TableRow>().Max(row => row.Elements<Wp.TableCell>()
-            .Sum(cell => cell.TableCellProperties?.GridSpan?.Val?.Value ?? 1));
-        var columnWidth = width / columnCount;
-        var grid = new Wp.TableGrid();
-        for (var index = 0; index < columnCount; index += 1)
-        {
-            grid.AppendChild(new Wp.GridColumn
-            {
-                Width = (columnWidth + (index == columnCount - 1 ? width % columnCount : 0))
-                    .ToString(CultureInfo.InvariantCulture),
-            });
-        }
+        // 与满宽业务表一致：均分逻辑列，余量补在末列。
+        var columnCount = Math.Max(1, GetTableLogicalColumnCount(table));
+        var columnWidths = BuildUniformColumnWidths(width, columnCount);
+        var grid = new Wp.TableGrid(columnWidths.Select(colWidth =>
+            new Wp.GridColumn { Width = colWidth.ToString(CultureInfo.InvariantCulture) }));
         WordStructure.SetSingleChild(table, grid);
-        // 列宽由新网格统一，去掉转换器的旧首选宽度，保留跨列与跨行合并。
+        // 列宽由新网格统一，先去掉转换器的旧首选宽度，合并入页框表时再按共同网格写入精确 dxa。
         foreach (var cell in table.Elements<Wp.TableRow>().SelectMany(row => row.Elements<Wp.TableCell>()))
         {
             if (cell.TableCellProperties is { } cellProperties) WordStructure.RemoveChildren<Wp.TableCellWidth>(cellProperties);
