@@ -292,8 +292,7 @@ OpenBidKit_Yibiao/
 ├── openxmlhelper/         # .NET 10 Word / Open XML 排版与暗标处理助手
 ├── analytics/             # Cloudflare Worker 在线服务与管理后台
 ├── sql/                   # 工作区 SQLite 目标表结构
-├── assets/                # README 视觉资产与 Star History 图表
-└── screenshots/           # 赞助商与交流群图片资源
+└── assets/                # README 视觉资产、赞助商/友链图与 Star History 图表
 ```
 
 </details>
@@ -314,7 +313,7 @@ OpenBidKit_Yibiao/
   </tr>
   <tr>
     <td width="240" align="center" valign="middle">
-      <img src="./screenshots/dianbiaocha.webp" width="220" alt="电标查微信小程序二维码" />
+      <img src="./assets/readme/dianbiaocha.webp" width="220" alt="电标查微信小程序二维码" />
     </td>
     <td>
       <strong>电标查</strong> 是一款专注国网招投标信息查询的免费微信小程序，支持按地区、时间及关键词检索公告与中标项目、订阅动态并一键分享企业业绩，微信扫码即可使用。

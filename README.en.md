@@ -292,8 +292,7 @@ OpenBidKit_Yibiao/
 ├── openxmlhelper/         # .NET 10 Word / Open XML formatting & blind-bid helper
 ├── analytics/             # Cloudflare Worker online services & dashboard
 ├── sql/                   # Target workspace SQLite schema
-├── assets/                # README visual assets & Star History charts
-└── screenshots/           # Partner QR & media assets
+└── assets/                # README visual assets, partner media & Star History charts
 ```
 
 </details>
@@ -314,7 +313,7 @@ OpenBidKit_Yibiao/
   </tr>
   <tr>
     <td width="240" align="center" valign="middle">
-      <img src="./screenshots/dianbiaocha.webp" width="220" alt="DianBiaoCha WeChat Mini Program QR Code" />
+      <img src="./assets/readme/dianbiaocha.webp" width="220" alt="DianBiaoCha WeChat Mini Program QR Code" />
     </td>
     <td>
       <strong>DianBiaoCha</strong> is a permanently free WeChat mini program for searching State Grid tender information. Tender notices and contract award information are continuously updated and searchable by region, date, and keyword. View companies' awarded projects, number of lots won, award amounts, and rankings. Follow regions or companies to see new updates in your subscription feed, and share contract award records with a single tap. Scan the QR code with WeChat to get started.
