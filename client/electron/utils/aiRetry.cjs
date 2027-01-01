@@ -110,7 +110,7 @@ function copyAiRequestErrorMeta(source, target) {
     target.aiRequestRetryable = Boolean(source.aiRequestRetryable);
   }
 
-  if (source.code === 'AI_BALANCE_INSUFFICIENT') {
+  if (source.code === 'AI_BALANCE_INSUFFICIENT' || source.code === 'AI_UPSTREAM_UNAVAILABLE') {
     target.code = source.code;
   }
 
@@ -127,9 +127,14 @@ function copyAiRequestErrorMeta(source, target) {
   return target;
 }
 
-// 判断 AI 请求错误是否允许自动重试；队列暂停与余额不足不重试。
+// 判断 AI 请求错误是否允许自动重试；队列暂停、余额不足与服务商连续故障熔断不重试。
 function isRetryableAiRequestError(error) {
-  if (!error || error?.code === 'AI_QUEUE_SCOPE_PAUSED' || error?.code === 'AI_BALANCE_INSUFFICIENT') {
+  if (
+    !error
+    || error?.code === 'AI_QUEUE_SCOPE_PAUSED'
+    || error?.code === 'AI_BALANCE_INSUFFICIENT'
+    || error?.code === 'AI_UPSTREAM_UNAVAILABLE'
+  ) {
     return false;
   }
 

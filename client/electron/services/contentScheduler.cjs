@@ -1,6 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { isInsufficientBalanceError } = require('../utils/aiHttpError.cjs');
+const { isScopeHaltedError } = require('../utils/aiBatchGuard.cjs');
 const { AI_QUEUE_SCOPE_PAUSED } = require('../utils/aiRequestQueue.cjs');
 const contentRules = require('./contentRules/index.cjs');
 const { executeAgentTask, resumeWaitingReviewTask } = require('./contentExecutors/agentTaskExecutor.cjs');
@@ -1238,7 +1238,7 @@ async function runContentSchedule({
           }
           return;
         }
-        const currentBalanceError = isInsufficientBalanceError(err) ? err : aiService?.getScopeHaltedError?.();
+        const currentBalanceError = isScopeHaltedError(err) ? err : aiService?.getScopeHaltedError?.();
         if (currentBalanceError) {
           if (!balanceHaltedError) {
             balanceHaltedError = currentBalanceError;

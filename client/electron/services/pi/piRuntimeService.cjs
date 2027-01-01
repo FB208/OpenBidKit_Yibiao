@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { getDeveloperLogsDir } = require('../../utils/paths.cjs');
 const { AI_QUEUE_SCOPE_PAUSED } = require('../../utils/aiRequestQueue.cjs');
+const { isScopeHaltedError } = require('../../utils/aiBatchGuard.cjs');
 const { AI_BALANCE_INSUFFICIENT, isInsufficientBalanceError } = require('../../utils/aiHttpError.cjs');
 const { getAiRequestActivity, runWithAiRequestActivity, notifyAiResponse } = require('../../utils/aiRequestActivity.cjs');
 const { createAgentOpenAiProxy } = require('../agent/agentOpenAiProxy.cjs');
@@ -206,19 +207,42 @@ function extractAssistantText(messages = []) {
   return extractMessageText(assistant);
 }
 
+// 解包本地代理转发上游异常时生成的 JSON 包装文本（如 500: {"message":"...","type":"proxy_error"}），还原可读报错。
+function unwrapPiProxyErrorMessage(value) {
+  const restored = restorePiErrorMessage(value);
+  const match = restored.match(/^(?:(\d{3})\s*:\s*)?(\{[\s\S]*\})$/);
+  if (!match) return { message: restored, httpStatus: 0 };
+  const httpStatus = match[1] ? Number(match[1]) : 0;
+  try {
+    const parsed = JSON.parse(match[2]);
+    const inner = parsed?.error && typeof parsed.error === 'object' ? parsed.error : parsed;
+    const message = typeof inner?.message === 'string' ? inner.message.trim() : '';
+    if (!message) return { message: restored, httpStatus };
+    if (inner?.type === 'proxy_error') return { message, httpStatus };
+    const formatted = httpStatus && httpStatus !== 402 && !message.includes(`HTTP ${httpStatus}`)
+      ? `AI 服务商返回 HTTP ${httpStatus} 错误：${message}`
+      : message;
+    return { message: formatted, httpStatus };
+  } catch {
+    return { message: restored, httpStatus };
+  }
+}
+
 function getAssistantError(messages = []) {
   const assistant = [...messages].reverse().find((message) => message?.role === 'assistant');
   return assistant?.stopReason === 'error'
-    ? restorePiErrorMessage(assistant.errorMessage || 'Pi Agent 模型请求失败')
+    ? unwrapPiProxyErrorMessage(assistant.errorMessage || 'Pi Agent 模型请求失败').message
     : '';
 }
 
 function getAssistantErrorDetails(messages = []) {
   const assistant = [...messages].reverse().find((message) => message?.role === 'assistant');
   if (!assistant || assistant.stopReason !== 'error') return null;
+  const unwrapped = unwrapPiProxyErrorMessage(assistant.errorMessage || 'Pi Agent 模型请求失败');
   return {
     stop_reason: assistant.stopReason,
-    error_message: restorePiErrorMessage(assistant.errorMessage || 'Pi Agent 模型请求失败'),
+    error_message: unwrapped.message,
+    http_status: unwrapped.httpStatus,
     api: assistant.api || '',
     provider: assistant.provider || '',
     model: assistant.model || '',
@@ -1059,8 +1083,8 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
         waitForUser: (waiter, waitMessage, waitState) => waitForExternalUser(waiter, waitMessage, taskToken, waitState),
       });
 
-      // 将队列作用域已记录的欠费熔断或 Pi 返回的 402 错误归一为带标准错误码的友好欠费异常。
-      const resolveBalanceInsufficientError = (error) => {
+      // 识别队列作用域熔断（402 / 连续 10 次失败）或未拿到模型回复的底层通信错误，直接终止重试并透出真实错误。
+      const resolveFatalAiChannelError = (error) => {
         const scopeError = activeTask?.queue_scope_id ? aiService?.getScopeHaltedError?.(activeTask.queue_scope_id) : null;
         if (scopeError) return scopeError;
         if (isInsufficientBalanceError(error)) {
@@ -1068,13 +1092,16 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
           return error;
         }
         const rawMsg = String(error?.message || '').trim();
-        if (/^402\b/.test(rawMsg)) {
+        if (/^402\b/.test(rawMsg) || error?.piAssistantError?.http_status === 402) {
           const cleanMsg = rawMsg.replace(/^402[:\s]+/, '').trim() || 'AI 服务商账户余额不足（HTTP 402），请充值或更换模型后点击继续。';
           const balanceErr = new Error(cleanMsg);
           balanceErr.code = AI_BALANCE_INSUFFICIENT;
           balanceErr.status = 402;
           balanceErr.statusCode = 402;
           return balanceErr;
+        }
+        if (isScopeHaltedError(error) || error?.isAiRequestError === true || Boolean(error?.piAssistantError)) {
+          return error;
         }
         return null;
       };
@@ -1122,12 +1149,12 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
           });
         } catch (error) {
           if (activeController.signal.aborted) throw activeController.signal.reason;
-          const balanceError = resolveBalanceInsufficientError(error);
-          if (balanceError) throw balanceError;
+          const channelError = resolveFatalAiChannelError(error);
+          if (channelError && isScopeHaltedError(channelError)) throw channelError;
           if (error?.code === AI_QUEUE_SCOPE_PAUSED) throw error;
           const noop = isCompactionNoopError(error);
           // 可选压缩只用于缩减上下文，失败时保留原上下文继续下一阶段。
-          if (!noop && !pending.compaction_optional) throw error;
+          if (!noop && !pending.compaction_optional) throw channelError || error;
           completed = noop;
           touchActivity({
             task_token: taskToken,
@@ -1266,21 +1293,27 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
             if (activeController.signal.aborted) throw activeController.signal.reason;
             const assistantError = getAssistantError(session.messages);
             if (assistantError) {
+              const details = getAssistantErrorDetails(session.messages);
               const error = new Error(assistantError);
-              error.piAssistantError = getAssistantErrorDetails(session.messages);
+              error.piAssistantError = details;
+              if (details?.http_status === 402) {
+                error.code = AI_BALANCE_INSUFFICIENT;
+                error.status = 402;
+                error.statusCode = 402;
+              }
               throw error;
             }
             assistantText = summaryEnabled ? extractAssistantText(session.messages) : '';
             ({ candidate, report, restored } = await checkSubmission(submission.attempts + 1));
           } catch (error) {
             if (activeController.signal.aborted) throw activeController.signal.reason || error;
-            const balanceError = resolveBalanceInsufficientError(error);
-            if (balanceError) {
+            const channelError = resolveFatalAiChannelError(error);
+            if (channelError) {
               if (pendingRepairBackups) {
                 pendingRepairBackups.restore();
                 pendingRepairBackups = null;
               }
-              throw balanceError;
+              throw channelError;
             }
             if (executionRetries >= maxRetries) {
               if (pendingRepairBackups) {

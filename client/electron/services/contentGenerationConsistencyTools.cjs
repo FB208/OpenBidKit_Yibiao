@@ -6,9 +6,8 @@ const cheerio = require('cheerio');
 const { SUBMISSION_FIX_TOOL, editContentSections, batchResponse } = require('./contentGenerationEditTools.cjs');
 const { TASK_FILE_WRITING, LIST_DIR, LIST_FILES, taskFilePath, readTaskFile, writeListFile, readListFile } = require('./contentGenerationTaskFiles.cjs');
 const { warmPromptPrefix, sharedPrefixMessages } = require('../utils/promptPrefixCache.cjs');
-const { isInsufficientBalanceError } = require('../utils/aiHttpError.cjs');
 const { AI_QUEUE_SCOPE_PAUSED } = require('../utils/aiRequestQueue.cjs');
-const { AI_UPSTREAM_UNAVAILABLE, createAiBatchGuard, isBatchCancelled } = require('../utils/aiBatchGuard.cjs');
+const { isBatchCancelled, isScopeHaltedError } = require('../utils/aiBatchGuard.cjs');
 const { loadPiModules } = require('./pi/piSessionFactory.cjs');
 
 // 修改较多小节时通过 repair-sections 并发派发；主 Agent 也可直接修改少量小节，结果在提交时校验。
@@ -396,7 +395,6 @@ async function checkLedgerSections({ aiService, workspaceDir, contentBodyDir = w
     path.join(workspaceDir, '全局事实设定.md'),
   ].find(p => fs.existsSync(p));
   const report = (items, extra) => reportExtraction(onActivity, total, items, extra);
-  const guard = createAiBatchGuard({ signal });
   const system = buildExtractionSystem();
   const sharedInput = `全局事实设定（完整内容）：\n${factsPath ? fs.readFileSync(factsPath, 'utf8') : '未设定全局事实。'}`;
   ledger.failures ||= {};
@@ -405,7 +403,7 @@ async function checkLedgerSections({ aiService, workspaceDir, contentBodyDir = w
       aiService,
       messages: sharedPrefixMessages(system, sharedInput),
       responseFormat: { type: 'json_object' },
-      signal: guard.signal,
+      signal,
       onActivity,
       logTitle: '一致性核对-公共前缀预热',
       label: '一致性核对公共材料',
@@ -413,7 +411,7 @@ async function checkLedgerSections({ aiService, workspaceDir, contentBodyDir = w
   }
   const results = await Promise.allSettled(pending.map(async section => {
     try {
-      guard.signal.throwIfAborted();
+      signal?.throwIfAborted();
       report([{ id: section.id, status: 'running' }]);
       const html = readBody(section.file);
       const blocks = auditBlocks(html);
@@ -425,7 +423,7 @@ async function checkLedgerSections({ aiService, workspaceDir, contentBodyDir = w
         return labels.get(raw) || (ids.has(raw) ? raw : '');
       };
       const result = await aiService.requestJson({
-        signal: guard.signal, logTitle: `一致性核对-${section.number}-${section.title}`, progressLabel: `一致性核对 ${section.number}`,
+        signal, logTitle: `一致性核对-${section.number}-${section.title}`, progressLabel: `一致性核对 ${section.number}`,
         failureMessage: `小节 ${section.number} ${section.title} 的一致性核对结果无效`,
         messages: sharedPrefixMessages(system, sharedInput, `本节：${section.number} ${section.title}（小节 ID：${section.id}）\n${section.reference ? '本节为已完成的参考小节：issues 返回空数组，只抽取 facts。\n' : ''}本节正文（方括号内为段落编号）：\n${blocks.map((block, index) => `[B${index + 1}] ${block.text}`).join('\n')}`),
         validator(output) {
@@ -451,17 +449,15 @@ async function checkLedgerSections({ aiService, workspaceDir, contentBodyDir = w
           facts: output.facts.map(fact => ({ ...fact, block_id: blockId(fact.block_id) })),
         }),
       });
-      guard.signal.throwIfAborted();
-      guard.success();
+      signal?.throwIfAborted();
       ledger.sections[section.id] = { version: LEDGER_VERSION, hash: hashHtml(html), ...(section.reference ? { reference: true } : {}), ...result };
       delete ledger.failures[section.id];
       writeLedgerJson(workspaceDir, ledger);
       report([{ id: section.id, status: 'success' }]);
       onChecked();
     } catch (error) {
-      const cancelled = isBatchCancelled(error, guard.signal);
+      const cancelled = isBatchCancelled(error, signal);
       if (!cancelled) {
-        guard.failure(error);
         ledger.failures[section.id] = error?.message || String(error);
         writeLedgerJson(workspaceDir, ledger);
       }
@@ -469,10 +465,9 @@ async function checkLedgerSections({ aiService, workspaceDir, contentBodyDir = w
       throw error;
     }
   }));
-  signal.throwIfAborted();
-  if (guard.error) throw guard.error;
-  const balanceFailed = results.find(item => item.status === 'rejected' && isInsufficientBalanceError(item.reason));
-  if (balanceFailed) throw balanceFailed.reason;
+  signal?.throwIfAborted();
+  const halted = results.find(item => item.status === 'rejected' && isScopeHaltedError(item.reason))?.reason || aiService?.getScopeHaltedError?.();
+  if (halted) throw halted;
   const paused = results.find(item => item.status === 'rejected' && item.reason?.code === AI_QUEUE_SCOPE_PAUSED);
   if (paused) throw paused.reason;
 }
@@ -662,7 +657,7 @@ function createContentGenerationConsistencyTools({ agentService, aiService, sign
           await checkLedgerSections({ aiService, workspaceDir, contentBodyDir: bodyDir, ledger, pending, total: sections.length, signal: AbortSignal.any([signal, toolSignal].filter(Boolean)), onActivity });
         }
       } catch (error) {
-        if (error?.code === AI_UPSTREAM_UNAVAILABLE || isInsufficientBalanceError(error)) failTask(error);
+        if (isScopeHaltedError(error)) failTask(error);
         throw error;
       } finally {
         await writeLedgerArtifacts(workspaceDir, sections, ledger, bodyDir);

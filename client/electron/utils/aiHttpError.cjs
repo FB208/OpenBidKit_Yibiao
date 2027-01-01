@@ -66,6 +66,22 @@ function formatInsufficientBalanceMessage(payload, detail) {
   return `当前文本模型服务商账户余额不足（HTTP 402）${cleanDetail}，请充值或更换模型后点击继续。`;
 }
 
+// 为非 402、非整页 HTML 的普通 HTTP 失败响应拼接状态码前缀，保留服务商报错信息。
+function formatNonHtmlHttpErrorMessage(payload, detail, rawText, fallbackMessage) {
+  const rawDetail = detail || String(rawText || '').trim();
+  if (!payload.status) {
+    return rawDetail || fallbackMessage;
+  }
+  const statusLabel = `HTTP ${payload.status}${payload.statusText ? ` ${payload.statusText}` : ''}`;
+  if (!rawDetail) {
+    return `AI 服务商返回 ${statusLabel} 错误（${fallbackMessage}）`;
+  }
+  if (rawDetail.includes(`HTTP ${payload.status}`)) {
+    return rawDetail;
+  }
+  return `AI 服务商返回 HTTP ${payload.status} 错误：${rawDetail}`;
+}
+
 // 从上游 HTTP 响应构造标准 AI 错误对象，并对 402 欠费做不可重试标记与中文提示转换。
 async function createAiHttpErrorFromResponse(response, fallbackMessage = 'AI 请求失败', options = {}) {
   const rawText = await response.text().catch(() => '');
@@ -76,7 +92,7 @@ async function createAiHttpErrorFromResponse(response, fallbackMessage = 'AI 请
     ? formatInsufficientBalanceMessage(payload, detail)
     : isAiHttpErrorHtmlPayload(payload)
       ? formatAiHttpErrorMessage(payload)
-      : detail || String(rawText || '').trim() || fallbackMessage;
+      : formatNonHtmlHttpErrorMessage(payload, detail, rawText, fallbackMessage);
   const error = new Error(message);
 
   if (payload.status) {
@@ -165,11 +181,37 @@ function emitAiHttpErrorToWindows(errorOrPayload, overrides = {}) {
   });
 }
 
+// 服务商连续请求失败触发作用域熔断时，向前端窗口发送一次原始错误详情弹窗通知。
+function emitAiUpstreamUnavailableToWindows(error, defaultSource = 'text-model') {
+  const existingPayload = getAiHttpError(error);
+  if (existingPayload) {
+    if (isOfficialBalanceInsufficient(existingPayload)) {
+      return sendToWindows('ai:balance-insufficient');
+    }
+    return sendToWindows('ai:http-error', {
+      ...existingPayload,
+      source: existingPayload.source || defaultSource,
+    });
+  }
+  const body = String(error?.message || error || '').trim();
+  if (!body) return false;
+  return sendToWindows('ai:http-error', {
+    status: getErrorStatus(error) || 0,
+    statusText: '',
+    contentType: 'text/plain; charset=utf-8',
+    body,
+    source: defaultSource,
+    official: false,
+    createdAt: new Date().toISOString(),
+  });
+}
+
 module.exports = {
   AI_BALANCE_INSUFFICIENT,
   copyAiHttpError,
   createAiHttpErrorFromResponse,
   emitAiHttpErrorToWindows,
+  emitAiUpstreamUnavailableToWindows,
   getAiHttpError,
   isAiHttpErrorHtmlPayload,
   isInsufficientBalanceError,

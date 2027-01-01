@@ -608,7 +608,12 @@ async function runBidAnalysisTask({ aiService, workspaceStore, updateTask, check
   const missingRequiredTasks = getMissingRequiredTasks(currentTasks);
   if (missingRequiredTasks.length) {
     const missingLabels = missingRequiredTasks.map((task) => task.label).join('、');
-    const message = `必填解析项未完成：${missingLabels}，请重新解析失败项。`;
+    const firstFailureReason = missingRequiredTasks
+      .map((task) => String(currentTasks[task.id]?.error || '').trim())
+      .find(Boolean);
+    const message = firstFailureReason
+      ? `必填解析项未完成（${missingLabels}）：${firstFailureReason}`
+      : `必填解析项未完成：${missingLabels}，请重新解析失败项。`;
     checkpointTask({ status: 'error', progress: 100, error: message, logs: [message] });
     return;
   }

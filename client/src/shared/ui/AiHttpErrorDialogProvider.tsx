@@ -11,7 +11,7 @@ function isHtmlPayload(error: AiHttpErrorPayload | null) {
 }
 
 function formatTitle(error: AiHttpErrorPayload | null) {
-  if (!error?.status) return 'AI 服务商返回错误';
+  if (!error?.status) return 'AI 服务商连接异常';
   return `AI 服务商返回 HTTP ${error.status}${error.statusText ? ` ${error.statusText}` : ''} 错误`;
 }
 
@@ -19,7 +19,7 @@ function formatSource(source?: string) {
   if (!source) return 'AI 服务';
   if (source === 'text-model') return '文本模型';
   if (source === 'google-image-model') return 'Google 生图模型';
-  if (source === 'openai-compatible-image-model') return '生图模型';
+  if (source === 'image-model' || source === 'openai-compatible-image-model') return '生图模型';
   return source;
 }
 
@@ -68,7 +68,9 @@ export function AiHttpErrorDialogProvider({ children }: { children: ReactNode })
               <Dialog.Close className="ai-http-error-close" type="button" aria-label="关闭错误详情">×</Dialog.Close>
             </div>
             <Dialog.Description className="ai-http-error-description">
-              这是 AI 服务商返回的原始错误内容。HTTP 请求未成功，客户端没有继续解析该响应。
+              {currentError?.status
+                ? '这是 AI 服务商返回的原始错误内容。HTTP 请求未成功，客户端没有继续解析该响应。'
+                : '连续多次请求未能连接 AI 服务商或未收到有效响应，当前任务已停止派发剩余请求。'}
             </Dialog.Description>
             <div className="ai-http-error-meta">
               {currentError?.contentType && <span>{currentError.contentType}</span>}

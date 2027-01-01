@@ -1,43 +1,38 @@
 const fs = require('node:fs');
 const { load } = require('cheerio');
 const { AI_QUEUE_SCOPE_PAUSED } = require('../utils/aiRequestQueue.cjs');
-const { isInsufficientBalanceError } = require('../utils/aiHttpError.cjs');
-const { createAiBatchGuard, isBatchCancelled } = require('../utils/aiBatchGuard.cjs');
+const { isBatchCancelled, isScopeHaltedError } = require('../utils/aiBatchGuard.cjs');
 
-// 程序逐项调用模型的批处理：并发由 AI 队列控制，单项失败交给 onError 记录后继续；
-// 服务端连续失败时停止派发剩余项并抛出，暂停时按暂停抛出，已完成的结果由调用方及时落盘保留。
+// 程序逐项调用模型的批处理：并发与连续失败熔断统一由 AI 队列控制，单项失败交给 onError 记录后继续；
+// 队列作用域熔断或暂停时按对应错误抛出，已完成的结果由调用方及时落盘保留。
 async function runAiBatch({ items, signal, run, onError = () => {} }) {
-  const guard = createAiBatchGuard({ signal });
   const settled = await Promise.allSettled(items.map(async item => {
     try {
-      guard.signal.throwIfAborted();
-      return await run(item, guard);
+      signal?.throwIfAborted();
+      return await run(item);
     } catch (error) {
-      const cancelled = isBatchCancelled(error, guard.signal);
-      if (!cancelled) guard.failure(error);
+      const cancelled = isBatchCancelled(error, signal);
       onError(item, error, { cancelled });
       if (cancelled) throw error;
       return undefined;
     }
   }));
-  signal.throwIfAborted();
-  if (guard.error) throw guard.error;
-  const balanceFailed = settled.find(item => item.status === 'rejected' && isInsufficientBalanceError(item.reason));
-  if (balanceFailed) throw balanceFailed.reason;
+  signal?.throwIfAborted();
+  const halted = settled.find(item => item.status === 'rejected' && isScopeHaltedError(item.reason));
+  if (halted) throw halted.reason;
   const paused = settled.find(item => item.status === 'rejected' && item.reason?.code === AI_QUEUE_SCOPE_PAUSED);
   if (paused) throw paused.reason;
 }
 
 // 同一对话最多请求两次：首次结果不理想时附上反馈追问一次；两次都未通过时取最接近要求的可用结果。
 // evaluate 返回 { accept: true, value }、{ value, distance, feedback, reason }（可用备选）或 { feedback, reason }（不可用），抛错视为不可用。
-async function requestWithFollowUp({ aiService, guard, logTitle, messages, evaluate }) {
+async function requestWithFollowUp({ aiService, signal, logTitle, messages, evaluate }) {
   const conversation = [...messages];
   let fallback = null;
   let reason = '';
   for (let attempt = 1; attempt <= 2; attempt += 1) {
-    const reply = await aiService.chat({ signal: guard.signal, logTitle, reject_truncated_output: true, messages: conversation });
-    guard.signal.throwIfAborted();
-    guard.success();
+    const reply = await aiService.chat({ signal, logTitle, reject_truncated_output: true, messages: conversation });
+    signal?.throwIfAborted();
     let result;
     try {
       result = evaluate(reply);

@@ -3,8 +3,7 @@ const path = require('node:path');
 const { load } = require('cheerio');
 const { countReadableWords } = require('../utils/wordCount.cjs');
 const { extractAiSource } = require('../utils/aiSourceExtraction.cjs');
-const { isInsufficientBalanceError } = require('../utils/aiHttpError.cjs');
-const { AI_UPSTREAM_UNAVAILABLE } = require('../utils/aiBatchGuard.cjs');
+const { isScopeHaltedError } = require('../utils/aiBatchGuard.cjs');
 const { createContentImageProtection, imageStructure } = require('./contentGenerationEditTools.cjs');
 const { warmPromptPrefix, sharedPrefixMessages } = require('../utils/promptPrefixCache.cjs');
 const { writeListFile } = require('./contentGenerationTaskFiles.cjs');
@@ -218,7 +217,7 @@ async function adjustContentWordCount({ aiService, workspaceDir, contentBodyDir 
       if (pending.length > 1) await warmPromptPrefix({ aiService, messages: sharedPrefixMessages(system, sharedInput), signal, onActivity, logTitle: '字数校正-公共前缀预热', label: '字数校正公共材料' });
       await runAiBatch({
         items: pending, signal,
-        async run(job, guard) {
+        async run(job) {
           report([{ id: itemId(job.section_id), status: 'running' }]);
           const section = targets.get(job.section_id);
           const file = path.join(contentBodyDir, section.file);
@@ -231,7 +230,7 @@ async function adjustContentWordCount({ aiService, workspaceDir, contentBodyDir 
           const tolerance = Math.max(WORD_ADJUST_MIN_TOLERANCE, Math.round(amount * WORD_ADJUST_TOLERANCE));
           const structure = imageStructure(original);
           const best = await requestWithFollowUp({
-            aiService, guard, logTitle: `字数校正-${section.number}-${section.title}`,
+            aiService, signal, logTitle: `字数校正-${section.number}-${section.title}`,
             messages: sharedPrefixMessages(system, sharedInput, `本节：${section.number} ${section.title}（${section.chapter_path || section.title}）\n本节写作重点：${section.content_plan?.writing_focus || '未提供'}\n本节文字当前 ${countHtmlWords(text)} 字（不含占位注释代表的图片和表格），目标约 ${target} 字，需要${current.direction === 'shrink' ? '删减' : '补充'}约 ${amount} 字。\n\n本节当前 HTML：\n${text}`),
             evaluate(reply) {
               const html = restoreBlocks(extractAiSource(reply, 'html').trim(), blocks);
@@ -246,7 +245,7 @@ async function adjustContentWordCount({ aiService, workspaceDir, contentBodyDir 
               return { value: { html, words }, distance, feedback, reason };
             },
           });
-          guard.signal.throwIfAborted();
+          signal?.throwIfAborted();
           writeHtml(file, best.html);
           succeed(job, best.words);
           report([{ id: itemId(job.section_id), status: 'success' }]);
@@ -335,7 +334,7 @@ function createContentGenerationWordTools({ aiService, signal, activity, inspect
           await adjustContentWordCount({ aiService, workspaceDir, contentBodyDir: bodyDir, signal: AbortSignal.any([signal, toolSignal].filter(Boolean)), onActivity, state: wordAdjust, validateHtml });
         } catch (error) {
           // 服务端连续失败或余额不足时结束整个任务，避免交回 Agent 反复重试；继续任务后从已保存的进度接着改写。
-          if (error?.code === AI_UPSTREAM_UNAVAILABLE || isInsufficientBalanceError(error)) failTask(error);
+          if (isScopeHaltedError(error)) failTask(error);
           throw error;
         }
       }

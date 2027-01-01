@@ -5,8 +5,7 @@ const { pathToFileURL } = require('node:url');
 const { extractAiSource } = require('../../utils/aiSourceExtraction.cjs');
 const { assertHtmlStructure, closeOpenTemplates } = require('../../utils/htmlStructure.cjs');
 const { warmPromptPrefix, sharedPrefixMessages } = require('../../utils/promptPrefixCache.cjs');
-const { isInsufficientBalanceError } = require('../../utils/aiHttpError.cjs');
-const { createAiBatchGuard, isBatchCancelled } = require('../../utils/aiBatchGuard.cjs');
+const { isBatchCancelled, isScopeHaltedError } = require('../../utils/aiBatchGuard.cjs');
 const { countReadableWords } = require('../../utils/wordCount.cjs');
 const { TASK_FILE_WRITING, taskFilePath, readTaskFile, compactResults } = require('../contentGenerationTaskFiles.cjs');
 const { runAiBatch, requestWithFollowUp, topLevelNodes, spliceHtml, collectIds, uniqueId, writeHtml } = require('../contentGenerationAiBatch.cjs');
@@ -562,14 +561,13 @@ function createGenerateSectionsTool({
       const system = `${writingInstructions(decisions.has_knowledge_base)}\n\n本次事实处理要求：\n${decisions.global_facts_requirements}\n\n${rules}\n\n配图类型对照表（据此确定新增图片的生成类型）：\n${imageTypes}\n\n本次配图要求：\n${decisions.image_requirements}\n\n写作执行要求：\n严格执行单节消息中给出的“本节执行指令”（写作任务、字数与表格要求）。仅按“本节配图安排与补充要求”中主 Agent 分配的布局、组数、表达目的和生成方式新增图片，不自行改变生成方式；${hasAiImages ? 'AI 图片的 template 按分配的画面类型、主体、视角景别正向描述画面，并注明画面形式名称；' : ''}不自行分配全局名额${hasAiImages ? '或独立承担 AI 图片占比目标' : ''}；未分配新增配图布局时不输出新增配图块，并发正文写作阶段只生成新增图片的受限 HTML 结构，填写生成类型、用途说明、替代文本及必要图注，暂不填写新增图片资源引用（主 Agent 生成图片后补入工具返回的 asset_ref）。${originalAssetNote}你没有文件检索或图片生成工具，仅核对本次请求提供的材料；规范中要求主 Agent 读取文件、生成图片及提交结果清单的操作不由你执行，只返回本节 HTML，不虚构图片路径。`;
       const sharedInput = `项目概述：\n${overview}\n\n全局事实设定（完整内容）：\n${facts}\n\n受限 HTML 模板：\n${template}\n\n所选模板配置：\n${config}`;
 
-      const guard = createAiBatchGuard({ signal: combinedSignal });
-      let balanceError = null;
+      let haltedError = null;
       try {
         if (pending.length > 1) {
           await warmPromptPrefix({
             aiService,
             messages: sharedPrefixMessages(system, sharedInput),
-            signal: guard.signal,
+            signal: combinedSignal,
             onActivity,
             logTitle: 'Agent HTML正文-公共前缀预热',
             label: '正文公共材料',
@@ -578,7 +576,7 @@ function createGenerateSectionsTool({
         const generatedResults = new Map((await Promise.all(pending.map(async job => {
           const section = targets.get(job.section_id);
           try {
-            guard.signal.throwIfAborted();
+            combinedSignal.throwIfAborted();
             const restoredText = section.restored_content
               ? readFirstExisting([
                   path.join(workspaceDir, section.restored_content.file),
@@ -587,14 +585,13 @@ function createGenerateSectionsTool({
               : '';
             const sectionPrompt = buildSectionWritingPrompt(section, job, restoredText);
             const html = closeOpenTemplates(checkSectionHtml(extractAiSource(await aiService.chat({
-              signal: guard.signal,
+              signal: combinedSignal,
               logTitle: `Agent HTML正文-${section.number}-${section.title}`,
               reject_truncated_output: true,
               messages: sharedPrefixMessages(system, sharedInput, sectionPrompt),
             }), 'html'))).html;
             assertHtmlStructure(html, { checkSourceCompleteness: true });
-            guard.signal.throwIfAborted();
-            guard.success();
+            combinedSignal.throwIfAborted();
             const target = path.join(bodyDir, section.file);
             fs.mkdirSync(path.dirname(target), { recursive: true });
             fs.writeFileSync(`${target}.tmp`, html, 'utf8');
@@ -607,9 +604,8 @@ function createGenerateSectionsTool({
             onUpdate?.({ content: [{ type: 'text', text: `已保存 ${section.file}（${savedIds.size}/${targets.size}）` }], details: result });
             return result;
           } catch (error) {
-            if (isInsufficientBalanceError(error) && !balanceError) balanceError = error;
-            const cancelled = isBatchCancelled(error, guard.signal);
-            if (!cancelled) guard.failure(error);
+            if (isScopeHaltedError(error) && !haltedError) haltedError = error;
+            const cancelled = isBatchCancelled(error, combinedSignal);
             onActivity?.({ progress: { step: 'writing', label: '正在生成小节正文', unit: '节', items: [{ id: section.id, status: cancelled ? 'cancelled' : 'error' }] } });
             const result = { section_id: section.id, status: 'error', error: error.message };
             onUpdate?.({
@@ -620,19 +616,17 @@ function createGenerateSectionsTool({
           }
         }))).map(result => [result.section_id, result]));
         combinedSignal.throwIfAborted();
-        const finalBalanceError = balanceError || aiService?.getScopeHaltedError?.();
-        if (finalBalanceError) {
-          failTask(finalBalanceError);
-          throw finalBalanceError;
-        }
-        if (guard.error) {
-          failTask(guard.error);
-          throw guard.error;
+        const finalHaltedError = haltedError || aiService?.getScopeHaltedError?.();
+        if (finalHaltedError) {
+          throw finalHaltedError;
         }
         const results = ids.map(id => skipped.get(id) || generatedResults.get(id));
         const summary = compactResults(results);
         recordInvocation?.(TOOL_ID, { total: summary.total, success: summary.success });
         return { content: [{ type: 'text', text: JSON.stringify(summary) }], details: { results } };
+      } catch (error) {
+        if (isScopeHaltedError(error)) failTask(error);
+        throw error;
       } finally {
         activity.pending -= 1;
       }

@@ -26,6 +26,7 @@ function createAiRequestQueue(options = {}) {
   const getLimit = typeof options.getLimit === 'function'
     ? options.getLimit
     : () => options.limit || 10;
+  const onJobSuccess = typeof options.onJobSuccess === 'function' ? options.onJobSuccess : null;
   const onJobError = typeof options.onJobError === 'function' ? options.onJobError : null;
   const fallbackLimit = normalizeLimit(options.defaultLimit, 10);
   let cachedLimit = 0;
@@ -138,6 +139,7 @@ function createAiRequestQueue(options = {}) {
       }
 
       const result = await job.runner({ attempt: job.attempts, maxAttempts: job.maxAttempts });
+      onJobSuccess?.(job);
       settleJob(job, 'resolve', result);
     } catch (error) {
       if (job.signal?.aborted) {
@@ -146,9 +148,9 @@ function createAiRequestQueue(options = {}) {
         job.attempts += 1;
         scheduleRetry(job);
       } else {
-        // 在 finally 触发 pump() 出队下一批任务前同步通知错误钩子，确保 402 熔断能零延迟清退同作用域排队请求。
-        onJobError?.(job, error);
-        settleJob(job, 'reject', error);
+        // 在 finally 触发 pump() 出队下一批任务前同步通知错误钩子，确保 402 或连续故障熔断能零延迟清退同作用域排队请求。
+        const finalError = onJobError?.(job, error) || error;
+        settleJob(job, 'reject', finalError);
       }
     } finally {
       activeCount = Math.max(0, activeCount - 1);

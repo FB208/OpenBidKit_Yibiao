@@ -5,7 +5,7 @@ const path = require('node:path');
 const { load } = require('cheerio');
 const { PREFIX_WARMUP_SETTLE_MS } = require('../utils/promptPrefixCache.cjs');
 const { AI_QUEUE_SCOPE_PAUSED } = require('../utils/aiRequestQueue.cjs');
-const { isInsufficientBalanceError } = require('../utils/aiHttpError.cjs');
+const { isScopeHaltedError } = require('../utils/aiBatchGuard.cjs');
 const { LIST_DIR, LIST_FILES, compactResults } = require('./contentGenerationTaskFiles.cjs');
 
 // 提交校验发现的小节问题由主 Agent 直接修改或经该工具并发修复。
@@ -203,7 +203,7 @@ async function editContentSections({ jobs, targets, workspaceDir, contentBodyDir
       onResult(result);
       return result;
     } catch (error) {
-      if (isInsufficientBalanceError(error) && !balanceError) balanceError = error;
+      if (isScopeHaltedError(error) && !balanceError) balanceError = error;
       report([{ id: section.id, status: combinedSignal.aborted ? 'cancelled' : 'error' }]);
       return { section_id: section.id, status: 'error', error: error.message };
     }
@@ -234,7 +234,7 @@ async function editContentSections({ jobs, targets, workspaceDir, contentBodyDir
         await delay(PREFIX_WARMUP_SETTLE_MS, undefined, { signal: combinedSignal });
       } catch (error) {
         combinedSignal.throwIfAborted();
-        if (error?.code === AI_QUEUE_SCOPE_PAUSED || isInsufficientBalanceError(error)) {
+        if (error?.code === AI_QUEUE_SCOPE_PAUSED || isScopeHaltedError(error)) {
           throw error;
         }
         onActivity?.({ message: `${title}公共材料缓存预热失败，直接继续：${error.message}` });

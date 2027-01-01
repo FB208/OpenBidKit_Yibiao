@@ -4,8 +4,7 @@ const crypto = require('node:crypto');
 const { load } = require('cheerio');
 const { extractAiSource } = require('../utils/aiSourceExtraction.cjs');
 const { findHtmlStructureIssues } = require('../utils/htmlStructure.cjs');
-const { isInsufficientBalanceError } = require('../utils/aiHttpError.cjs');
-const { AI_UPSTREAM_UNAVAILABLE } = require('../utils/aiBatchGuard.cjs');
+const { isScopeHaltedError } = require('../utils/aiBatchGuard.cjs');
 const { runAiBatch, requestWithFollowUp, topLevelNodes, spliceHtml, collectIds, uniqueId, writeHtml } = require('./contentGenerationAiBatch.cjs');
 const { sharedPrefixMessages } = require('../utils/promptPrefixCache.cjs');
 
@@ -128,15 +127,15 @@ async function removeDataTables({ aiService, workspaceDir, contentBodyDir = work
   };
   await runAiBatch({
     items: jobs, signal,
-    async run(job, guard) {
+    async run(job) {
       report([{ id: job.section.id, status: 'running' }]);
       const blocks = await requestWithFollowUp({
-        aiService, guard, logTitle: `去表格-${job.section.number}-${job.section.title}`,
+        aiService, signal, logTitle: `去表格-${job.section.number}-${job.section.title}`,
         // 消息拼装与其他批处理一致；本工具没有公共材料，不预热。
         messages: sharedPrefixMessages(CONVERT_SYSTEM, '', `本节：${job.section.number} ${job.section.title}\n表格前文：${job.table.preceding || '无'}\n\n待转换的表格：\n${job.table.source}`),
         evaluate: reply => parseConversion(reply, numbersOf(job.table.source)),
       });
-      guard.signal.throwIfAborted();
+      signal?.throwIfAborted();
       // 写回前重读本节：同节其他表格可能已先写回，按原表源码定位后整块替换，其余内容不变。
       const file = path.join(contentBodyDir, job.section.file);
       const html = fs.readFileSync(file, 'utf8');
@@ -209,7 +208,7 @@ function createContentGenerationTableTools({ aiService, signal, onActivity, tabl
           await removeDataTables({ aiService, workspaceDir, signal: AbortSignal.any([signal, toolSignal].filter(Boolean)), onActivity, state: tableCleanup });
         } catch (error) {
           // 服务端连续失败或余额不足时结束整个任务，避免交回 Agent 反复重试；继续任务后接着转换剩余表格。
-          if (error?.code === AI_UPSTREAM_UNAVAILABLE || isInsufficientBalanceError(error)) failTask(error);
+          if (isScopeHaltedError(error)) failTask(error);
           throw error;
         }
       }

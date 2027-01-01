@@ -7,12 +7,18 @@ const { getGeneratedImagesDir } = require('../utils/paths.cjs');
 const { compressGeneratedImage } = require('../utils/imageCompression.cjs');
 const { createDeveloperLogger } = require('../utils/developerLog.cjs');
 const { AI_QUEUE_SCOPE_PAUSED, createAiRequestQueue } = require('../utils/aiRequestQueue.cjs');
+const {
+  AI_UPSTREAM_FAILURE_LIMIT,
+  createAiUpstreamUnavailableError,
+  isScopeHaltedError,
+} = require('../utils/aiBatchGuard.cjs');
 const { bindAiRequestActivity, notifyAiResponse, withAiResponseActivity } = require('../utils/aiRequestActivity.cjs');
 const { fetchWithRedirect } = require('../utils/fetchWithRedirect.cjs');
 const {
   copyAiHttpError,
   createAiHttpErrorFromResponse,
   emitAiHttpErrorToWindows,
+  emitAiUpstreamUnavailableToWindows,
   isAiHttpErrorHtmlPayload,
   isInsufficientBalanceError,
 } = require('../utils/aiHttpError.cjs');
@@ -1093,7 +1099,7 @@ async function parseOrRepairJsonResponseWithConfig(app, config, request, content
       );
       return normalizeJsonPayload(request, parseJsonContent(repairedContent));
     } catch (repairError) {
-      if (isInsufficientBalanceError(repairError) || repairError?.code === AI_QUEUE_SCOPE_PAUSED) {
+      if (isScopeHaltedError(repairError) || repairError?.code === AI_QUEUE_SCOPE_PAUSED) {
         throw repairError;
       }
       throw jsonFailureError(failureMessage, repairError);
@@ -1159,7 +1165,7 @@ async function collectJsonResponseWithConfig(app, config, request, getScopeError
         const repairedParsed = parseJsonContent(repairedContent);
         return normalizeJsonPayload(request, repairedParsed);
       } catch (repairError) {
-        if (isInsufficientBalanceError(repairError) || repairError?.code === AI_QUEUE_SCOPE_PAUSED) {
+        if (isScopeHaltedError(repairError) || repairError?.code === AI_QUEUE_SCOPE_PAUSED) {
           throw repairError;
         }
         lastError = repairError;
@@ -1834,8 +1840,8 @@ async function chatWithConfig(app, config, request) {
     rawLog?.finish('success');
     return content;
   } catch (error) {
-    rawLog?.finish(request.signal?.aborted && (error === request.signal.reason || error.name === 'AbortError')
-      ? 'cancelled' : 'failed', error, request.signal);
+    const cancelledByCaller = Boolean(request.signal?.aborted && (error === request.signal.reason || error.name === 'AbortError'));
+    rawLog?.finish(cancelledByCaller ? 'cancelled' : 'failed', error, request.signal);
     errorMessage = error.name === 'AbortError'
       ? request.timeout_message || `AI 请求超时（${timeoutMs / 1000} 秒）`
       : error.message;
@@ -1862,7 +1868,10 @@ async function chatWithConfig(app, config, request) {
     }
     copyRawAiErrorResponse(error, wrappedError);
     copyAiRequestErrorMeta(error, wrappedError);
-    markAiRequestError(wrappedError, { retryable: false });
+    // 仅底层通信或超时失败标记为接口请求异常；模型已返回但达到长度上限被截断不属于服务商通信故障。
+    if (!cancelledByCaller && (error?.isAiRequestError || error?.name === 'AbortError')) {
+      markAiRequestError(wrappedError, { retryable: false });
+    }
     throw wrappedError;
   }
 }
@@ -2839,17 +2848,53 @@ async function generateImageWithConfig(app, config, request) {
 }
 
 function createAiService({ app, configStore }) {
-  // 在出队 pump() 前同步处理在途请求最终失败：遇到 402 立即锁定文本与生图队列作用域并仅首次通知窗口。
-  function handleActiveJobError(job, error) {
-    if (job.scopeId && isInsufficientBalanceError(error)) {
-      const wasHalted = Boolean(service.getScopeHaltedError(job.scopeId));
-      service.haltQueueScope(job.scopeId, error);
-      if (!wasHalted) {
-        emitAiHttpErrorToWindows(error);
+  const textFailuresByScope = new Map();
+  const imageFailuresByScope = new Map();
+
+  // 请求成功返回模型结果时，立即清零当前通道下对应作用域的连续失败计数。
+  function createJobSuccessHandler(failuresByScope) {
+    return (job) => {
+      if (job.scopeId) {
+        failuresByScope.delete(job.scopeId);
       }
-      return;
-    }
-    emitAiHttpErrorToWindows(error);
+    };
+  }
+
+  // 在出队 pump() 前同步处理在途请求最终失败：402 立即锁定作用域，其他接口通信故障连续满 10 次锁定作用域并仅首次弹窗。
+  function createJobErrorHandler(failuresByScope, defaultSource) {
+    return (job, error) => {
+      if (!job.scopeId) {
+        emitAiHttpErrorToWindows(error);
+        return error;
+      }
+      if (error?.code === AI_QUEUE_SCOPE_PAUSED) {
+        return error;
+      }
+      if (service.getScopeHaltedError(job.scopeId)) {
+        return error;
+      }
+      if (isInsufficientBalanceError(error)) {
+        failuresByScope.delete(job.scopeId);
+        service.haltQueueScope(job.scopeId, error);
+        emitAiHttpErrorToWindows(error);
+        return error;
+      }
+      if (error?.isAiRequestError !== true) {
+        failuresByScope.delete(job.scopeId);
+        return error;
+      }
+      const nextFailures = (failuresByScope.get(job.scopeId) || 0) + 1;
+      if (nextFailures < AI_UPSTREAM_FAILURE_LIMIT) {
+        failuresByScope.set(job.scopeId, nextFailures);
+        emitAiHttpErrorToWindows(error);
+        return error;
+      }
+      failuresByScope.delete(job.scopeId);
+      const upstreamError = createAiUpstreamUnavailableError(error, AI_UPSTREAM_FAILURE_LIMIT);
+      service.haltQueueScope(job.scopeId, upstreamError);
+      emitAiUpstreamUnavailableToWindows(error, defaultSource);
+      return upstreamError;
+    };
   }
 
   const textRequestQueue = createAiRequestQueue({
@@ -2857,14 +2902,16 @@ function createAiService({ app, configStore }) {
     getLimit() {
       return configStore.load()?.concurrency_limit;
     },
-    onJobError: handleActiveJobError,
+    onJobSuccess: createJobSuccessHandler(textFailuresByScope),
+    onJobError: createJobErrorHandler(textFailuresByScope, 'text-model'),
   });
   const imageRequestQueue = createAiRequestQueue({
     defaultLimit: 2,
     getLimit() {
       return configStore.load()?.image_model?.concurrency_limit;
     },
-    onJobError: handleActiveJobError,
+    onJobSuccess: createJobSuccessHandler(imageFailuresByScope),
+    onJobError: createJobErrorHandler(imageFailuresByScope, 'image-model'),
   });
 
   function getQueueScopeId(request) {
@@ -2981,15 +3028,15 @@ function createAiService({ app, configStore }) {
       }, { signal: request?.signal });
     },
 
-    // 以指定错误（如 402 欠费）同时锁定文本与生图队列作用域，清退排队请求并保持在途请求继续收尾。
+    // 以指定错误（如 402 欠费或服务商连续失败熔断）同时锁定文本与生图队列作用域，清退排队请求并保持在途请求继续收尾。
     haltQueueScope(scopeId, error) {
       return textRequestQueue.haltScope(scopeId, error) + imageRequestQueue.haltScope(scopeId, error);
     },
 
-    // 查询指定队列作用域因 402 欠费触发的熔断错误；普通暂停返回 null。
+    // 查询指定队列作用域因 402 欠费或服务商连续请求失败触发的熔断错误；普通暂停返回 null。
     getScopeHaltedError(scopeId) {
       const err = getAnyScopeError(scopeId);
-      return isInsufficientBalanceError(err) ? err : null;
+      return isScopeHaltedError(err) ? err : null;
     },
 
     pauseQueueScope(scopeId) {
@@ -2997,6 +3044,11 @@ function createAiService({ app, configStore }) {
     },
 
     resumeQueueScope(scopeId) {
+      const normalizedScopeId = String(scopeId || '').trim();
+      if (normalizedScopeId) {
+        textFailuresByScope.delete(normalizedScopeId);
+        imageFailuresByScope.delete(normalizedScopeId);
+      }
       textRequestQueue.resumeScope(scopeId);
       imageRequestQueue.resumeScope(scopeId);
     },

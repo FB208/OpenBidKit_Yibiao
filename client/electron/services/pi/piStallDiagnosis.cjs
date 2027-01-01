@@ -60,12 +60,14 @@ function createDiagnosedFailureError(userMessage, { cause, diagnosis, diagnosisF
   return error;
 }
 
-/** 判断错误是否应跳过诊断直接交回原流程（取消、暂停、余额不足、模型不可用、文件被占用、已诊断等）。 */
+/** 判断错误是否应跳过诊断直接交回原流程（取消、暂停、余额不足、模型接口不可用、文件被占用、已诊断等）。 */
 function shouldSkipDiagnosis(error, signal) {
   if (signal?.aborted) return true;
   if (!error) return true;
   if (error.diagnosed === true) return true;
   if (error.name === 'AbortError') return true;
+  // 未拿到模型回复的底层接口通信故障直接原样透出真实报错，不启动故障诊断 Agent。
+  if (error.isAiRequestError === true || Boolean(error.piAssistantError)) return true;
   const code = String(error.code || '').trim();
   if (SHORT_CIRCUIT_ERROR_CODES.has(code)) return true;
   // 用户在终止确认弹窗中明确选择终止任务时不再诊断。
@@ -646,7 +648,8 @@ async function diagnoseFailure({
     diagnoses.push({ error: reason });
     onLogError?.('diagnosis.failed', { mode, title, stage, attempt, error: reason });
     notify?.(`自动诊断未能完成：${reason.slice(0, 160)}`);
-    const message = `「${title}」${stage ? `在“${stage}”` : ''}未能完成，自动诊断也未能完成，当前步骤已停止。请查看本地日志或稍后重试。`;
+    const originalReason = String(error?.message || error || '').trim();
+    const message = `「${title}」${stage ? `在“${stage}”` : ''}执行失败${originalReason ? `（${originalReason}）` : ''}，且自动诊断未能完成（${reason.slice(0, 160)}），当前步骤已停止。`;
     return {
       action: 'stop',
       error: createDiagnosedFailureError(message, { cause: error, diagnosisFailed: true }),

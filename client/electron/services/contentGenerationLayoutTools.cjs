@@ -2,8 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { countReadableWords } = require('../utils/wordCount.cjs');
 const { extractAiSource } = require('../utils/aiSourceExtraction.cjs');
-const { isInsufficientBalanceError } = require('../utils/aiHttpError.cjs');
-const { AI_UPSTREAM_UNAVAILABLE } = require('../utils/aiBatchGuard.cjs');
+const { isScopeHaltedError } = require('../utils/aiBatchGuard.cjs');
 const { warmPromptPrefix, sharedPrefixMessages } = require('../utils/promptPrefixCache.cjs');
 const { runAiBatch, requestWithFollowUp, topLevelNodes, spliceHtml, writeHtml } = require('./contentGenerationAiBatch.cjs');
 
@@ -90,14 +89,14 @@ async function supplementLayoutGaps({ aiService, workspaceDir, contentBodyDir = 
   if (items.length > 1) await warmPromptPrefix({ aiService, messages: sharedPrefixMessages(SUPPLEMENT_SYSTEM, sharedInput), signal, onActivity, logTitle: '格式补写-公共前缀预热', label: '格式补写公共材料' });
   await runAiBatch({
     items, signal,
-    async run(item, guard) {
+    async run(item) {
       report([{ id: item.job.section_id, status: 'running' }]);
       const located = locateGap(read(item.section), item.gap);
       if (!located) throw new Error('未找到对应的图片块');
       const maximum = item.gap.suggested_words;
       const minimum = Math.ceil(maximum * LAYOUT_MIN_RATIO);
       const text = await requestWithFollowUp({
-        aiService, guard, logTitle: `格式补写-${item.section.number}-${item.section.title}`,
+        aiService, signal, logTitle: `格式补写-${item.section.number}-${item.section.title}`,
         messages: sharedPrefixMessages(SUPPLEMENT_SYSTEM, sharedInput, `本节：${item.section.number} ${item.section.title}（${item.section.chapter_path || item.section.title}）\n本节写作重点：${item.section.content_plan?.writing_focus || '未提供'}\n补写位置前文：\n${located.preceding || '无'}\n其后图片的图注：${located.caption || '无'}\n补写字数：${minimum}～${maximum} 字。`),
         evaluate(reply) {
           const content = extractAiSource(reply, 'text').replace(/\s*\n\s*/g, '').trim();
@@ -109,7 +108,7 @@ async function supplementLayoutGaps({ aiService, workspaceDir, contentBodyDir = 
           return { accept: true, value: content };
         },
       });
-      guard.signal.throwIfAborted();
+      signal?.throwIfAborted();
       // 写回前重读本节：同节其他位置可能已先插入，重新定位后插在图片块的分隔注释之前，其余内容不变。
       const file = path.join(contentBodyDir, item.section.file);
       const html = fs.readFileSync(file, 'utf8');
@@ -172,7 +171,7 @@ function createContentGenerationLayoutTools({ aiService, signal, onActivity, lay
           await supplementLayoutGaps({ aiService, workspaceDir, signal: AbortSignal.any([signal, toolSignal].filter(Boolean)), onActivity, state: layout });
         } catch (error) {
           // 服务端连续失败或余额不足时结束整个任务，避免交回 Agent 反复重试；继续任务后接着补写剩余位置。
-          if (error?.code === AI_UPSTREAM_UNAVAILABLE || isInsufficientBalanceError(error)) failTask(error);
+          if (isScopeHaltedError(error)) failTask(error);
           throw error;
         }
       }

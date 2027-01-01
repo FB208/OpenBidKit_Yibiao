@@ -1,6 +1,6 @@
 const { setTimeout: delay } = require('node:timers/promises');
 const { AI_QUEUE_SCOPE_PAUSED } = require('./aiRequestQueue.cjs');
-const { isInsufficientBalanceError } = require('./aiHttpError.cjs');
+const { isScopeHaltedError } = require('./aiBatchGuard.cjs');
 
 const PREFIX_WARMUP_SETTLE_MS = 1500;
 
@@ -31,7 +31,7 @@ async function warmPromptPrefix({ aiService, messages, responseFormat, signal, o
     await delay(PREFIX_WARMUP_SETTLE_MS, undefined, signal ? { signal } : undefined);
   } catch (error) {
     signal?.throwIfAborted();
-    if (error?.code === AI_QUEUE_SCOPE_PAUSED || isInsufficientBalanceError(error)) {
+    if (error?.code === AI_QUEUE_SCOPE_PAUSED || isScopeHaltedError(error)) {
       throw error;
     }
     onActivity?.({ message: `${label}缓存预热失败，直接继续：${error.message}` });

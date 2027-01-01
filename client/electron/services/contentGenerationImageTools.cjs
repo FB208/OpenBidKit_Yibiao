@@ -6,8 +6,7 @@ const { applyRangeEdits } = require('../utils/textEdit.cjs');
 const { extractAiSource } = require('../utils/aiSourceExtraction.cjs');
 const { AI_IMAGE_STYLES } = require('./aiImageStyles.cjs');
 const { TASK_DIR, LIST_DIR, TASK_FILE_WRITING, taskFilePath, readTaskFile, writeListFile, compactResults } = require('./contentGenerationTaskFiles.cjs');
-const { isInsufficientBalanceError } = require('../utils/aiHttpError.cjs');
-const { createAiBatchGuard, isBatchCancelled } = require('../utils/aiBatchGuard.cjs');
+const { isBatchCancelled, isScopeHaltedError } = require('../utils/aiBatchGuard.cjs');
 const { compressGeneratedImage } = require('../utils/imageCompression.cjs');
 const { ORIGINAL_GENERATION, allowedImageGenerations, imageKindList } = require('./contentImageKinds.cjs');
 const { INFOGRAPHIC_ICON_KEYS } = require('../resources/coding-render/infographicIcons.cjs');
@@ -615,22 +614,20 @@ function createContentGenerationImageTools({
       : { id: image.image_id, kind: image.kind, status: image.source_file ? 'rendering' : 'generating', source_ready: Boolean(image.source_file) }));
     let completed = 0;
     let batchFatalError = null;
-    let balanceError = null;
-    const guard = createAiBatchGuard({ signal: combinedSignal });
+    let haltedError = null;
     const results = await Promise.all(images.map(async image => {
       const result = { image_id: image.image_id, kind: image.kind,
         ...(image.source_file ? { source_file: image.source_file } : {}),
         ...(image.kind !== 'ai' ? { frame_size: image.frame_size } : {}),
         stage: image.source_file ? 'render' : 'generate' };
       try {
-        guard.signal.throwIfAborted();
+        combinedSignal.throwIfAborted();
         const current = currentImage(image);
         if (completedImage(current, image)) {
           Object.assign(result, { status: 'skipped', stage: 'complete', asset_ref: current.asset_ref });
         } else {
-          const fatal = await processImage(image, result, guard.signal, current);
+          const fatal = await processImage(image, result, combinedSignal, current);
           if (fatal && !batchFatalError) batchFatalError = fatal;
-          guard.success();
           if (result.status === 'success') {
             result.stage = 'complete';
             // 回填为同步读写，成功图片不因随后暂停而丢失；失败保留图片地址供批量回填工具重试。
@@ -639,9 +636,8 @@ function createContentGenerationImageTools({
           }
         }
       } catch (error) {
-        if (isInsufficientBalanceError(error) && !balanceError) balanceError = error;
-        const cancelled = isBatchCancelled(error, guard.signal);
-        if (!cancelled) guard.failure(error);
+        if (isScopeHaltedError(error) && !haltedError) haltedError = error;
+        const cancelled = isBatchCancelled(error, combinedSignal);
         Object.assign(result, { status: cancelled ? 'cancelled' : 'error', error: error.message });
       }
       report('images', '正在生成图片与本地转图', [imageProgress(result)]);
@@ -650,19 +646,18 @@ function createContentGenerationImageTools({
     }));
     const applied = results.filter(result => result.applied !== undefined);
     if (applied.length) report('image-apply', '正在回填图片地址', applied.map(result => ({ id: result.image_id, status: result.applied ? 'success' : 'error' })));
-    const finalBalanceError = balanceError || aiService?.getScopeHaltedError?.();
-    if (finalBalanceError) {
-      failTask(finalBalanceError);
-      throw finalBalanceError;
+    const finalHaltedError = haltedError || aiService?.getScopeHaltedError?.();
+    if (finalHaltedError) {
+      failTask(finalHaltedError);
+      throw finalHaltedError;
     }
-    // 与暂停一样先保留本批结果，再由所属任务以服务端错误或二次重绘耗尽错误结束。
-    if (guard.error) failTask(guard.error);
-    if (!guard.error && batchFatalError && !combinedSignal.aborted) {
+    // 与暂停一样先保留本批结果，再由所属任务以二次重绘耗尽错误结束。
+    if (batchFatalError && !combinedSignal.aborted) {
       failTask(batchFatalError);
       throw batchFatalError;
     }
     const unresolved = results.filter(result => result.status !== 'skipped' && (result.status !== 'success' || !result.applied));
-    const cancelled = guard.signal.aborted ? { cancelled: true } : {};
+    const cancelled = combinedSignal.aborted ? { cancelled: true } : {};
     const output = toolResult({ results, ...cancelled }, { total: results.length, applied: applied.filter(result => result.applied).length,
       skipped: results.filter(result => result.status === 'skipped').length, unresolved, ...cancelled });
     if (unresolved.length) output.isError = true;
@@ -682,9 +677,8 @@ function createContentGenerationImageTools({
     if (!session) {
       session = {
         entries: new Map(),
-        guard: createAiBatchGuard({ signal }),
         fatalError: null,
-        balanceError: null,
+        haltedError: null,
         pendingTracked: false,
         released: false,
       };
@@ -715,14 +709,13 @@ function createContentGenerationImageTools({
       const entry = { result, settled: false, promise: null };
       entry.promise = (async () => {
         try {
-          session.guard.signal.throwIfAborted();
+          signal?.throwIfAborted();
           const current = currentImage(image);
           if (completedImage(current, image)) {
             Object.assign(result, { status: 'skipped', stage: 'complete', asset_ref: current.asset_ref });
           } else {
-            const fatal = await processImage(image, result, session.guard.signal, current);
+            const fatal = await processImage(image, result, signal, current);
             if (fatal && !session.fatalError) session.fatalError = fatal;
-            session.guard.success();
             if (result.status === 'success') {
               result.stage = 'complete';
               const latestCurrent = readImageReferences([image])(image);
@@ -731,9 +724,8 @@ function createContentGenerationImageTools({
             }
           }
         } catch (error) {
-          if (isInsufficientBalanceError(error) && !session.balanceError) session.balanceError = error;
-          const cancelled = isBatchCancelled(error, session.guard.signal);
-          if (!cancelled) session.guard.failure(error);
+          if (isScopeHaltedError(error) && !session.haltedError) session.haltedError = error;
+          const cancelled = isBatchCancelled(error, signal);
           Object.assign(result, { status: cancelled ? 'cancelled' : 'error', error: error.message });
         } finally {
           entry.settled = true;
@@ -783,18 +775,17 @@ function createContentGenerationImageTools({
     const results = [...session.entries.values()].map(entry => entry.result);
     const applied = results.filter(result => result.applied !== undefined);
     if (applied.length) report('image-apply', '正在回填图片地址', applied.map(result => ({ id: result.image_id, status: result.applied ? 'success' : 'error' })));
-    const finalBalanceError = session.balanceError || aiService?.getScopeHaltedError?.();
-    if (finalBalanceError) {
-      failTask(finalBalanceError);
-      throw finalBalanceError;
+    const finalHaltedError = session.haltedError || aiService?.getScopeHaltedError?.();
+    if (finalHaltedError) {
+      failTask(finalHaltedError);
+      throw finalHaltedError;
     }
-    if (session.guard.error) failTask(session.guard.error);
-    if (!session.guard.error && session.fatalError && !callerSignal.aborted) {
+    if (session.fatalError && !callerSignal.aborted) {
       failTask(session.fatalError);
       throw session.fatalError;
     }
     const unresolved = results.filter(result => result.status !== 'skipped' && (result.status !== 'success' || !result.applied));
-    const cancelled = session.guard.signal.aborted ? { cancelled: true } : {};
+    const cancelled = Boolean(signal?.aborted || callerSignal.aborted) ? { cancelled: true } : {};
     const output = toolResult({ results, ...cancelled }, {
       total: results.length,
       applied: applied.filter(result => result.applied).length,
