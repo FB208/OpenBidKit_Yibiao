@@ -1,36 +1,36 @@
 {
-  "version": "v2.37.2",
-  "name": "v2.37.2",
-  "body": "## 更新内容\n\n- 清理项目 (8030d638)\n- 表格样式兼容mac wps (18b5ff2a)\n- 修复统计漏洞 (070fb23f)\n- 修复部分正文应该换行但被openxml误合并的问题 (d428d55d)\n- 统一选中“统一标题”后的标题样式 (b65e893a)\n- 广告切换 (2b4f6f20)\n- 修复看板样式 (031e834a)\n- svg白边裁剪 (11d5f9c4)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.37.1...v2.37.2\n",
-  "released_at": "2026-12-31T12:29:36+08:00",
+  "version": "v2.37.3",
+  "name": "v2.37.3",
+  "body": "## 更新内容\n\n- 识别欠费402，接口可用后可续跑，不再卡死任务 (365b03f1)\n- 修改默认图片供应商 (4961b221)\n- Update AGENTS.md (90f842c7)\n- 清理过期文档 (e73ab8ab)\n\n**Full Changelog**: https://github.com/FB208/OpenBidKit_Yibiao/compare/v2.37.2...v2.37.3\n",
+  "released_at": "2027-01-01T15:45:43+08:00",
   "files": [
     {
-      "name": "Yibiao-2.37.2-mac-arm64.dmg",
-      "size": 315428502
+      "name": "Yibiao-2.37.3-mac-arm64.dmg",
+      "size": 315353019
     },
     {
-      "name": "Yibiao-2.37.2-mac-arm64.zip",
-      "size": 304138627
+      "name": "Yibiao-2.37.3-mac-arm64.zip",
+      "size": 304062707
     },
     {
-      "name": "Yibiao-2.37.2-mac-x64.dmg",
-      "size": 327975721
+      "name": "Yibiao-2.37.3-mac-x64.dmg",
+      "size": 327869464
     },
     {
-      "name": "Yibiao-2.37.2-mac-x64.zip",
-      "size": 316561163
+      "name": "Yibiao-2.37.3-mac-x64.zip",
+      "size": 316485245
     },
     {
-      "name": "Yibiao-2.37.2-win-x64.exe",
-      "size": 253578395
+      "name": "Yibiao-2.37.3-win-x64.exe",
+      "size": 253505233
     },
     {
-      "name": "Yibiao-2.37.2-win-x64.msi",
-      "size": 271957946
+      "name": "Yibiao-2.37.3-win-x64.msi",
+      "size": 271921082
     },
     {
-      "name": "Yibiao-2.37.2-win-x64.zip",
-      "size": 341029297
+      "name": "Yibiao-2.37.3-win-x64.zip",
+      "size": 340953243
     }
   ]
 }
